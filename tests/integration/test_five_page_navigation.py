@@ -1,6 +1,6 @@
-"""Verify the refactored 4-page navigation structure.
+"""Verify the refactored 5-page navigation structure.
 
-Ensures exactly 4 top-level pages exist and every page renders without
+Ensures exactly 5 top-level pages exist and every page renders without
 exceptions (using an isolated empty data environment for speed). Also confirms
 the reusable page/component modules import cleanly.
 """
@@ -17,6 +17,7 @@ EXPECTED_PAGES = [
     "2 · Direct Equity",
     "3 · Mutual Funds",
     "4 · Data & Settings",
+    "5 · MF Annual Review",
 ]
 
 
@@ -32,8 +33,15 @@ def isolated_env(tmp_path, monkeypatch):
 
 
 def test_page_modules_import():
-    from app.pages import backtesting, data_settings, holdings_research, performance, portfolio
-    for mod in (portfolio, performance, holdings_research, backtesting, data_settings):
+    from app.pages import (
+        backtesting,
+        data_settings,
+        holdings_research,
+        mutual_funds,
+        performance,
+        portfolio,
+    )
+    for mod in (portfolio, performance, holdings_research, backtesting, data_settings, mutual_funds):
         assert hasattr(mod, "render"), f"{mod.__name__} missing render()"
 
 
@@ -54,7 +62,7 @@ def test_exactly_four_pages(isolated_env):
             break
     assert nav is not None, "Page navigation radio missing"
     assert list(nav.options) == EXPECTED_PAGES
-    assert len(EXPECTED_PAGES) == 4
+    assert len(EXPECTED_PAGES) == 5
 
 
 def test_each_page_renders(isolated_env):

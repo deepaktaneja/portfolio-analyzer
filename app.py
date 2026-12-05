@@ -17,7 +17,7 @@ import streamlit as st
 
 from app.components.filters import render_sidebar_filters
 from app.context import Filters, build_context
-from app.pages import data_settings, holdings_research, performance, portfolio
+from app.pages import data_settings, holdings_research, mutual_funds, performance, portfolio
 from app.shared import load_transactions
 
 st.set_page_config(page_title="ICICI Portfolio Analyzer", layout="wide")
@@ -41,6 +41,7 @@ PAGES = {
     "2 · Direct Equity": performance,
     "3 · Mutual Funds": holdings_research,
     "4 · Data & Settings": data_settings,
+    "5 · MF Annual Review": mutual_funds,
 }
 
 with st.sidebar:
