@@ -11,6 +11,7 @@ from decimal import Decimal
 
 from app.pages.holdings_research import (
     BUCKETS,
+    _bucket_pie_figure,
     _drawdown_series,
     _lot_tax_category,
     _rule_based_target_allocation,
@@ -129,3 +130,10 @@ def test_drawdown_series():
     dd = _drawdown_series(curve)
     assert dd[1][1] < 0  # trough after peak
     assert dd[2][1] >= 0  # recovers above the peak
+
+
+def test_bucket_pie_figure_labels_and_values():
+    fig = _bucket_pie_figure({"Large Cap": 60.0, "Debt": 40.0})
+    trace = fig.data[0]
+    assert list(trace.labels) == ["Large Cap", "Debt"]
+    assert list(trace.values) == [60.0, 40.0]

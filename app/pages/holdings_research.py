@@ -244,6 +244,28 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
     return rows, nav_by_scheme, gains_by_code, total_cost, total_mv, mf_txs
 
 
+def _bucket_pie_figure(bucket_values: dict[str, float]):
+    """Build a plotly pie figure for {bucket: value} allocation data."""
+    import plotly.graph_objects as go
+
+    labels = list(bucket_values)
+    values = [float(bucket_values[b]) for b in labels]
+    fig = go.Figure(
+        go.Pie(
+            labels=labels,
+            values=values,
+            hole=0.55,
+            marker={"colors": [BUCKET_COLORS[b] for b in labels]},
+            textinfo="percent+label",
+            textposition="inside",
+        )
+    )
+    fig.update_layout(
+        height=230, margin={"t": 10, "b": 10, "l": 10, "r": 10}, showlegend=False
+    )
+    return fig
+
+
 def _render_section1_allocation(ctx: AppContext) -> None:
     """Section 1: bucket-wise + scheme-wise cost vs market value and scheme XIRR."""
     ui.section("1 · Current Allocation & Scheme XIRR",
@@ -284,29 +306,23 @@ def _render_section1_allocation(ctx: AppContext) -> None:
         )
         ui.safe_dataframe(bdf, empty_message="No bucket data.")
     with c2:
-        import plotly.graph_objects as go
-
+        cost_series = pd.Series(
+            {b: bucket_data[b]["cost"] for b in BUCKETS if bucket_data[b]["cost"] > 0}
+        )
         mv_series = pd.Series(
             {b: bucket_data[b]["market_value"] for b in BUCKETS
              if bucket_data[b]["market_value"] > 0}
         )
-        if not mv_series.empty:
-            fig = go.Figure(
-                go.Pie(
-                    labels=list(mv_series.index),
-                    values=list(mv_series.values),
-                    hole=0.55,
-                    marker={"colors": [BUCKET_COLORS[b] for b in mv_series.index]},
-                    textinfo="percent+label",
-                    textposition="inside",
-                )
-            )
-            fig.update_layout(
-                height=330, margin={"t": 10, "b": 10, "l": 10, "r": 10}, showlegend=False
-            )
-            st.plotly_chart(fig, width="stretch")
+        st.caption("Allocated by invested (cost) amount")
+        if not cost_series.empty:
+            st.plotly_chart(_bucket_pie_figure(dict(cost_series)), width="stretch")
         else:
-            st.caption("No allocation data.")
+            st.caption("No cost data.")
+        st.caption("Allocated by market value")
+        if not mv_series.empty:
+            st.plotly_chart(_bucket_pie_figure(dict(mv_series)), width="stretch")
+        else:
+            st.caption("No market value data.")
 
     # ---- Blended portfolio XIRR from combined MF cash flows ----
     end_s = (
