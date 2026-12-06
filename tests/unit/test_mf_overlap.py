@@ -67,6 +67,30 @@ def test_asset_class_concentration():
     assert res["buckets"]["Debt"] == 40.0
 
 
+def test_asset_class_for_scheme_keywords():
+    assert overlap.asset_class_for_scheme(None, None, "NASDAQ 100 Index Fund") == "International fund"
+    assert overlap.asset_class_for_scheme(None, None, "FTI USBF Super Inst Plan") == "International fund"
+    assert overlap.asset_class_for_scheme(None, None, "International Fund") == "International fund"
+    assert overlap.asset_class_for_scheme(None, None, "HDFC Arbitrage Fund") == "Debt"
+    assert overlap.asset_class_for_scheme(None, None, "SBI Large Cap Fund") == "Large Cap"
+    assert overlap.asset_class_for_scheme(None, None, "HDFC Mid Cap Fund") == "Mid Cap"
+    assert overlap.asset_class_for_scheme(None, None, "FT Small Cap DP G") == "Small Cap"
+    assert overlap.asset_class_for_scheme(None, None, "Nifty 50 Index Fund") == "Equity"
+
+
+def test_asset_class_concentration_separates_international_fund():
+    res = overlap.asset_class_concentration(
+        {"A": 60.0, "B": 40.0}, {"A": "Equity", "B": "International fund"}
+    )
+    assert res["buckets"]["Equity"] == 60.0
+    assert res["buckets"]["International fund"] == 40.0
+
+
+def test_asset_class_concentration_skips_zero_weights():
+    res = overlap.asset_class_concentration({"A": 60.0, "B": 0.0}, {"A": "Equity", "B": "Debt"})
+    assert res["buckets"] == {"Equity": 100.0}
+
+
 def test_disclosure_status_labels():
     holdings = {"A": HOLDS["A"], "B": []}
     as_of = {"A": "2026-11-01", "B": None}

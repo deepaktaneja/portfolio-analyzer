@@ -1,6 +1,9 @@
 """Mutual Funds Annual Review & Rebalancing (page 3 — Mutual Funds).
 
-Four sections, all scoped by the active Person / Family filter:
+A legacy summary block (period-scoped MF metrics, scheme table, asset-class
+concentration bar chart, fund overlap, fund quality) is rendered first,
+followed by four Annual Review & Rebalancing sections, all scoped by the
+active Person / Family filter:
   1. Current Allocation & Scheme XIRR
   2. AI-Assisted Target Allocation (Current vs. Desired)
   3. Interactive Allocation Backtester (Tweaks + Calendar Returns & Drawdowns)
@@ -152,7 +155,7 @@ def classify_bucket(
     if code and code in overrides:
         return overrides[code], "override"
     text = f"{category or ''} {scheme_name or ''}".lower()
-    if any(k in text for k in ("international", "foreign", "overseas")):
+    if any(k in text for k in ("international", "foreign", "overseas", "usbf", "nasdaq", "intl")):
         return "International", "metadata"
     if any(
         k in text
@@ -1027,14 +1030,116 @@ def _render_section4_tax_plan(ctx: AppContext) -> None:
                    "(based on FY 2026-27 rules and lot-level holding periods).")
 
 
+def _render_legacy_summary(ctx: AppContext) -> None:
+    """Original page-3 Mutual Funds summary block.
+
+    Period-scoped metrics (MF Value / Invested / Gain / MF XIRR), the scheme
+    table, the asset-class concentration bar chart, fund overlap and the
+    fund quality assessment.
+    """
+    import pandas as pd
+
+    from app.mf_ui import scheme_table
+    from app.pages.portfolio import (
+        _MF_DIV,
+        _MF_IN,
+        _MF_OUT,
+        _blended_xirr,
+        _mf_cost_basis_upto,
+        _mf_scope,
+        _mf_value_at,
+        _period_bounds,
+        _year_options,
+    )
+
+    f = ctx.filters
+    st.markdown("### Mutual Funds")
+    st.caption("Mutual fund returns, holdings, overlap and quality.")
+    mf, nav_by_scheme, mf_txs, _folder = _mf_scope(ctx)
+    if not mf.get("has_mf_data"):
+        st.info("Import MF statements + NAVs in Data & Settings to view MF analytics.")
+    else:
+        opts = _year_options(ctx.txs, mf_txs, f)
+        if st.session_state.get("mf3_period") not in opts:
+            st.session_state["mf3_period"] = "Since inception"
+        sel = st.selectbox("Period", opts, key="mf3_period")
+        ps, pe = _period_bounds(f, sel)
+        valid = ps is not None and pe is not None and ps <= pe
+        mf_val = float(mf.get("total_value") or 0)
+        mf_inv = float(mf.get("total_invested") or 0)
+        mf_xirr = None
+        if valid:
+            mf_val = _mf_value_at(mf_txs, nav_by_scheme, pe)
+            mf_inv = _mf_cost_basis_upto(mf_txs, pe)
+            me_s = str(pe)[:10]
+            flows: list[tuple[str, float]] = []
+            for t in mf_txs or []:
+                d = str(t.get("trade_date") or "")[:10]
+                if not d or d > me_s:
+                    continue
+                side = str(t.get("side") or "").upper()
+                amt = abs(float(t.get("amount") or 0))
+                if side in _MF_IN:
+                    flows.append((d, -amt))
+                elif side in _MF_OUT or side in _MF_DIV:
+                    flows.append((d, amt))
+            if mf_val > 0:
+                flows.append((me_s, mf_val))
+            mf_xirr = _blended_xirr([], flows)
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("MF Value", inr(mf_val))
+        c2.metric("Invested", inr(mf_inv))
+        c3.metric("Gain", inr(mf_val - mf_inv))
+        c4.metric("MF XIRR", fmt_pct(mf_xirr) if mf_xirr is not None else "N/A")
+        if valid:
+            st.caption(f"Values as of {str(pe)[:10]} (cost basis + latest NAV).")
+        df = scheme_table(mf)
+        if not df.empty:
+            disp = df.copy()
+            for col in ("xirr", "1y", "3y", "5y", "volatility", "max_drawdown"):
+                if col in disp.columns:
+                    disp[col] = disp[col].map(
+                        lambda v: f"{v * 100:.1f}%" if isinstance(v, (int, float)) else v
+                    )
+            ui.safe_dataframe(disp)
+        ac = mf.get("asset_class_concentration", {}).get("buckets", {})
+        if ac:
+            st.markdown("##### Asset-class concentration")
+            st.bar_chart(pd.Series(ac))
+        pairs = mf.get("overlap", {}).get("pairs", [])
+        if pairs:
+            st.markdown("##### Fund overlap")
+            odf = pd.DataFrame(pairs)[
+                ["scheme_a", "scheme_b", "common_count", "jaccard", "weight_overlap_pct"]
+            ]
+            ui.safe_dataframe(odf)
+            for p in mf.get("overlap_flagged", []):
+                st.warning(
+                    f"High overlap: {p.get('scheme_a')} / {p.get('scheme_b')} "
+                    f"({p.get('weight_overlap_pct', 0):.1f}%)."
+                )
+        qrows = mf.get("quality", [])
+        if qrows:
+            st.markdown("##### Fund quality assessment")
+            qdf = pd.DataFrame([
+                {
+                    "scheme": q.get("scheme_name") or q.get("scheme_code"),
+                    "rating": q.get("rating"),
+                    "score": q.get("overall_score"),
+                }
+                for q in qrows
+            ])
+            ui.safe_dataframe(qdf)
+
+
 def render(ctx: AppContext) -> None:
     """Entry point for the Mutual Funds Annual Review & Rebalancing page."""
-    st.markdown("### Mutual Funds — Annual Review & Rebalancing")
     person = getattr(ctx.filters, "person_name", None) or "All people"
     st.caption(
         f"Person / Family scope: **{person}**. All sections reuse the cached MF context "
         "(mf.service / mf.data) and are read-only except the manual bucket-override map below."
     )
+    _render_legacy_summary(ctx)
 
     with st.expander("Manual bucket overrides (SQLite) — correct any misclassified scheme",
                      expanded=False):

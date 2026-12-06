@@ -160,11 +160,51 @@ def market_cap_concentration(exposure: list[dict]) -> dict:
     return _concentration(agg)
 
 
+def asset_class_for_scheme(scheme_code: str | None, category: str | None,
+                          scheme_name: str | None) -> str:
+    """Map a scheme to an asset-class label.
+
+    Mirrors the page bucket classifier keyword rules so that international
+    funds (e.g. US/NASDAQ funds) are separated from the domestic equity
+    classes.
+    """
+    text = f"{category or ''} {scheme_name or ''}".lower()
+    if any(k in text for k in ("international", "foreign", "overseas", "usbf", "nasdaq", "intl")):
+        return "International fund"
+    if any(
+        k in text
+        for k in (
+            "debt", "liquid", "overnight", "gilt", "bond", "corporate bond",
+            "credit risk", "money market", "psu", "sdl",
+        )
+    ):
+        return "Debt"
+    if any(
+        k in text
+        for k in ("large cap", "flexi cap", "focused", "dividend yield",
+                  "value fund", "contra")
+    ):
+        return "Large Cap"
+    if "mid cap" in text:
+        return "Mid Cap"
+    if "small cap" in text:
+        return "Small Cap"
+    if any(k in text for k in ("hybrid", "balanced", "multi asset", "arbitrage",
+                               "equity savings")):
+        return "Debt"
+    return "Equity"
+
+
 def asset_class_concentration(scheme_weights: dict[str, float],
                              scheme_asset_class: dict[str, str]) -> dict:
-    """Aggregate MF value by asset class (Equity/Debt/Hybrid/Gold/Other)."""
+    """Aggregate MF value by asset class (Equity/Debt/Large Cap/Mid Cap/Small Cap/International fund)."""
     agg: dict[str, float] = {}
     for scheme, w in (scheme_weights or {}).items():
+        try:
+            if float(w) <= 0:
+                continue
+        except (TypeError, ValueError):
+            continue
         cls = scheme_asset_class.get(scheme, "Equity")
         try:
             agg[cls] = agg.get(cls, 0.0) + float(w)

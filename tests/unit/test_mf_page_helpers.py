@@ -32,6 +32,12 @@ def test_classify_bucket_metadata_keywords():
     assert classify_bucket(None, None, "Hybrid Fund", {}) == ("Debt", "metadata")
 
 
+def test_classify_bucket_us_nasdaq_keywords():
+    assert classify_bucket(None, None, "NASDAQ 100 Index Fund - DP-Growth", {}) == ("International", "metadata")
+    assert classify_bucket(None, None, "FTI USBF Super Inst Plan - DP - Growth", {}) == ("International", "metadata")
+    assert classify_bucket(None, None, "FTI USBF-DP Super Inst Plan-Seg. Portfolio1-Gr.", {}) == ("International", "metadata")
+
+
 def test_classify_bucket_fallback():
     assert classify_bucket(None, None, None, {}) == ("Large Cap", "fallback")
 

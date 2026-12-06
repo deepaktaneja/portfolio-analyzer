@@ -117,7 +117,6 @@ def build_mf_context(
     fund_metadata: dict[str, dict] | None = None,
     direct_holdings: dict[str, float] | None = None,
     benchmark_nav_by_scheme: dict[str, list[tuple[str, float]]] | None = None,
-    asset_class_by_scheme: dict[str, str] | None = None,
     end_date: str | None = None,
 ) -> dict:
     """Build the full MF analytics context from already-loaded inputs (deterministic)."""
@@ -168,7 +167,13 @@ def build_mf_context(
     combined = overlap.combine_with_direct_equity(indirect, direct_holdings or {})
     sector_conc = overlap.sector_concentration(combined)
     marketcap_conc = overlap.market_cap_concentration(combined)
-    asset_class_conc = overlap.asset_class_concentration(scheme_weights, asset_class_by_scheme or {})
+    scheme_asset_class = {
+        r["scheme_code"]: overlap.asset_class_for_scheme(
+            r["scheme_code"], r.get("category"), r.get("scheme_name")
+        )
+        for r in scheme_rows
+    }
+    asset_class_conc = overlap.asset_class_concentration(scheme_weights, scheme_asset_class)
 
     quality_rows: list[dict] = []
     for r in scheme_rows:
