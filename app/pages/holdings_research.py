@@ -1,9 +1,9 @@
 """Mutual Funds Annual Review & Rebalancing (page 3 — Mutual Funds).
 
-A legacy summary block (period-scoped MF metrics, scheme table, asset-class
-concentration bar chart, fund overlap, fund quality) is rendered first,
-followed by four Annual Review & Rebalancing sections, all scoped by the
-active Person / Family filter:
+A legacy summary block (period dropdown + period-scoped MF metrics:
+MF Value / Invested / Gain / MF XIRR) is rendered first, followed by four
+Annual Review & Rebalancing sections, all scoped by the active Person /
+Family filter:
   1. Current Allocation & Scheme XIRR
   2. AI-Assisted Target Allocation (Current vs. Desired)
   3. Interactive Allocation Backtester (Tweaks + Calendar Returns & Drawdowns)
@@ -1047,15 +1047,12 @@ def _render_section4_tax_plan(ctx: AppContext) -> None:
 
 
 def _render_legacy_summary(ctx: AppContext) -> None:
-    """Original page-3 Mutual Funds summary block.
+    """Legacy page-3 Mutual Funds summary block.
 
-    Period-scoped metrics (MF Value / Invested / Gain / MF XIRR), the scheme
-    table, the asset-class concentration bar chart, fund overlap and the
-    fund quality assessment.
+    Period dropdown + period-scoped metrics (MF Value / Invested / Gain /
+    MF XIRR). The scheme table, asset-class concentration, fund overlap and
+    fund quality live in the Annual Review tabs.
     """
-    import pandas as pd
-
-    from app.mf_ui import scheme_table
     from app.pages.portfolio import (
         _MF_DIV,
         _MF_IN,
@@ -1070,7 +1067,7 @@ def _render_legacy_summary(ctx: AppContext) -> None:
 
     f = ctx.filters
     st.markdown("### Mutual Funds")
-    st.caption("Mutual fund returns, holdings, overlap and quality.")
+    st.caption("Mutual fund returns and period-scoped metrics.")
     mf, nav_by_scheme, mf_txs, _folder = _mf_scope(ctx)
     if not mf.get("has_mf_data"):
         st.info("Import MF statements + NAVs in Data & Settings to view MF analytics.")
@@ -1109,43 +1106,6 @@ def _render_legacy_summary(ctx: AppContext) -> None:
         c4.metric("MF XIRR", fmt_pct(mf_xirr) if mf_xirr is not None else "N/A")
         if valid:
             st.caption(f"Values as of {str(pe)[:10]} (cost basis + latest NAV).")
-        df = scheme_table(mf)
-        if not df.empty:
-            disp = df.copy()
-            for col in ("xirr", "1y", "3y", "5y", "volatility", "max_drawdown"):
-                if col in disp.columns:
-                    disp[col] = disp[col].map(
-                        lambda v: f"{v * 100:.1f}%" if isinstance(v, (int, float)) else v
-                    )
-            ui.safe_dataframe(disp)
-        ac = mf.get("asset_class_concentration", {}).get("buckets", {})
-        if ac:
-            st.markdown("##### Asset-class concentration")
-            st.bar_chart(pd.Series(ac))
-        pairs = mf.get("overlap", {}).get("pairs", [])
-        if pairs:
-            st.markdown("##### Fund overlap")
-            odf = pd.DataFrame(pairs)[
-                ["scheme_a", "scheme_b", "common_count", "jaccard", "weight_overlap_pct"]
-            ]
-            ui.safe_dataframe(odf)
-            for p in mf.get("overlap_flagged", []):
-                st.warning(
-                    f"High overlap: {p.get('scheme_a')} / {p.get('scheme_b')} "
-                    f"({p.get('weight_overlap_pct', 0):.1f}%)."
-                )
-        qrows = mf.get("quality", [])
-        if qrows:
-            st.markdown("##### Fund quality assessment")
-            qdf = pd.DataFrame([
-                {
-                    "scheme": q.get("scheme_name") or q.get("scheme_code"),
-                    "rating": q.get("rating"),
-                    "score": q.get("overall_score"),
-                }
-                for q in qrows
-            ])
-            ui.safe_dataframe(qdf)
 
 
 def render(ctx: AppContext) -> None:
