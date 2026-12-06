@@ -3,6 +3,7 @@ Provides stock replacement simulation and historical backtesting capabilities.
 """
 from __future__ import annotations
 
+from accounting.fifo import _to_date
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -444,4 +445,194 @@ def calculate_portfolio_mf_xirr(
 
     return {
         "xirr": float(xv), "annualized": ann, "cashflows": flows, "reason": None,
+    }
+
+
+def _normalize_series(series: list[tuple[str, float]]) -> list[tuple]:
+    from mf.analytics import to_series
+
+    return to_series(series)
+
+
+def _first_on_or_after(series: list[tuple], on) -> tuple | None:
+    for d, v in series:
+        if d >= on:
+            return (d, v)
+    return None
+
+
+def _last_on_or_before(series: list[tuple], on) -> tuple | None:
+    best: tuple | None = None
+    for d, v in series:
+        if d <= on:
+            best = (d, v)
+        else:
+            break
+    return best
+
+
+def backtest_allocation(
+    nav_series_by_code: dict[str, list[tuple[str, float]]],
+    weights: dict[str, float],
+    start_date,
+    end_date,
+    rebalance: str = "monthly",
+    base_value: float = 100.0,
+) -> dict:
+    """Backtest a target allocation across MF schemes.
+
+    ``nav_series_by_code`` maps scheme_code -> (date, NAV) series (cached AMFI
+    NAVs, optionally already blended with category-index proxies by the caller).
+    ``weights`` maps scheme_code -> target weight (fractions that must sum to 1).
+
+    Simulates a base investment rebalanced at the chosen cadence
+    ("monthly" | "none") over [start_date, end_date], returning the equity
+    curve plus CAGR, max drawdown, annualised volatility and Sharpe ratio.
+
+    Pure/deterministic given the input series: no network, no side effects.
+    """
+    from datetime import date as _date
+
+    from mf import analytics as _ma
+
+    sd = _to_date(start_date) if not isinstance(start_date, _date) else start_date
+    ed = _to_date(end_date) if not isinstance(end_date, _date) else end_date
+    if sd is None or ed is None or ed <= sd:
+        return {
+            "curve": [], "kpis": {}, "calendar_returns": {},
+            "reason": "invalid_period", "missing_series": [],
+        }
+
+    series: dict[str, list[tuple]] = {}
+    missing: list[str] = []
+    for code, w in (weights or {}).items():
+        if w <= 0:
+            continue
+        recs = nav_series_by_code.get(code) or []
+        s = _normalize_series(recs)
+        if not s:
+            missing.append(code)
+            continue
+        series[code] = s
+
+    if not series:
+        return {
+            "curve": [], "kpis": {}, "calendar_returns": {},
+            "reason": "no_series", "missing_series": missing,
+        }
+
+    def _nav_at(code: str, on: _date) -> float | None:
+        pair = _first_on_or_after(series[code], on)
+        if pair is None:
+            pair = _last_on_or_before(series[code], on)
+        return None if pair is None else pair[1]
+
+    rebalance_dates: list[_date] = []
+    if (rebalance or "").lower() == "monthly":
+        cur = _date(sd.year, sd.month, 1)
+        while cur <= ed:
+            nxt = _date(cur.year + 1, 1, 1) if cur.month == 12 else _date(cur.year, cur.month + 1, 1)
+            me = nxt - timedelta(days=1)
+            rebalance_dates.append(min(me, ed))
+            cur = nxt
+    else:
+        rebalance_dates = [sd]
+
+    units: dict[str, float] = {}
+    start_value = base_value
+    for code, w in weights.items():
+        if code not in series or w <= 0:
+            continue
+        px = _nav_at(code, sd)
+        if not px or px <= 0:
+            continue
+        units[code] = (start_value * w) / px
+
+    curve: list[tuple[str, float]] = []
+    for rb in rebalance_dates:
+        total = 0.0
+        prices: dict[str, float] = {}
+        for code, u in units.items():
+            if u <= 0:
+                continue
+            px = _nav_at(code, rb)
+            if px and px > 0:
+                prices[code] = px
+                total += u * px
+        if total <= 0:
+            continue
+        curve.append((rb.isoformat(), round(total, 2)))
+        for code, w in weights.items():
+            if code not in prices or w <= 0:
+                continue
+            units[code] = (total * w) / prices[code]
+
+    if curve and curve[-1][0] != ed.isoformat():
+        total = 0.0
+        for code, u in units.items():
+            if u <= 0:
+                continue
+            px = _nav_at(code, ed)
+            if px and px > 0:
+                total += u * px
+        if total > 0:
+            curve.append((ed.isoformat(), round(total, 2)))
+
+    if len(curve) < 2:
+        return {
+            "curve": curve, "kpis": {}, "calendar_returns": {},
+            "reason": "insufficient_points", "missing_series": missing,
+        }
+
+    xs = [d for d, _ in curve]
+    vals = [v for _, v in curve]
+    total_ret = vals[-1] / vals[0] - 1.0
+    days = (ed - sd).days
+    cagr = (1.0 + total_ret) ** (365.0 / days) - 1.0 if days > 0 and (1.0 + total_ret) > 0 else None
+
+    monthly_rets: list[tuple[str, float]] = []
+    for i in range(1, len(vals)):
+        if vals[i - 1] > 0:
+            monthly_rets.append((xs[i], vals[i] / vals[i - 1] - 1.0))
+
+    vol = _ma.annualized_volatility([r for _, r in monthly_rets], periods_per_year=12)
+    sharpe = _ma.sharpe_ratio([r for _, r in monthly_rets], risk_free_annual=0.06, periods_per_year=12)
+    curve_dt = [(_to_date(d), v) for d, v in curve]
+    mdd = _ma.max_drawdown(curve_dt)
+
+    calendar: dict[str, float | None] = {}
+    years = sorted({_date.fromisoformat(d[:10]).year for d in xs})
+    for y in years:
+        ys = _date(y, 1, 1)
+        ye = _date(y, 12, 31)
+        ys = max(ys, sd)
+        ye = min(ye, ed)
+        v_start = _last_on_or_before(curve_dt, ys)
+        if v_start is None and curve_dt:
+            v_start = curve_dt[0]
+        v_end = _last_on_or_before(curve_dt, ye)
+        if v_start and v_end and v_start[1] > 0:
+            calendar[str(y)] = round((v_end[1] / v_start[1] - 1.0) * 100.0, 2)
+        else:
+            calendar[str(y)] = None
+
+    kpis = {
+        "start_value": round(vals[0], 2),
+        "end_value": round(vals[-1], 2),
+        "total_return_pct": round(total_ret * 100.0, 2),
+        "cagr_pct": round(cagr * 100.0, 2) if cagr is not None else None,
+        "max_drawdown_pct": round(mdd["max_drawdown"] * 100.0, 2) if mdd else None,
+        "mdd_peak": mdd["peak_date"] if mdd else None,
+        "mdd_trough": mdd["trough_date"] if mdd else None,
+        "annualized_volatility_pct": round(vol * 100.0, 2) if vol is not None else None,
+        "sharpe_ratio": round(sharpe, 2) if sharpe is not None else None,
+        "points": len(curve),
+    }
+
+    return {
+        "curve": curve,
+        "kpis": kpis,
+        "calendar_returns": calendar,
+        "reason": None,
+        "missing_series": missing,
     }

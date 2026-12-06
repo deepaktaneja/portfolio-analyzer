@@ -1,10 +1,27 @@
 """MF accounting & XIRR engine (Stage 3/4)."""
 from __future__ import annotations
 
+from datetime import date, datetime
 from decimal import Decimal
 
 from models.mf import MFTransaction
 from src.xirr import annualize_pct, compute_xirr
+
+TOL = 1e-9
+
+
+def _to_date(v):
+    if isinstance(v, date) and not isinstance(v, datetime):
+        return v
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, str):
+        for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d-%b-%Y", "%d %b %Y"):
+            try:
+                return datetime.strptime(v.strip(), fmt).date()
+            except ValueError:
+                continue
+    raise ValueError(f"Cannot parse date: {v!r}")
 
 # --- Stage 11 audit: normalised side classification & field accessors -------
 # Compared against UPPER-cased sides so lower/upper source values behave identically.
@@ -265,6 +282,63 @@ def calculate_realized_unrealized_gains(transactions: list, nav_data: dict[str, 
             "redeemed": float(g["redeemed"]),
             "realized_gain": float(g["realized"]),
             "unrealized_gain": float(unrealized),
+            "remaining_cost": float(g["remaining_cost"]),
             "missing_nav": nav <= 0,
         }
     return result
+
+
+def get_scheme_fifo_lots(
+    transactions: list, scheme_code: str, as_of_date: str | None = None
+) -> list[dict]:
+    """Return FIFO lots still held for one MF scheme as of ``as_of_date``.
+
+    Each lot is ``{"units", "cost", "unit_cost", "date", "source"}`` ordered
+    oldest-first. ``cost`` is the remaining FIFO cost of the lot and
+    ``unit_cost`` = cost / units. Uses the same BUY/SELL side classification as
+    :func:`build_folio_units`. Read-only: transactions are not mutated.
+
+    This is used by the tax-aware rebalancing planner to decide which lots are
+    long-term (>12m equity / >24m international) versus short-term, and to
+    estimate per-unit capital gains before any trade is suggested.
+    """
+    cutoff = _to_date(as_of_date) if as_of_date is not None else None
+    target = str(scheme_code).strip().upper()
+    lots: list[list] = []  # [units, unit_cost, date]
+    for t in sorted((transactions or []), key=lambda x: str(_date_r(x) or "")):
+        if _sid_r(t) != target:
+            continue
+        d = _date_r(t)
+        if cutoff is not None and d is not None and _to_date(d) > cutoff:
+            continue
+        side = _side_r(t)
+        units = _units_r(t)
+        amt = _amount_r(t)
+        if side in BUY_SIDES:
+            if units > TOL:
+                lots.append([units, (amt / units) if units > 0 else Decimal(0), d])
+        elif side in SELL_SIDES:
+            remaining = units
+            i = 0
+            while remaining > TOL and i < len(lots):
+                lot = lots[i]
+                take = min(remaining, lot[0])
+                lot[0] -= take
+                remaining -= take
+                if lot[0] <= TOL:
+                    lots.pop(i)
+                else:
+                    i += 1
+    out: list[dict] = []
+    for units, unit_cost, d in lots:
+        if units > TOL:
+            out.append(
+                {
+                    "units": float(units),
+                    "cost": float(units * unit_cost),
+                    "unit_cost": float(unit_cost),
+                    "date": d.isoformat() if hasattr(d, "isoformat") else str(d),
+                    "source": "trade",
+                }
+            )
+    return out
