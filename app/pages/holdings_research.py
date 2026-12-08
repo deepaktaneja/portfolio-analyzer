@@ -14,11 +14,16 @@ Reuses: mf.service, mf.analytics, mf.backtesting, mf.accounting, mf.data,
 
 Nothing here touches Stage 4C (performance/stage4_*), the equity backtest, or
 any existing equity page.
+
+The page also renders the Mutual Funds (MF) feature documentation
+(docs/MUTUAL_FUNDS.md) in a "Mutual Funds (MF) — Documentation" expander.
 """
 from __future__ import annotations
 
+import math
 import re
 from datetime import date, datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -35,24 +40,29 @@ from market_data.repository import MarketDataStore
 from mf.accounting import calculate_realized_unrealized_gains, get_scheme_fifo_lots
 from mf.backtesting import backtest_allocation
 from mf.data import MFDataService
-from mf.service import (
-    BUY_SIDES,
-    DIVIDEND_SIDES,
-    SELL_SIDES,
-    _load_transactions_from_folder,
-)
+from mf.portfolio import refresh_all_holdings
+from mf.service import _load_transactions_from_folder
 from models.mf_analytics import get_mf_analytics_engine
-from src.xirr import annualize_pct, compute_xirr
+from src.xirr import annualize_pct
 
 UTC = ZoneInfo("UTC")
 
-BUCKETS: list[str] = ["Large Cap", "Mid Cap", "Small Cap", "International", "Debt"]
+BUCKETS: list[str] = ["Large Cap", "Mid Cap", "Small Cap", "Hybrid", "International", "Debt"]
 BUCKET_COLORS = {
     "Large Cap": "#1f77b4",
     "Mid Cap": "#ff7f0e",
     "Small Cap": "#2ca02c",
+    "Hybrid": "#17becf",
     "International": "#d62728",
     "Debt": "#9467bd",
+}
+ASSET_CLASS_COLORS = {
+    "Equity": "#1f77b4",
+    "Debt": "#9467bd",
+    "International fund": "#d62728",
+    "Cash/Other": "#8c564b",
+    "Cash": "#8c564b",
+    "International": "#d62728",
 }
 LTCG_EXEMPTION = 1_25_000.0  # ₹1.25 lakh equity LTCG exemption per PAN (FY 2026-27)
 EQUITY_STCG_RATE = 0.20      # equity STCG (holding <= 12 months)
@@ -140,36 +150,65 @@ def delete_bucket_override(scheme_code: str) -> None:
         pass
 
 
+def load_fund_house_map() -> dict[str, str]:
+    """Return {scheme_code: fund_house} from the MF analytics DB."""
+    try:
+        engine = get_mf_analytics_engine()
+        with engine.begin() as conn:
+            rows = conn.execute(
+                sql_text("SELECT scheme_code, fund_house FROM mf_fund_metadata")
+            ).fetchall()
+        return {str(r[0]).strip().upper(): str(r[1]).strip() for r in rows if r[1]}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def classify_bucket(
     scheme_code: str | None,
     category: str | None,
     scheme_name: str | None,
     overrides: dict[str, str],
 ) -> tuple[str, str]:
-    """Classify one scheme into one of the 5 buckets.
+    """Classify one scheme into a bucket.
 
-    Resolution order: (1) manual SQLite override, (2) scheme-category metadata,
-    (3) keyword fallback on scheme name. Returns (bucket, source).
+    Resolution order: (1) manual SQLite override, (2) scheme-category
+    metadata, (3) keyword rules on scheme name. Schemes that match no
+    rule are returned as ``(None, "unmapped")`` — they are never
+    silently dumped into the "Large Cap" bucket.
     """
     code = str(scheme_code or "").strip().upper()
     if code and code in overrides:
         return overrides[code], "override"
-    text = f"{category or ''} {scheme_name or ''}".lower()
+    cat = (category or "").strip()
+    name = (scheme_name or "").strip()
+    cat_l = cat.lower()
+    name_l = name.lower()
+    text = f"{cat_l} {name_l}"
+    # (1) international keywords
     if any(k in text for k in ("international", "foreign", "overseas", "usbf", "nasdaq", "intl")):
         return "International", "metadata"
-    if any(
-        k in text
-        for k in (
-            "debt", "liquid", "overnight", "gilt", "bond", "corporate bond",
-            "credit risk", "money market", "psu", "sdl",
-        )
-    ):
+    # (2) SEBI category-first mapping.
+    if "debt scheme" in cat_l:
         return "Debt", "metadata"
-    if any(
-        k in text
-        for k in ("large cap", "flexi cap", "focused", "dividend yield",
-                  "value fund", "contra")
-    ):
+    if "hybrid scheme" in cat_l:
+        if "conservative" in text:
+            return "Debt", "metadata"
+        return "Hybrid", "metadata"
+    if any(k in cat_l for k in ("large cap", "mid cap", "small cap")):
+        if "large cap" in cat_l:
+            return "Large Cap", "metadata"
+        if "mid cap" in cat_l:
+            return "Mid Cap", "metadata"
+        return "Small Cap", "metadata"
+    # (3) keyword fallbacks (scheme-name based).
+    if any(k in text for k in ("debt", "liquid", "overnight", "gilt", "bond", "corporate bond",
+                               "credit risk", "money market", "psu", "sdl",
+                               "short term", "ultra short term", "dynamic term",
+                               "medium term", "low duration", "mip")):
+        return "Debt", "metadata"
+    if any(k in text for k in ("large cap", "flexi cap", "focused", "dividend yield",
+                               "value fund", "contra",
+                               "nifty 50", "nifty 100", "nifty 200", "nifty 500")):
         return "Large Cap", "metadata"
     if "mid cap" in text:
         return "Mid Cap", "metadata"
@@ -177,8 +216,10 @@ def classify_bucket(
         return "Small Cap", "metadata"
     if any(k in text for k in ("hybrid", "balanced", "multi asset", "arbitrage",
                                "equity savings")):
-        return "Debt", "metadata"
-    return "Large Cap", "fallback"
+        if "conservative" in text:
+            return "Debt", "metadata"
+        return "Hybrid", "metadata"
+    return None, "unmapped"
 
 
 def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float, list]:
@@ -206,10 +247,14 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
     gains_by_code = calculate_realized_unrealized_gains(mf_txs, nav_data) or {}
 
     overrides = load_bucket_overrides()
+    fund_houses = load_fund_house_map()
     rows: list[dict] = []
     for r in mf.get("scheme_rows", []):
         code = str(r.get("scheme_code") or "")
         name = r.get("scheme_name") or code
+        house = fund_houses.get(code.upper())
+        if house and house not in name:
+            name = f"{house} {name}"
         category = r.get("category")
         bucket, bsrc = classify_bucket(code, category, name, overrides)
         mv = float(r.get("current_value") or 0)
@@ -244,7 +289,12 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
     return rows, nav_by_scheme, gains_by_code, total_cost, total_mv, mf_txs
 
 
-def _bucket_pie_figure(bucket_values: dict[str, float]):
+def _pie_color(label: str) -> str:
+    """Color lookup for pie slices (bucket labels or asset-class labels)."""
+    return BUCKET_COLORS.get(label) or ASSET_CLASS_COLORS.get(label) or "#1f77b4"
+
+
+def _bucket_pie_figure(bucket_values: dict[str, float], top_margin: int = 10):
     """Build a plotly pie figure for {bucket: value} allocation data."""
     import plotly.graph_objects as go
 
@@ -255,136 +305,735 @@ def _bucket_pie_figure(bucket_values: dict[str, float]):
             labels=labels,
             values=values,
             hole=0.55,
-            marker={"colors": [BUCKET_COLORS[b] for b in labels]},
+            marker={"colors": [_pie_color(b) for b in labels]},
             textinfo="percent+label",
             textposition="inside",
         )
     )
     fig.update_layout(
-        height=230, margin={"t": 10, "b": 10, "l": 10, "r": 10}, showlegend=False
+        height=230,
+        margin={"t": top_margin, "b": 10, "l": 10, "r": 10},
+        showlegend=False,
     )
     return fig
 
 
-def _render_section1_allocation(ctx: AppContext) -> None:
-    """Section 1: bucket-wise + scheme-wise cost vs market value and scheme XIRR."""
-    ui.section("1 · Current Allocation & Scheme XIRR",
-               "Bucket-wise and scheme-wise cost vs market value, plus scheme-level XIRR.")
-    rows, _nav, _gains, total_cost, total_mv, mf_txs = _scheme_rows(ctx)
-    if not rows:
-        st.info(
-            "No mutual fund data found for the selected person. "
-            "Import MF statements (and NAVs) in Data & Settings to view this section."
-        )
-        return
+# Slice labels for the two donut chart sets.
+SET1_PIE_LABELS = ("Equity", "Debt", "Cash")
+SET2_PIE_LABELS = ("Large Cap", "Mid Cap", "Small Cap", "International")
 
-    # ---- Bucket breakdown ----
-    bucket_data = {b: {"cost": 0.0, "market_value": 0.0} for b in BUCKETS}
+# Look-through per-scheme allocation keys, per bucket label.
+ALLOCATION_REC_KEYS = {
+    "Equity": "equity_pct",
+    "Debt": "debt_pct",
+    "Cash": "cash_other_pct",
+    "Large Cap": "large_cap_pct",
+    "Mid Cap": "mid_cap_pct",
+    "Small Cap": "small_cap_pct",
+    "International": "international_pct",
+}
+
+
+def _weighted_bucket_allocations(
+    fund_recs: list[dict] | None, rows: list[dict], value_key: str
+) -> dict[str, float]:
+    """Portfolio-level weighted allocation buckets.
+
+    Weighted Bucket % = SUM(scheme_weight * scheme_bucket_percentage)
+    where scheme_weight = scheme invested (``cost``) or market value
+    share. Every scheme with a look-through allocation contributes
+    (funds with 0% equity, e.g. arbitrage funds, are included).
+    ``fund_recs`` are the per-scheme look-through records (keys from
+    ``ALLOCATION_REC_KEYS``); ``rows`` carry ``cost`` / ``market_value``
+    per scheme.
+    """
+    def _amount(r: dict) -> float:
+        if value_key == "cost":
+            return float(r.get("cost") or 0)
+        return float(r.get("market_value") or 0)
+
+    row_by_code = {r.get("scheme_code"): r for r in rows or []}
+    total = sum(_amount(r) for r in row_by_code.values())
+    alloc = {k: 0.0 for k in ALLOCATION_REC_KEYS}
+    wsum = 0.0
+    for rec in fund_recs or []:
+        code = rec.get("scheme_code")
+        row = row_by_code.get(code)
+        if row is None:
+            continue
+        x = _amount(row)
+        if total <= 0 or x <= 0:
+            continue
+        w = x / total
+        wsum += w
+        for k, rec_key in ALLOCATION_REC_KEYS.items():
+            pct = rec.get(rec_key)
+            if pct is not None:
+                alloc[k] += w * float(pct)
+    if wsum > 0:
+        # Renormalize when some schemes had no amount (their share is
+        # otherwise lost), so the buckets still sum to 100%.
+        for k in alloc:
+            alloc[k] /= wsum
+    return alloc
+
+
+def _set1_pie_series(alloc: dict | None) -> dict[str, float]:
+    """Set 1 pie series: Equity, Debt and Cash (only slices > 0).
+
+    ``alloc`` is the portfolio-level weighted allocation
+    (``Weighted Bucket %`` per bucket label). International is
+    intentionally not a top-level slice here: the international
+    equity is already part of the Equity %.
+    """
+    if not alloc:
+        return {}
+    out: dict[str, float] = {}
+    for l in SET1_PIE_LABELS:
+        v = float(alloc.get(l) or 0)
+        if v > 0:
+            out[l] = v
+    return out
+
+
+def _set2_pie_series(alloc: dict | None) -> dict[str, float]:
+    """Set 2 pie series: Large, Mid, Small, International, normalized
+    so they sum to 100% of the Equity portion."""
+    if not alloc:
+        return {}
+    eq = float(alloc.get("Equity") or 0.0)
+    out: dict[str, float] = {}
+    for b in SET2_PIE_LABELS:
+        v = float(alloc.get(b) or 0.0)
+        if v > 0:
+            out[b] = (v / eq * 100.0) if eq > 0 else v
+    return out
+
+
+def _is_zero_balance_row(r) -> bool:
+    """True when a scheme row has a non-positive current_value or units.
+
+    Redeemed / switched-out schemes (``current_value <= 0`` or
+    ``units <= 0``) must never show up in the look-through table.
+    """
+    if not isinstance(r, dict):
+        return False
+    mv = r.get("current_value")
+    if mv is not None:
+        try:
+            if float(mv) <= 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    u = r.get("units")
+    if u is not None:
+        try:
+            if float(u) <= 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Indian Rupee / percent formatting helpers (Section 1 "clean" numbers)
+# ---------------------------------------------------------------------------
+
+def _indian_group(n: int) -> str:
+    """Indian comma grouping: 49858208 -> '4,98,58,208'."""
+    s = str(int(n))
+    if len(s) <= 3:
+        return s
+    parts = [s[-3:]]
+    s = s[:-3]
+    while len(s) > 2:
+        parts.append(s[-2:])
+        s = s[:-2]
+    parts.append(s)
+    return ",".join(reversed(parts))
+
+
+def _format_inr(amount) -> str:
+    """Indian-format a Rupee amount, rounded to whole rupees.
+
+    None / non-numeric -> '—'.
+    """
+    try:
+        v = float(amount)
+    except (TypeError, ValueError):
+        return "—"
+    if math.isnan(v):
+        return "—"
+    sign = "-" if v < 0 else ""
+    return f"{sign}₹{_indian_group(round(abs(v)))}"
+
+
+def _format_inr_compact(amount) -> str:
+    """Compact Rupee format for KPI cards: '₹4.99 Cr'."""
+    try:
+        v = float(amount)
+    except (TypeError, ValueError):
+        return "N/A"
+    if math.isnan(v):
+        return "N/A"
+    return f"₹{v / 1e7:.2f} Cr"
+
+
+def _format_pct(value, digits: int = 1) -> str:
+    """Format a percentage, e.g. 23.9 -> '23.9%'."""
+    if value is None:
+        return "—"
+    try:
+        return f"{float(value):.{digits}f}%"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _format_signed_inr(delta) -> str:
+    """Signed Rupee format: '+₹2,06,00,000' / '-₹...'; None -> '—'."""
+    if delta is None:
+        return "—"
+    try:
+        d = float(delta)
+    except (TypeError, ValueError):
+        return "—"
+    sign = "+" if d >= 0 else "-"
+    return f"{sign}{_format_inr(abs(d))}"
+
+
+def _unrealized_gain_headline(total_unreal) -> str:
+    """Compact headline for the Unrealized Gain KPI card: '+₹2.06 Cr'."""
+    if total_unreal is None:
+        return "—"
+    try:
+        v = float(total_unreal)
+    except (TypeError, ValueError):
+        return "—"
+    if v >= 0:
+        return f"+{_format_inr_compact(v)}"
+    return f"-{_format_inr_compact(-v)}"
+
+
+def _asset_split_headline(lt: dict | None) -> str:
+    """Compact headline for the True Asset Split KPI card:
+    '73.6% Eq / 26.4% Debt'."""
+    if lt is None or not lt.get("total"):
+        return "—"
+    t = lt["total"]
+    eq = float(t.get("equity_pct") or 0.0)
+    de = float(t.get("debt_pct") or 0.0)
+    return f"{eq:.1f}% Eq / {de:.1f}% Debt"
+
+
+def _compute_lookthrough(ctx: AppContext) -> dict | None:
+    """Compute the look-through allocation without rendering.
+
+    Uses the look-through engine (src.mf.lookthrough) with the disclosed
+    scheme holdings; schemes without live holdings data fall back to a
+    clearly-labelled category estimate (or are flagged missing).
+
+    Returns a dict with ``funds`` (per-scheme look-through records),
+    ``total`` (portfolio totals), ``missing`` and ``est_codes``,
+    or None when no usable data exists.
+    """
+    from src.mf import lookthrough as lt
+
+    mf = get_mf_context(ctx)
+    rows = (mf.get("scheme_rows") or []) if isinstance(mf, dict) else []
+    # Exclude zero-balance / sold schemes: they must never appear in the
+    # look-through tables (redeemed / switched-out funds).
+    rows = [r for r in rows if not _is_zero_balance_row(r)]
+    codes = [r.get("scheme_code") for r in rows if r.get("scheme_code")]
+    if not codes:
+        return None
+    try:
+        data = lt.fetch_scheme_allocations(codes)
+    except Exception:  # noqa: BLE001
+        data = {code: None for code in codes}
+    funds: list[dict] = []
+    weights: dict[str, float] = {}
+    missing: list[str] = []
     for r in rows:
-        bucket_data[r["bucket"]]["cost"] += r["cost"]
-        bucket_data[r["bucket"]]["market_value"] += r["market_value"]
+        code = r.get("scheme_code")
+        rec = data.get(code)
+        if rec is None or not rec.get("allocation"):
+            # No live holdings record: fall back to a category-based
+            # estimate (clearly labelled in the UI).
+            est = lt.scheme_allocation_from_category(
+                r.get("category"), r.get("scheme_name") or code
+            )
+            if est is None:
+                if code:
+                    missing.append(code)
+                continue
+            rec = {
+                "scheme_code": code,
+                "as_of_date": None,
+                "allocation": est,
+                "constituents": [],
+                "source": lt.SOURCE_CATEGORY,
+            }
+        else:
+            rec.setdefault("source", lt.SOURCE_AMFI)
+        try:
+            w = float(r.get("weight_pct") or 0)
+        except (TypeError, ValueError):
+            w = 0.0
+        # Explicit weights are passed to compute_look_through; zero /
+        # missing weights are treated as 0.0 and those funds are skipped.
+        weights[code] = w
+        funds.append({
+            "scheme_code": code,
+            "allocation": rec["allocation"],
+            "market_cap": rec["allocation"].get("market_cap") or {},
+            "weight": w,
+            "as_of_date": rec.get("as_of_date"),
+            "source": rec.get("source") or lt.SOURCE_AMFI,
+        })
+    if not funds:
+        return None
+    result = lt.compute_look_through(funds, weights=weights)
+    total = result["total"]
+    # Surface where each fund's numbers came from (holdings vs. category estimate).
+    source_by_code = {f.get("scheme_code"): f.get("source") for f in funds}
+    for rec in result["funds"]:
+        rec["source"] = source_by_code.get(rec.get("scheme_code"))
+    est_codes = sorted({
+        f["scheme_code"] for f in funds if f.get("source") == lt.SOURCE_CATEGORY
+    })
+    return {
+        "funds": result["funds"],
+        "total": total,
+        "missing": missing,
+        "est_codes": est_codes,
+        "codes": codes,
+    }
 
-    st.markdown("##### Asset-bucket breakdown (cost vs market value)")
-    c1, c2 = st.columns([0.55, 0.45])
+
+def _render_bucket_overrides_ui() -> None:
+    """Manual bucket override inputs (shown in the bottom expander)."""
+    ov = load_bucket_overrides()
+    if ov:
+        ui.safe_dataframe(
+            pd.DataFrame([{"Scheme code": k, "Bucket": v} for k, v in sorted(ov.items())]),
+            empty_message="No manual overrides yet.",
+        )
+        for code, bucket in list(ov.items()):
+            c1, c2, c3 = st.columns([0.45, 0.3, 0.25])
+            c1.write(f"{code} → {bucket}")
+            if c3.button("Delete", key=f"mf_ov_del_{code}"):
+                delete_bucket_override(code)
+                st.rerun()
+    c1, c2, c3 = st.columns([0.3, 0.35, 0.35])
     with c1:
-        bdf = pd.DataFrame(
-            [
-                {
-                    "Bucket": b,
-                    "Cost (₹)": round(bucket_data[b]["cost"], 2),
-                    "Market Value (₹)": round(bucket_data[b]["market_value"], 2),
-                    "Cost %": round(bucket_data[b]["cost"] / total_cost * 100, 1)
-                    if total_cost
-                    else 0.0,
-                    "MV %": round(bucket_data[b]["market_value"] / total_mv * 100, 1)
-                    if total_mv
-                    else 0.0,
-                }
-                for b in BUCKETS
-                if bucket_data[b]["market_value"] > 0
-            ]
-        )
-        ui.safe_dataframe(bdf, empty_message="No bucket data.")
+        ov_code = st.text_input("Scheme code", key="mf_ov_code")
     with c2:
-        cost_series = pd.Series(
-            {b: bucket_data[b]["cost"] for b in BUCKETS if bucket_data[b]["cost"] > 0}
-        )
-        mv_series = pd.Series(
-            {b: bucket_data[b]["market_value"] for b in BUCKETS
-             if bucket_data[b]["market_value"] > 0}
-        )
-        st.caption("Allocated by invested (cost) amount")
-        if not cost_series.empty:
-            st.plotly_chart(_bucket_pie_figure(dict(cost_series)), width="stretch")
-        else:
-            st.caption("No cost data.")
-        st.caption("Allocated by market value")
-        if not mv_series.empty:
-            st.plotly_chart(_bucket_pie_figure(dict(mv_series)), width="stretch")
-        else:
-            st.caption("No market value data.")
+        ov_bucket = st.selectbox("Bucket", BUCKETS, key="mf_ov_bucket")
+    with c3:
+        st.write("")
+        if st.button("Save override", key="mf_ov_save", use_container_width=True) and ov_code.strip():
+            save_bucket_override(ov_code.strip(), ov_bucket, "manual")
+            st.success(f"Override saved: {ov_code.strip().upper()} → {ov_bucket}")
+            st.rerun()
+    st.caption("Overrides persist in the MF analytics DB (data/mf_analytics.sqlite3) and take "
+               "precedence over category metadata and keyword fallback.")
 
-    # ---- Blended portfolio XIRR from combined MF cash flows ----
-    end_s = (
-        str(ctx.filters.end_date)[:10]
-        if getattr(ctx.filters, "end_date", None)
-        else date.today().isoformat()
-    )
+
+def _render_data_health_expander(ctx: AppContext, lt: dict | None) -> None:
+    """Bottom collapsible 'Data Health & Manual Overrides': the manual
+    bucket overrides UI plus the data-health debug info (Refresh
+    Holdings, category-estimate caption and the source badges legend)."""
+    with st.expander("Data Health & Manual Overrides", expanded=False):
+        _render_bucket_overrides_ui()
+        if lt is None:
+            return
+        if st.button("Refresh Holdings"):
+            res = refresh_all_holdings(lt.get("codes") or [])
+            parts: list[str] = []
+            if res.get("api"):
+                parts.append(f"{res['api']} scheme(s) from the MF Forecast API")
+            if res.get("amfi"):
+                parts.append(f"{res['amfi']} holding row(s) from the AMFI file source")
+            if parts:
+                st.success("; ".join(parts) + ".")
+            st.rerun()
+        if lt.get("est_codes"):
+            st.caption(
+                "Category estimates (no live holdings data) for: "
+                + ", ".join(lt["est_codes"])
+                + " — figures are approximations from scheme category/name."
+            )
+        st.caption(
+            "Source badges: API Holdings (live MF Forecast), AMFI File (imported "
+            "AMFI/AMC disclosure), Category Estimate (rule-based fallback)."
+        )
+        if lt.get("missing"):
+            st.caption(f"No live holdings data for: {', '.join(lt['missing'])}")
+
+
+def _portfolio_xirr(mf_txs: list[dict] | None, total_mv: float) -> float | None:
+    """Portfolio money-weighted XIRR from all MF transactions plus the
+    current total market value as a terminal inflow.
+
+    Returns the XIRR as a percent (annualized), or None.
+    """
+    from app.pages.portfolio import _MF_DIV, _MF_IN, _MF_OUT, _blended_xirr
+    from src.xirr import annualize_pct
+
     flows: list[tuple[str, float]] = []
-    for t in (mf_txs or []):
+    for t in mf_txs or []:
         d = str(t.get("trade_date") or "")[:10]
         if not d:
             continue
         side = str(t.get("side") or "").upper()
-        amt = abs(float(t.get("amount") or 0))
-        if amt <= 0:
+        try:
+            amt = abs(float(t.get("amount") or 0))
+        except (TypeError, ValueError):
             continue
-        if side in BUY_SIDES:
+        if side in _MF_IN:
             flows.append((d, -amt))
-        elif side in SELL_SIDES or side in DIVIDEND_SIDES:
+        elif side in (_MF_OUT | _MF_DIV):
             flows.append((d, amt))
-    if total_mv > 0:
-        flows.append((end_s, total_mv))
-    blended_xirr = compute_xirr(flows) if flows else None
+    if total_mv > 0 and flows:
+        d = max(fd for fd, _ in flows)
+        flows.append((d, total_mv))
+    res = _blended_xirr([], flows)
+    if res is None:
+        return None
+    return annualize_pct(res)
 
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Total Cost (₹)", inr(total_cost))
-    k2.metric("Market Value (₹)", inr(total_mv))
-    k3.metric("Unrealized P&L (₹)", inr(total_mv - total_cost))
-    k4.metric("Portfolio Blended XIRR",
-              fmt_pct(blended_xirr) if blended_xirr is not None else "N/A")
 
-    # ---- Scheme-level detail ----
-    st.markdown("##### Scheme-level detail (cost vs market value & XIRR)")
+def _group_xirrs(rows: list[dict] | None,
+                  lt: dict | None) -> tuple[float | None, float | None]:
+    """Equity / Debt XIRR: market-value-weighted average of the scheme
+    XIRRs grouped by the look-through equity / debt exposure."""
+    alloc_by_code: dict[str, dict] = {}
+    for f in (lt or {}).get("funds") or []:
+        alloc_by_code[f.get("scheme_code")] = _fund_allocation(f)
+    eq_w = eq_v = de_w = de_v = 0.0
+    for r in rows or []:
+        alloc = alloc_by_code.get(r.get("scheme_code"))
+        if alloc is None:
+            continue
+        w = float(r.get("market_value") or 0)
+        x = r.get("xirr_pct")
+        if w <= 0 or x is None:
+            continue
+        caps = alloc.get("market_cap") or {}
+        is_eq = (float(alloc.get("equity_pct") or 0) > 0
+                 or any(float(caps.get(b) or 0) > 0
+                        for b in ("Large Cap", "Mid Cap", "Small Cap", "International")))
+        is_de = float(alloc.get("debt_pct") or 0) > 0
+        if is_eq:
+            eq_w += w
+            eq_v += w * float(x)
+        elif is_de:
+            de_w += w
+            de_v += w * float(x)
+    eq = (eq_v / eq_w) if eq_w > 0 else None
+    de = (de_v / de_w) if de_w > 0 else None
+    return eq, de
+
+
+def _render_kpi_strip(ctx: AppContext, rows: list[dict], total_cost: float,
+                      total_mv: float, lt: dict | None,
+                      xirr: float | None) -> None:
+    """Section A: executive KPI summary strip (5 cards)."""
+    total_unreal = total_mv - total_cost
+    unreal_pct = (total_unreal / total_cost * 100.0) if total_cost else 0.0
+    eq_xirr, de_xirr = _group_xirrs(rows, lt)
+    c1, c2, c3, c4, c5 = st.columns([1, 1, 1, 1, 1])
+    with c1:
+        st.metric("Total Invested (Cost)", _format_inr_compact(total_cost))
+        st.caption(f"Total Cost: {_format_inr(total_cost)}")
+    with c2:
+        st.metric("Current Market Value", _format_inr_compact(total_mv))
+        st.caption(f"Total MV: {_format_inr(total_mv)}")
+    with c3:
+        st.metric("Total Unrealized Gain", _unrealized_gain_headline(total_unreal))
+        st.caption(f"{_format_signed_inr(total_unreal)} ({unreal_pct:+.1f}%)")
+    with c4:
+        st.metric("Portfolio XIRR", _format_pct(xirr) if xirr is not None else "N/A")
+        subs: list[str] = []
+        if eq_xirr is not None:
+            subs.append(f"Equity XIRR: {_format_pct(eq_xirr)}")
+        if de_xirr is not None:
+            subs.append(f"Debt XIRR: {_format_pct(de_xirr)}")
+        st.caption(" | ".join(subs) if subs else "No XIRR data.")
+    with c5:
+        st.metric(
+            "True Asset Split (Look-Through)",
+            _asset_split_headline(lt),
+        )
+
+
+# Cap bucket labels (used for the look-through split text).
+CAP_LABELS = ("Large Cap", "Mid Cap", "Small Cap", "International")
+
+MASTER_FILTER_OPTIONS = ["All", "Large Cap", "Mid Cap", "Small Cap",
+                          "Hybrid", "International", "Debt", "Unmapped"]
+
+# Column widths for the unified master holdings table (keeps the
+# Scheme XIRR % and Look-Through Split columns visible).
+MASTER_TABLE_COLUMN_CONFIG = {
+    "Scheme": {"minWidth": 3.5},
+    "Bucket": {"minWidth": 1.2},
+    "Cost (₹)": {"minWidth": 1.8},
+    "Market Value (₹)": {"minWidth": 1.8},
+    "Unrealized P&L (₹ & %)": {"minWidth": 1.9},
+    "Weight %": {"minWidth": 0.9},
+    "Scheme XIRR %": {"minWidth": 1.1},
+    "Look-Through Split": {"minWidth": 2.2},
+}
+
+
+def _fund_allocation(f: dict) -> dict | None:
+    """Return the look-through allocation for a fund record.
+
+    Accepts either the flat per-scheme record (from
+    ``compute_look_through``: ``equity_pct`` / ``debt_pct`` /
+    ``cash_other_pct`` plus flat cap pcts) or a record with an
+    ``allocation`` dict (with ``market_cap``).
+    """
+    alloc = f.get("allocation")
+    if isinstance(alloc, dict) and alloc:
+        return alloc
+    if (f.get("equity_pct") is None and f.get("debt_pct") is None
+            and f.get("cash_other_pct") is None):
+        return None
+    return {
+        "equity_pct": f.get("equity_pct") or 0.0,
+        "debt_pct": f.get("debt_pct") or 0.0,
+        "cash_other_pct": f.get("cash_other_pct") or 0.0,
+        "market_cap": {
+            "Large Cap": f.get("large_cap_pct") or 0.0,
+            "Mid Cap": f.get("mid_cap_pct") or 0.0,
+            "Small Cap": f.get("small_cap_pct") or 0.0,
+            "International": f.get("international_pct") or 0.0,
+        },
+    }
+
+
+def _lookthrough_alloc_from_total(total: dict | None) -> dict | None:
+    """Normalize a flat look-through total (TOTAL_KEYS) into the per-scheme
+    allocation shape (with ``market_cap``)."""
+    if not total:
+        return None
+    if total.get("market_cap"):
+        return total
+    return {
+        "equity_pct": total.get("equity_pct") or 0.0,
+        "debt_pct": total.get("debt_pct") or 0.0,
+        "cash_other_pct": total.get("cash_other_pct") or 0.0,
+        "market_cap": {
+            "Large Cap": total.get("large_cap_pct") or 0.0,
+            "Mid Cap": total.get("mid_cap_pct") or 0.0,
+            "Small Cap": total.get("small_cap_pct") or 0.0,
+            "International": total.get("international_pct") or 0.0,
+        },
+    }
+
+
+def _lookthrough_split_text(alloc: dict | None) -> str:
+    """Compact inline look-through split, e.g.
+    'Eq 78.9% | Debt 21.1% | L 20.1% / M 8.7% / S 3.2% / Intl 5.9%'."""
+    if not alloc:
+        return "—"
+    eq = float(alloc.get("equity_pct") or 0)
+    debt = float(alloc.get("debt_pct") or 0)
+    caps = alloc.get("market_cap") or {}
+    cap_txt = " / ".join(
+        f"{b} {float(caps.get(b) or 0):.1f}%" for b in CAP_LABELS
+    )
+    return f"Eq {eq:.1f}% | Debt {debt:.1f}% | {cap_txt}"
+
+
+def _master_holdings_rows(rows: list[dict] | None, total_cost: float,
+                          total_mv: float, lt: dict | None,
+                          portfolio_xirr: float | None = None) -> list[dict]:
+    """Unified Master Holdings & XIRR table rows.
+
+    One row per scheme (clean scheme names, no source badge), plus a
+    bold Total / Portfolio Weighted Average footer row that always
+    reflects the full, unfiltered portfolio dataset.
+    """
+    alloc_by_code: dict[str, dict] = {}
+    for f in (lt or {}).get("funds") or []:
+        alloc_by_code[f.get("scheme_code")] = _fund_allocation(f)
+    total_alloc = _lookthrough_alloc_from_total((lt or {}).get("total"))
+    out: list[dict] = []
+    for r in rows or []:
+        code = r.get("scheme_code")
+        alloc = alloc_by_code.get(code)
+        name = r.get("scheme_name") or code
+        mv = float(r.get("market_value") or 0)
+        cost = float(r.get("cost") or 0)
+        unreal = r.get("unrealized")
+        if unreal is None:
+            unreal_txt = "—"
+        else:
+            unreal = float(unreal)
+            unreal_pct = (unreal / cost * 100.0) if cost else 0.0
+            unreal_txt = f"{_format_signed_inr(unreal)} ({unreal_pct:+.1f}%)"
+        total_mv_f = float(total_mv or 0)
+        weight = (mv / total_mv_f * 100.0) if total_mv_f > 0 else 0.0
+        xirr = r.get("xirr_pct")
+        out.append({
+            "Scheme": name,
+            "Bucket": r.get("bucket") or "Unmapped",
+            "Cost (₹)": _format_inr(cost),
+            "Market Value (₹)": _format_inr(mv),
+            "Unrealized P&L (₹ & %)": unreal_txt,
+            "Weight %": f"{weight:.2f}%",
+            "Scheme XIRR %": _format_pct(xirr) if xirr is not None else "—",
+            "Look-Through Split": _lookthrough_split_text(alloc) if alloc else "—",
+        })
+    # Total / Portfolio Weighted Average row (always the full dataset).
+    total_cost_f = float(total_cost or 0)
+    total_mv_f = float(total_mv or 0)
+    total_unreal = total_mv_f - total_cost_f
+    total_unreal_pct = (total_unreal / total_cost_f * 100.0) if total_cost_f else 0.0
+    out.append({
+        "Scheme": "Total / Portfolio Weighted Average",
+        "Bucket": "",
+        "Cost (₹)": _format_inr(total_cost),
+        "Market Value (₹)": _format_inr(total_mv),
+        "Unrealized P&L (₹ & %)": f"{_format_signed_inr(total_unreal)} ({total_unreal_pct:+.1f}%)",
+        "Weight %": "100.00%",
+        "Scheme XIRR %": _format_pct(portfolio_xirr) if portfolio_xirr is not None else "—",
+        "Look-Through Split": _lookthrough_split_text(total_alloc) if total_alloc else "—",
+    })
+    return out
+
+
+def _render_master_holdings_table(ctx: AppContext, rows: list[dict] | None,
+                                  total_cost: float, total_mv: float,
+                                  lt: dict | None,
+                                  portfolio_xirr: float | None = None) -> None:
+    """Unified Master Holdings & XIRR table (bucket filter pills)."""
+    st.markdown("##### Unified Master Holdings & XIRR Table")
     show_nil = st.checkbox(
         "Show nil-holding funds (default: only currently held MF)",
         value=False,
         key="mf_show_nil_holding",
     )
     display_rows = rows if show_nil else [
-        r for r in rows if float(r.get("market_value") or 0) > 0
+        r for r in (rows or []) if float(r.get("market_value") or 0) > 0
     ]
-    sdf = pd.DataFrame(display_rows)
-    if not sdf.empty:
-        sdf = sdf.sort_values("market_value", ascending=False)
-        show = sdf[
-            ["scheme_name", "bucket", "bucket_source", "cost", "market_value",
-             "unrealized", "weight_cost", "weight_mv", "xirr_pct", "units", "nav"]
-        ].copy()
-        show.columns = [
-            "Scheme", "Bucket", "Source", "Cost (₹)", "Mkt Value (₹)",
-            "Unrealized P&L (₹)", "Weight % (Cost)", "Weight % (MV)",
-            "XIRR %", "Units", "NAV",
-        ]
-        for col in ("Cost (₹)", "Mkt Value (₹)", "Unrealized P&L (₹)"):
-            show[col] = show[col].map(lambda v: f"{v:,.0f}")
-        for col in ("Weight % (Cost)", "Weight % (MV)", "XIRR %"):
-            show[col] = show[col].map(lambda v: f"{v:.2f}" if v is not None else "N/A")
-        ui.safe_dataframe(show, empty_message="No schemes to display.")
-        st.caption(
-            "Source = classification provenance (override / category metadata / fallback). "
-            "Cost = FIFO cost of units still held (per mf.accounting)."
+    sel = st.segmented_control("Filter", MASTER_FILTER_OPTIONS, key="mf_master_filter")
+    data = _master_holdings_rows(display_rows, total_cost, total_mv, lt,
+                                 portfolio_xirr)
+    # The Total / Portfolio Weighted Average footer row always reflects
+    # the full, unfiltered portfolio dataset (never exclude unmapped
+    # schemes from the bottom table's cost sum).
+    total_row = data[-1] if data else None
+    scheme_rows = data[:-1] if total_row is not None else data
+    if sel != "All":
+        scheme_rows = [d for d in scheme_rows if d["Bucket"] == sel]
+    shown = scheme_rows + ([total_row] if total_row is not None else [])
+    ui.safe_dataframe(
+        pd.DataFrame(shown),
+        empty_message="No schemes to display.",
+        column_config=MASTER_TABLE_COLUMN_CONFIG,
+    )
+
+
+def _render_allocation_charts(ctx: AppContext, lt: dict | None,
+                              rows: list[dict] | None) -> None:
+    """The two allocation donut chart sets (Set 1 and Set 2), driven by
+    the look-through weighted aggregation."""
+    st.markdown("##### Allocation Donut Charts (two sets)")
+    if lt is not None:
+        fund_recs = lt.get("funds") or []
+        weighted_cost = _weighted_bucket_allocations(fund_recs, rows, "cost")
+        weighted_mv = _weighted_bucket_allocations(fund_recs, rows, "market_value")
+    else:
+        weighted_cost = {}
+        weighted_mv = {}
+    set1_cost_series = pd.Series(_set1_pie_series(weighted_cost))
+    set1_mv_series = pd.Series(_set1_pie_series(weighted_mv))
+    set2_cost_series = pd.Series(_set2_pie_series(weighted_cost))
+    set2_mv_series = pd.Series(_set2_pie_series(weighted_mv))
+    s1c1, s1c2 = st.columns([0.5, 0.5])
+    with st.container():
+        with s1c1:
+            st.caption(
+                "Set 1 · Equity, Debt and Cash "
+                "(allocated by invested (cost) amount)"
+            )
+            if not set1_cost_series.empty:
+                st.plotly_chart(
+                    _bucket_pie_figure(dict(set1_cost_series)), width="stretch"
+                )
+            else:
+                st.caption("No cost data.")
+        with s1c2:
+            st.caption(
+                "Set 1 · Equity, Debt and Cash "
+                "(allocated by market value)"
+            )
+            if not set1_mv_series.empty:
+                st.plotly_chart(
+                    _bucket_pie_figure(dict(set1_mv_series)), width="stretch"
+                )
+            else:
+                st.caption("No market value data.")
+    s2c1, s2c2 = st.columns([0.5, 0.5])
+    with st.container():
+        with s2c1:
+            st.caption(
+                "Set 2 · Large, Mid, Small, International "
+                "(normalized to the Equity portion; allocated by invested (cost) amount)"
+            )
+            if not set2_cost_series.empty:
+                st.plotly_chart(
+                    _bucket_pie_figure(dict(set2_cost_series), top_margin=40),
+                    width="stretch",
+                )
+            else:
+                st.caption("No cost data.")
+        with s2c2:
+            st.caption(
+                "Set 2 · Large, Mid, Small, International "
+                "(normalized to the Equity portion; allocated by market value)"
+            )
+            if not set2_mv_series.empty:
+                st.plotly_chart(
+                    _bucket_pie_figure(dict(set2_mv_series), top_margin=40),
+                    width="stretch",
+                )
+            else:
+                st.caption("No market value data.")
+
+
+def _render_section1_allocation(ctx: AppContext) -> None:
+    """Section 1: executive KPI strip (5 cards), the two allocation donut
+    sets and the unified master holdings & XIRR table."""
+    ui.section(
+        "1 · Current Allocation & Scheme XIRR",
+        "Executive KPI summary, allocation donut sets and the unified "
+        "master holdings & XIRR table.",
+    )
+    rows, _nav, _gains, total_cost, total_mv, mf_txs = _scheme_rows(ctx)
+    lt = _compute_lookthrough(ctx)
+    if not rows:
+        st.info(
+            "No mutual fund data found for the selected person. "
+            "Import MF statements (and NAVs) in Data & Settings to view this section."
         )
+    else:
+        xirr_pct = _portfolio_xirr(mf_txs, total_mv) if mf_txs is not None else None
+        # Section A: executive KPI strip (5 cards).
+        _render_kpi_strip(ctx, rows, total_cost, total_mv, lt, xirr_pct)
+        # Section B: the two allocation donut sets (driven by look-through).
+        if lt is not None:
+            _render_allocation_charts(ctx, lt, rows)
+        # Section C: unified master holdings & XIRR table.
+        _render_master_holdings_table(ctx, rows, total_cost, total_mv, lt, xirr_pct)
+    # Bottom: collapsible Data Health & Manual Overrides expander (Refresh
+    # Holdings, category-estimate captions, source badges legend and the
+    # manual bucket override UI).
+    _render_data_health_expander(ctx, lt)
 
 
 def _rule_based_target_allocation(age: int, risk: str, horizon: int,
@@ -403,6 +1052,7 @@ def _rule_based_target_allocation(age: int, risk: str, horizon: int,
     }.get(risk, {"Large Cap": 0.50, "Mid Cap": 0.25, "Small Cap": 0.15, "International": 0.10})
     alloc = {b: round(equity * splits[b], 1) for b in
              ("Large Cap", "Mid Cap", "Small Cap", "International")}
+    alloc["Hybrid"] = 0.0
     alloc["Debt"] = round(debt, 1)
     total = round(sum(alloc.values()), 1)
     if total != 100:
@@ -527,6 +1177,8 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
 
     cur_bucket_mv = {b: 0.0 for b in BUCKETS}
     for r in rows:
+        if not r.get("bucket"):
+            continue
         cur_bucket_mv[r["bucket"]] += r["market_value"]
     cur_bucket_pct = {b: (cur_bucket_mv[b] / total_mv * 100) if total_mv else 0.0 for b in BUCKETS}
 
@@ -697,6 +1349,8 @@ def _render_section3_backtester(ctx: AppContext) -> None:
 
     cur_bucket_mv = {b: 0.0 for b in BUCKETS}
     for r in rows:
+        if not r.get("bucket"):
+            continue
         cur_bucket_mv[r["bucket"]] += r["market_value"]
     cur_bucket_pct = {b: (cur_bucket_mv[b] / total_mv * 100) if total_mv else 0.0 for b in BUCKETS}
 
@@ -706,7 +1360,7 @@ def _render_section3_backtester(ctx: AppContext) -> None:
     bw = st.session_state["mf_bw"]
 
     st.markdown("##### Tweak allocation (bucket weights must total 100%)")
-    cols = st.columns(5)
+    cols = st.columns(len(BUCKETS))
     new_bw: dict[str, float] = {}
     for i, b in enumerate(BUCKETS):
         with cols[i]:
@@ -896,7 +1550,7 @@ def _lot_tax_rows(ctx: AppContext, rows: list[dict], mf_txs: list[dict],
             out.append({
                 "scheme_code": code,
                 "scheme_name": r.get("scheme_name") or code,
-                "bucket": r["bucket"],
+                "bucket": r["bucket"] or "Unmapped",
                 "lot_date": ld.isoformat() if ld else "",
                 "units": round(units, 4),
                 "unit_cost": round(unit_cost, 2),
@@ -931,6 +1585,8 @@ def _render_section4_tax_plan(ctx: AppContext) -> None:
 
     cur_bucket_mv = {b: 0.0 for b in BUCKETS}
     for r in rows:
+        if not r.get("bucket"):
+            continue
         cur_bucket_mv[r["bucket"]] += r["market_value"]
     cur_bucket_pct = {b: (cur_bucket_mv[b] / total_mv * 100) if total_mv else 0.0 for b in BUCKETS}
 
@@ -1072,6 +1728,24 @@ def _render_legacy_summary(ctx: AppContext) -> None:
     if not mf.get("has_mf_data"):
         st.info("Import MF statements + NAVs in Data & Settings to view MF analytics.")
     else:
+        try:
+            from app.context import _xirr_db
+            from src.people import PersonStore
+
+            people = PersonStore(_xirr_db()).list_people()
+            person_options = ["All people"] + [str(p["name"]) for p in people]
+        except Exception:  # noqa: BLE001
+            person_options = ["All people"]
+        current_person = st.session_state.get("filter_person", None)
+        if current_person is None:
+            current_person = getattr(ctx.filters, "person_name", None) or "All people"
+        if current_person not in person_options:
+            current_person = "All people"
+        st.selectbox(
+            "Person", person_options,
+            index=person_options.index(current_person),
+            key="mf3_person",
+        )
         opts = _year_options(ctx.txs, mf_txs, f)
         if st.session_state.get("mf3_period") not in opts:
             st.session_state["mf3_period"] = "Since inception"
@@ -1108,6 +1782,23 @@ def _render_legacy_summary(ctx: AppContext) -> None:
             st.caption(f"Values as of {str(pe)[:10]} (cost basis + latest NAV).")
 
 
+def _mf_documentation_path() -> Path:
+    """Path to the Mutual Funds (MF) feature documentation."""
+    return Path(__file__).resolve().parents[2] / "docs" / "MUTUAL_FUNDS.md"
+
+
+def _render_documentation() -> None:
+    """Render the MF feature documentation (docs/MUTUAL_FUNDS.md) on this page."""
+    with st.expander("Mutual Funds (MF) — Documentation", expanded=False):
+        path = _mf_documentation_path()
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            st.caption(f"Documentation file not found: {path}")
+            return
+        st.markdown(text)
+
+
 def render(ctx: AppContext) -> None:
     """Entry point for the Mutual Funds Annual Review & Rebalancing page."""
     person = getattr(ctx.filters, "person_name", None) or "All people"
@@ -1115,35 +1806,8 @@ def render(ctx: AppContext) -> None:
         f"Person / Family scope: **{person}**. All sections reuse the cached MF context "
         "(mf.service / mf.data) and are read-only except the manual bucket-override map below."
     )
+    _render_documentation()
     _render_legacy_summary(ctx)
-
-    with st.expander("Manual bucket overrides (SQLite) — correct any misclassified scheme",
-                     expanded=False):
-        ov = load_bucket_overrides()
-        if ov:
-            ui.safe_dataframe(
-                pd.DataFrame([{"Scheme code": k, "Bucket": v} for k, v in sorted(ov.items())]),
-                empty_message="No manual overrides yet.",
-            )
-            for code, bucket in list(ov.items()):
-                c1, c2, c3 = st.columns([0.45, 0.3, 0.25])
-                c1.write(f"{code} → {bucket}")
-                if c3.button("Delete", key=f"mf_ov_del_{code}"):
-                    delete_bucket_override(code)
-                    st.rerun()
-        c1, c2, c3 = st.columns([0.3, 0.35, 0.35])
-        with c1:
-            ov_code = st.text_input("Scheme code", key="mf_ov_code")
-        with c2:
-            ov_bucket = st.selectbox("Bucket", BUCKETS, key="mf_ov_bucket")
-        with c3:
-            st.write("")
-            if st.button("Save override", key="mf_ov_save", use_container_width=True) and ov_code.strip():
-                save_bucket_override(ov_code.strip(), ov_bucket, "manual")
-                st.success(f"Override saved: {ov_code.strip().upper()} → {ov_bucket}")
-                st.rerun()
-        st.caption("Overrides persist in the MF analytics DB (data/mf_analytics.sqlite3) and take "
-                   "precedence over category metadata and keyword fallback.")
 
     tabs = st.tabs([
         "1 · Allocation & XIRR",

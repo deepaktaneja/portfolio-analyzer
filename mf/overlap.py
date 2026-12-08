@@ -171,6 +171,11 @@ def asset_class_for_scheme(scheme_code: str | None, category: str | None,
     text = f"{category or ''} {scheme_name or ''}".lower()
     if any(k in text for k in ("international", "foreign", "overseas", "usbf", "nasdaq", "intl")):
         return "International fund"
+    if any(k in text for k in ("hybrid", "balanced", "multi asset", "arbitrage",
+                               "equity savings")):
+        if "conservative" in text:
+            return "Debt"
+        return "Hybrid"
     if any(
         k in text
         for k in (
@@ -189,9 +194,6 @@ def asset_class_for_scheme(scheme_code: str | None, category: str | None,
         return "Mid Cap"
     if "small cap" in text:
         return "Small Cap"
-    if any(k in text for k in ("hybrid", "balanced", "multi asset", "arbitrage",
-                               "equity savings")):
-        return "Debt"
     return "Equity"
 
 

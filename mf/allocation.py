@@ -9,7 +9,9 @@ def classify_scheme(direct_regular, growth_idcw, scheme_name=None):
         return "Gold"
     if any(k in name for k in ("debt", "liquid", "gilt")):
         return "Debt"
-    if any(k in name for k in ("hybrid", "balanced")):
+    if any(k in name for k in ("hybrid", "balanced", "arbitrage", "multi asset", "equity savings")):
+        if "conservative" in name:
+            return "Debt"
         return "Hybrid"
     return "Equity"
 

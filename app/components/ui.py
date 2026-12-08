@@ -21,7 +21,8 @@ def metric_row(items: list[tuple[str, str]], columns: int | None = None) -> None
             st.metric(label, value)
 
 
-def safe_dataframe(df, *, key: str | None = None, empty_message: str | None = None) -> None:
+def safe_dataframe(df, *, key: str | None = None, empty_message: str | None = None,
+                   column_config: dict | None = None) -> None:
     """Render a dataframe if non-empty, otherwise show an info/empty message."""
     try:
         is_empty = df is None or (isinstance(df, pd.DataFrame) and df.empty)
@@ -31,7 +32,7 @@ def safe_dataframe(df, *, key: str | None = None, empty_message: str | None = No
         if empty_message:
             st.info(empty_message)
         return
-    st.dataframe(df, hide_index=True, width="stretch", key=key)
+    st.dataframe(df, hide_index=True, width="stretch", key=key, column_config=column_config)
 
 
 def data_freshness_caption(label: str, timestamp: str | None) -> None:
