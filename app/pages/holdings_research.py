@@ -43,6 +43,7 @@ from mf.data import MFDataService
 from mf.portfolio import refresh_all_holdings
 from mf.service import _load_transactions_from_folder
 from models.mf_analytics import get_mf_analytics_engine
+from src.mf import personal_performance as pp_perf
 from src.xirr import annualize_pct
 
 UTC = ZoneInfo("UTC")
@@ -1030,6 +1031,8 @@ def _render_section1_allocation(ctx: AppContext) -> None:
             _render_allocation_charts(ctx, lt, rows)
         # Section C: unified master holdings & XIRR table.
         _render_master_holdings_table(ctx, rows, total_cost, total_mv, lt, xirr_pct)
+        # Section Cb: personal holding performance, calendar returns & risk.
+        _render_personal_performance_section(ctx, rows, mf_txs)
     # Bottom: collapsible Data Health & Manual Overrides expander (Refresh
     # Holdings, category-estimate captions, source badges legend and the
     # manual bucket override UI).
@@ -1823,3 +1826,238 @@ def render(ctx: AppContext) -> None:
         _render_section3_backtester(ctx)
     with tabs[3]:
         _render_section4_tax_plan(ctx)
+
+
+# ---------------------------------------------------------------------------
+# Section 1b: Personal Holding Performance, Calendar Returns & Risk Analytics
+# ---------------------------------------------------------------------------
+
+def _load_nav_series_map(codes) -> dict[str, list]:
+    """Load cached NAV series per scheme code (offline, no network)."""
+    out: dict[str, list] = {}
+    for c in codes:
+        try:
+            s = _cached_nav_series(c)
+        except Exception:  # noqa: BLE001
+            s = None
+        out[c] = s or []
+    return out
+
+
+def _fmt_opt_pct(v) -> str:
+    """Format a percent value (or None -> '—')."""
+    if v is None:
+        return "—"
+    try:
+        return f"{float(v):.2f}%"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _fmt_opt_signed_pct(v) -> str:
+    """Format a decimal fraction as a signed percent (or None -> '—')."""
+    if v is None:
+        return "—"
+    try:
+        return f"{float(v) * 100:+.1f}%"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _year_partial(txs, series, Y) -> bool:
+    """True if the scheme's first purchase falls mid-year ``Y``."""
+    f = pp_perf.first_purchase_date(txs)
+    if f is None:
+        return False
+    start = date(Y, 1, 1)
+    if f <= start:
+        return False
+    dates = ([d for d, _ in pp_perf.normalise_nav_series(series or [])]
+             + [t["date"] for t in (txs or [])])
+    if not dates:
+        return False
+    T = max(dates)
+    end = date(Y, 12, 31) if Y < T.year else T
+    return f <= end
+
+
+_RISK_KEY_MAP = {
+    "Annualized Return": "annualized_return",
+    "Volatility": "annualized_volatility",
+    "Max Drawdown": "max_drawdown",
+    "Current Drawdown": "current_drawdown",
+    "Sharpe": "sharpe",
+    "Sortino": "sortino",
+}
+
+
+def _risk_cell(risk: dict | None, key: str) -> str:
+    """Format one risk_metrics cell for the Drawdowns & Risk Ratios table."""
+    if not risk:
+        return "—"
+    v = risk.get(_RISK_KEY_MAP.get(key, key))
+    if key == "Max Drawdown":
+        if not isinstance(v, dict) or v.get("max_drawdown") is None:
+            return "—"
+        cell = f"{v['max_drawdown'] * 100:.1f}%"
+        if v.get("peak_date"):
+            cell += f" ({v['peak_date']} → {v['trough_date']})"
+        return cell
+    if key in ("Annualized Return", "Volatility", "Current Drawdown"):
+        if v is None:
+            return "—"
+        return f"{v * 100:.1f}%"
+    if v is None:
+        return "—"
+    return f"{v:.2f}"
+
+
+def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | None,
+                                         mf_txs: list | None) -> None:
+    """Section 1b: strictly personal holding performance, calendar returns
+    and risk analytics (user transaction ledger + daily NAVs only)."""
+    st.markdown(
+        "##### 2 · Personal Holding Performance, Calendar Returns & Risk Analytics"
+    )
+    codes: list[str] = []
+    for r in (rows or []):
+        c = r.get("scheme_code")
+        if c and c not in codes:
+            codes.append(c)
+    if mf_txs:
+        for t in mf_txs:
+            if isinstance(t, dict):
+                c = t.get("scheme_code")
+                if c and c not in codes:
+                    codes.append(c)
+    series_by = _load_nav_series_map(codes)
+    # Normalise NAV series into (date, nav) tuples for the analytics layer.
+    series_by = {c: pp_perf.normalise_nav_series(s) for c, s in series_by.items()}
+    summary = pp_perf.personal_performance_summary(mf_txs or [], series_by, codes=codes)
+    port = summary["portfolio"]
+    total_mv = sum(float(r.get("market_value") or 0) for r in (rows or []))
+    tx_by = pp_perf.txs_by_scheme(mf_txs or [])
+
+    # KPI cards (4).
+    c1, c2, c3, c4 = st.columns([1, 1, 1, 1])
+    with c1:
+        tr = port["trailing_xirr"]
+        parts = [f"{k[:-1]}Y: {_fmt_opt_pct(tr.get(k))}" for k in ("1y", "3y", "5y")]
+        st.metric("Portfolio Trailing XIRR (1Y / 3Y / 5Y)", " | ".join(parts))
+    with c2:
+        mdd = port["risk"].get("max_drawdown")
+        if mdd is not None and mdd.get("max_drawdown") is not None:
+            st.metric("Portfolio Max Drawdown (Experienced)",
+                      f"{mdd['max_drawdown'] * 100:.1f}%")
+        else:
+            st.metric("Portfolio Max Drawdown (Experienced)", "—")
+    with c3:
+        sh = port["risk"].get("sharpe")
+        so = port["risk"].get("sortino")
+        subs = [x for x in (
+            f"Sharpe {sh:.2f}" if sh is not None else None,
+            f"Sortino {so:.2f}" if so is not None else None,
+        ) if x]
+        st.metric("Portfolio Sharpe / Sortino", " | ".join(subs) if subs else "—")
+    with c4:
+        vol = port["risk"].get("annualized_volatility")
+        st.metric("Portfolio Volatility (Annualized)",
+                  f"{vol * 100:.1f}%" if vol is not None else "—")
+
+    tab1, tab2, tab3 = st.tabs([
+        "Trailing Personal XIRR (1Y–7Y)",
+        "Calendar Year Returns (2020–2026 YTD)",
+        "Drawdowns & Risk Ratios",
+    ])
+
+    # Tab 1: trailing personal XIRR (1Y–7Y).
+    with tab1:
+        cols1 = ["Scheme", "Bucket", "Weight %", "Since Inception XIRR",
+                 "1Y XIRR", "2Y XIRR", "3Y XIRR", "5Y XIRR", "7Y XIRR"]
+        data1: list[dict] = [{
+            "Scheme": "Total / Portfolio",
+            "Bucket": "",
+            "Weight %": "100.00%",
+            "Since Inception XIRR": _fmt_opt_pct(port.get("since_inception_xirr")),
+        }]
+        for k in ("1y", "2y", "3y", "5y", "7y"):
+            data1[0][f"{k[:-1]}Y XIRR"] = _fmt_opt_pct(port["trailing_xirr"].get(k))
+        for r in (rows or []):
+            code = r.get("scheme_code")
+            sch = summary["schemes"].get(code)
+            if sch is None:
+                continue
+            w = (float(r.get("market_value") or 0) / total_mv * 100.0) if total_mv > 0 else 0.0
+            row = {
+                "Scheme": r.get("scheme_name") or code,
+                "Bucket": r.get("bucket") or "—",
+                "Weight %": f"{w:.2f}%",
+                "Since Inception XIRR": _fmt_opt_pct(sch["since_inception_xirr"]),
+            }
+            for k in ("1y", "2y", "3y", "5y", "7y"):
+                row[f"{k[:-1]}Y XIRR"] = _fmt_opt_pct(sch["trailing_xirr"].get(k))
+            data1.append(row)
+        ui.safe_dataframe(pd.DataFrame(data1, columns=cols1),
+                          empty_message="No scheme data.")
+
+
+    # Tab 2: calendar year returns (2020–2026 YTD).
+    with tab2:
+        year_labels = ["2026 YTD", "2025", "2024", "2023", "2022", "2021", "2020"]
+        cols2 = ["Scheme", "Bucket"] + year_labels
+        data2: list[dict] = [{"Scheme": "Total / Portfolio", "Bucket": ""}]
+        for lbl in year_labels:
+            y = lbl.replace(" YTD", "")
+            data2[0][lbl] = _fmt_opt_signed_pct(port["calendar_year_returns"].get(y))
+        for r in (rows or []):
+            code = r.get("scheme_code")
+            sch = summary["schemes"].get(code)
+            if sch is None:
+                continue
+            row = {"Scheme": r.get("scheme_name") or code,
+                   "Bucket": r.get("bucket") or "—"}
+            txs = tx_by.get(code, [])
+            series = series_by.get(code, [])
+            for lbl in year_labels:
+                y = lbl.replace(" YTD", "")
+                v = sch["calendar_year_returns"].get(y)
+                cell = _fmt_opt_signed_pct(v)
+                if v is not None and _year_partial(txs, series, int(y)):
+                    cell += " *"
+                row[lbl] = cell
+            data2.append(row)
+        ui.safe_dataframe(pd.DataFrame(data2, columns=cols2),
+                          empty_message="No scheme data.")
+
+    # Tab 3: drawdowns & risk ratios (with Holding Period selector).
+    period = st.segmented_control("Holding Period", ["All", "3Y", "1Y"],
+                                   key="mf_personal_risk_period")
+    if period is None or period == "All":
+        window = None
+    else:
+        window = int(str(period)[:-1])
+    port_series = pp_perf.portfolio_unit_adjusted_series(tx_by, series_by)
+    port_risk = pp_perf.risk_metrics(port_series, window_years=window)
+    risk_keys = ["Annualized Return", "Volatility", "Max Drawdown",
+                 "Current Drawdown", "Sharpe", "Sortino"]
+    with tab3:
+        cols3 = ["Scheme", "Bucket"] + risk_keys
+        data3: list[dict] = [{"Scheme": "Total / Portfolio", "Bucket": ""}]
+        for k in risk_keys:
+            data3[0][k] = _risk_cell(port_risk, k)
+        for r in (rows or []):
+            code = r.get("scheme_code")
+            sch = summary["schemes"].get(code)
+            if sch is None:
+                continue
+            txs = tx_by.get(code, [])
+            series = series_by.get(code, [])
+            risk = pp_perf.risk_metrics(
+                pp_perf.unit_adjusted_series(txs, series), window_years=window)
+            row = {"Scheme": r.get("scheme_name") or code,
+                   "Bucket": r.get("bucket") or "—"}
+            for k in risk_keys:
+                row[k] = _risk_cell(risk, k)
+            data3.append(row)
+        ui.safe_dataframe(pd.DataFrame(data3, columns=cols3),
+                          empty_message="No scheme data.")

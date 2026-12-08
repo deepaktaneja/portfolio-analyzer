@@ -486,6 +486,28 @@ first, then four tabs:
     footer row that always reflects the full, unfiltered portfolio
     dataset (Total Cost ₹4,98,58,208; Total Market Value
     ₹7,04,55,565).
+  - "2 · Personal Holding Performance, Calendar Returns & Risk
+    Analytics" (strictly personal: every return, drawdown and
+    risk ratio is computed only from the user's transaction
+    ledger and daily NAVs for the dates the user actually held
+    units; never from AMC/fund-house advertised returns).
+    - 4 KPI cards: Portfolio Trailing XIRR (1Y / 3Y / 5Y),
+      Portfolio Max Drawdown (Experienced), Portfolio Sharpe /
+      Sortino and Portfolio Volatility (Annualized).
+    - 3 sub-tabs (each with a Total / Portfolio top row,
+      followed by the currently held schemes):
+      "Trailing Personal XIRR (1Y–7Y)" (columns Scheme |
+      Bucket | Weight % | Since Inception XIRR | 1Y/2Y/3Y/5Y/7Y
+      XIRR; a horizon is "—" when the first purchase is after
+      T0 = T − N years),
+      "Calendar Year Returns (2020–2026 YTD)" (columns Scheme |
+      Bucket | 2026 YTD … 2020; years with no holdings show "—";
+      partial-year holdings are marked with *),
+      "Drawdowns & Risk Ratios" (Holding Period selector
+      All/3Y/1Y; columns Scheme | Bucket | Annualized Return |
+      Volatility | Max Drawdown (with Peak → Trough dates) |
+      Current Drawdown | Sharpe | Sortino).
+    Implementation: `src/mf/personal_performance.py`.
   - all Rupee amounts use Indian comma notation with whole rupees
     (e.g. ₹1,40,20,896); KPI cards use the compact ₹1.40 Cr form;
     percentages use 1 decimal (or 2 for table weights).
