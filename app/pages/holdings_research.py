@@ -1990,6 +1990,18 @@ def _fmt_next_unlock(unlock_date, unlock_value) -> str:
     return f"{d:%d %b %Y} ({_fmt_inr_l_cr(unlock_value)})"
 
 
+def _fmt_min_max(min_val, max_val) -> str:
+    """'+4.2% / +24.8%' rolling-window min/max; None -> '—'."""
+    if min_val is None or max_val is None:
+        return "—"
+    try:
+        mn = float(min_val) * 100
+        mx = float(max_val) * 100
+    except (TypeError, ValueError):
+        return "—"
+    return f"{mn:+.1f}% / {mx:+.1f}%"
+
+
 def _year_partial(txs, series, Y) -> bool:
     """True if the scheme's first purchase falls mid-year ``Y``."""
     f = pp_perf.first_purchase_date(txs)
@@ -2071,7 +2083,34 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
         c = t.get("scheme_code") if isinstance(t, dict) else getattr(t, "scheme_code", None)
         return str(c).strip() if c is not None else ""
     active_txs = [t for t in (mf_txs or []) if _tx_code(t) in tx_code_set]
-    summary = pp_perf.personal_performance_summary(active_txs, series_by, codes=codes)
+    tx_by = pp_perf.txs_by_scheme(active_txs)
+
+    # Benchmark (PME) series per scheme, keyed by scheme code (for rolling
+    # returns benchmark hit-rate and Tab 1 PME/alpha).
+    _tx_dates = [t["date"] for lst in tx_by.values() for t in lst]
+    _as_of = max(
+        [d for s in series_by.values() for d, _ in s] + _tx_dates,
+        default=date.today(),
+    )
+    benchmark_by_scheme: dict[str, list[tuple[date, float]]] = {}
+    buckets_by_scheme: dict[str, str] = {}
+    for r in (rows or []):
+        code = r.get("scheme_code")
+        bucket = r.get("bucket")
+        if not code or not bucket:
+            continue
+        buckets_by_scheme[str(code)] = bucket
+        sch_tx = tx_by.get(code, [])
+        start = min((t["date"] for t in sch_tx), default=_as_of)
+        bench = pp_perf.load_benchmark_series(
+            bucket, start, _as_of, market_db_path=ctx.market_db_path)
+        benchmark_by_scheme[str(code)] = bench or []
+
+    summary = pp_perf.personal_performance_summary(
+        active_txs, series_by, codes=codes,
+        benchmark_series_by_scheme=benchmark_by_scheme)
+    port = summary["portfolio"]
+    total_mv = sum(float(r.get("market_value") or 0) for r in (rows or []))
     port = summary["portfolio"]
     total_mv = sum(float(r.get("market_value") or 0) for r in (rows or []))
     tx_by = pp_perf.txs_by_scheme(active_txs)
@@ -2115,34 +2154,15 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
         st.metric("Portfolio Volatility (Annualized)",
                   f"{vol * 100:.1f}%" if vol is not None else "—")
 
-    tab1, tab2, tab3 = st.tabs([
+    tab1, tab2, tab3, tab4 = st.tabs([
         "Trailing Personal XIRR (1Y–7Y)",
         "Calendar Year Returns (2020–2026 YTD)",
         "Drawdowns & Risk Ratios",
+        "Rolling Returns (3Y / 5Y)",
     ])
 
     # Tab 1: trailing personal XIRR (1Y–7Y).
     with tab1:
-        # Benchmark (PME) series per scheme, keyed by scheme code.\n
-        _tx_dates = [t["date"] for lst in tx_by.values() for t in lst]
-        _as_of = max(
-            [d for s in series_by.values() for d, _ in s] + _tx_dates,
-            default=date.today(),
-        )
-        benchmark_by_scheme: dict[str, list[tuple[date, float]]] = {}
-        buckets_by_scheme: dict[str, str] = {}
-        for r in (rows or []):
-            code = r.get("scheme_code")
-            bucket = r.get("bucket")
-            if not code or not bucket:
-                continue
-            buckets_by_scheme[str(code)] = bucket
-            sch_tx = tx_by.get(code, [])
-            start = min((t["date"] for t in sch_tx), default=_as_of)
-            bench = pp_perf.load_benchmark_series(
-                bucket, start, _as_of, market_db_path=ctx.market_db_path)
-            benchmark_by_scheme[str(code)] = bench or []
-
         cols1 = ["Scheme", "Bucket", "Weight %", "Since Inception XIRR",
                  "Benchmark XIRR", "Alpha",
                  "1Y XIRR", "2Y XIRR", "3Y XIRR", "5Y XIRR", "7Y XIRR"]
@@ -2249,4 +2269,31 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
                 row[k] = _risk_cell(risk, k)
             data3.append(row)
         ui.safe_dataframe(pd.DataFrame(data3, columns=cols3),
+                          empty_message="No scheme data.")
+
+    # Tab 4: rolling returns (3Y / 5Y) — scheme-level NAV consistency.
+    with tab4:
+        cols4 = ["Scheme", "Bucket",
+                 "3Y Median", "3Y Min / Max", "3Y > Benchmark",
+                 "5Y Median", "5Y Min / Max", "5Y > Benchmark"]
+        data4: list[dict] = []
+        for r in (rows or []):
+            code = r.get("scheme_code")
+            sch = summary["schemes"].get(code)
+            if sch is None:
+                continue
+            w3 = sch.get("rolling_3y") or {}
+            w5 = sch.get("rolling_5y") or {}
+            row = {
+                "Scheme": r.get("scheme_name") or code,
+                "Bucket": r.get("bucket") or "—",
+                "3Y Median": _fmt_opt_pct(w3.get("median")),
+                "3Y Min / Max": _fmt_min_max(w3.get("min"), w3.get("max")),
+                "3Y > Benchmark": _fmt_opt_pct(w3.get("beat_benchmark_pct")),
+                "5Y Median": _fmt_opt_pct(w5.get("median")),
+                "5Y Min / Max": _fmt_min_max(w5.get("min"), w5.get("max")),
+                "5Y > Benchmark": _fmt_opt_pct(w5.get("beat_benchmark_pct")),
+            }
+            data4.append(row)
+        ui.safe_dataframe(pd.DataFrame(data4, columns=cols4),
                           empty_message="No scheme data.")

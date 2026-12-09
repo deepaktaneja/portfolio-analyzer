@@ -342,3 +342,78 @@ def test_scheme_lot_unlock_profile_mixed_free_and_locked():
     assert prof["next_unlock_date"] == dt.date(2026, 6, 2)
     assert prof["next_unlock_value"] == 50000.0
 
+
+def _daily_series(start_date, end_date, daily_ret):
+    """Daily NAV series with constant daily return."""
+    out = []
+    d = start_date
+    nav = 100.0
+    while d <= end_date:
+        out.append((d, round(nav, 6)))
+        nav *= (1 + daily_ret)
+        d += dt.timedelta(days=1)
+    return out
+
+
+def test_scheme_rolling_returns_exact_constant_growth():
+    # Constant daily growth -> every rolling window has identical CAGR,
+    # so median == mean == min == max.
+    series = _daily_series(dt.date(2020, 1, 1), dt.date(2024, 12, 31), 0.0005)
+    res = pp.scheme_rolling_returns(series, window_years=3)
+    assert res is not None
+    assert res["windows"] >= 30
+    expected = (1.0005 ** 365.25) - 1.0
+    assert abs(res["median"] - expected) < 1e-6
+    assert abs(res["mean"] - expected) < 1e-6
+    assert abs(res["min"] - expected) < 1e-6
+    assert abs(res["max"] - expected) < 1e-6
+
+
+def test_scheme_rolling_returns_5y():
+    series = _daily_series(dt.date(2020, 1, 1), dt.date(2025, 12, 31), 0.0005)
+    res = pp.scheme_rolling_returns(series, window_years=5)
+    assert res is not None
+    assert res["windows"] >= 30
+    expected = (1.0005 ** 365.25) - 1.0
+    assert abs(res["median"] - expected) < 1e-6
+
+
+def test_scheme_rolling_returns_none_insufficient_data():
+    # Too few observations for a 3Y rolling window (need >=30 windows).
+    series = _series([("2022-01-01", 100.0), ("2023-01-01", 110.0),
+                      ("2024-01-01", 120.0)])
+    assert pp.scheme_rolling_returns(series, window_years=3) is None
+
+
+def test_scheme_rolling_returns_beat_benchmark_pct_one():
+    # Scheme grows faster than benchmark every day -> beats in all windows.
+    scheme = _daily_series(dt.date(2020, 1, 1), dt.date(2024, 12, 31), 0.0005)
+    bench = _daily_series(dt.date(2020, 1, 1), dt.date(2024, 12, 31), 0.0003)
+    res = pp.scheme_rolling_returns(scheme, window_years=3,
+                                    benchmark_series=bench)
+    assert res is not None
+    assert res["beat_benchmark_pct"] is not None
+    assert abs(res["beat_benchmark_pct"] - 1.0) < 1e-9
+
+
+def test_scheme_rolling_returns_beat_benchmark_none_when_no_benchmark():
+    series = _daily_series(dt.date(2020, 1, 1), dt.date(2024, 12, 31), 0.0005)
+    res = pp.scheme_rolling_returns(series, window_years=3,
+                                    benchmark_series=None)
+    assert res is not None
+    assert res["windows"] >= 30
+    assert res["beat_benchmark_pct"] is None
+
+
+def test_summary_rolling_keys_present():
+    series = _daily_series(dt.date(2020, 1, 1), dt.date(2024, 12, 31), 0.0005)
+    s = pp.personal_performance_summary([], {"S1": series}, codes=["S1"])
+    sch = s["schemes"]["S1"]
+    assert "rolling_3y" in sch
+    assert "rolling_5y" in sch
+    r3 = sch["rolling_3y"]
+    assert r3 is not None
+    assert set(r3) == {"median", "mean", "min", "max", "windows",
+                       "beat_benchmark_pct"}
+    assert r3["windows"] >= 30
+

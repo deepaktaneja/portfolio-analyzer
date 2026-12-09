@@ -20,6 +20,7 @@ date and ``T0 = T - N years``:
 """
 from __future__ import annotations
 
+import bisect
 import math
 from datetime import date, timedelta
 
@@ -492,6 +493,96 @@ def personal_since_inception_xirr(txs, series) -> float | None:
 
 
 # ---------------------------------------------------------------------------
+# Rolling returns (scheme-level NAV consistency, independent of user flows)
+# ---------------------------------------------------------------------------
+
+def scheme_rolling_returns(
+    nav_series: list[tuple[date, float]],
+    window_years: int = 3,
+    benchmark_series: list[tuple[date, float]] | None = None,
+) -> dict | None:
+    """Rolling annualized CAGR over the scheme's full NAV series.
+
+    Operates on every observation in ``nav_series`` (sorted ascending),
+    independent of user purchase dates, so newer holdings still display
+    full-cycle consistency stats.
+
+    For each observation ``t1`` where an observation ``t0`` exists on or
+    before ``t1 - window_days`` (and within ``tolerance_days`` of the ideal
+    lookback date so sparse gaps don't distort horizons), computes:
+
+        CAGR = (nav_t1 / nav_t0) ** (365.25 / (t1 - t0).days) - 1.0
+
+    If ``benchmark_series`` is provided, also computes the matching benchmark
+    CAGR over [t0, t1] via ``nav_on`` and records whether the scheme beat it.
+
+    Requires at least 30 rolling window observations; otherwise returns None.
+    """
+    series = normalise_nav_series(nav_series or [])
+    if len(series) < 2:
+        return None
+    window_days = round(window_years * 365.25)
+    tolerance_days = 10
+    dates = [d for d, _ in series]
+    nav_map = dict(series)
+    bench = normalise_nav_series(benchmark_series or []) if benchmark_series else []
+
+    rolling: list[float] = []
+    beat_flags: list[bool] = []
+
+    for t1 in dates:
+        target = t1 - timedelta(days=window_days)
+        # latest t0 <= target
+        j = bisect.bisect_right(dates, target) - 1
+        if j < 0:
+            continue
+        t0 = dates[j]
+        if (target - t0).days > tolerance_days:
+            continue
+        if t0 >= t1:
+            continue
+        n0 = nav_map[t0]
+        n1 = nav_map[t1]
+        if n0 <= 0 or n1 <= 0:
+            continue
+        span = (t1 - t0).days
+        if span <= 0:
+            continue
+        cagr = (n1 / n0) ** (365.25 / span) - 1.0
+        rolling.append(cagr)
+
+        if bench:
+            b0 = nav_on(bench, t0)
+            b1 = nav_on(bench, t1)
+            if b0 is not None and b1 is not None and b0 > 0 and b1 > 0:
+                bcagr = (b1 / b0) ** (365.25 / span) - 1.0
+                beat_flags.append(cagr > bcagr)
+
+    if len(rolling) < 30:
+        return None
+
+    sorted_r = sorted(rolling)
+    n = len(sorted_r)
+    if n % 2 == 1:
+        median = sorted_r[n // 2]
+    else:
+        median = (sorted_r[n // 2 - 1] + sorted_r[n // 2]) / 2.0
+
+    beat_pct: float | None = None
+    if bench and len(beat_flags) >= 30:
+        beat_pct = sum(1 for f in beat_flags if f) / len(beat_flags)
+
+    return {
+        "median": round(median, 6),
+        "mean": round(sum(rolling) / len(rolling), 6),
+        "min": round(min(rolling), 6),
+        "max": round(max(rolling), 6),
+        "windows": len(rolling),
+        "beat_benchmark_pct": None if beat_pct is None else round(beat_pct, 6),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Benchmark XIRR (Public Market Equivalent / PME) & Alpha
 # ---------------------------------------------------------------------------
 
@@ -836,14 +927,16 @@ TRAILING_HORIZONS = (1, 2, 3, 5, 7)
 
 
 def personal_performance_summary(transactions, nav_series_by_scheme,
-                                 codes=None) -> dict:
+                                 codes=None,
+                                 benchmark_series_by_scheme=None) -> dict:
     """Compute per-scheme and portfolio personal performance stats.
 
     Returns ``{"schemes": {code: {...}}, "portfolio": {...}}`` where
 
     scheme entry has ``trailing_xirr`` ({n}y -> pct|None),
     ``since_inception_xirr``, ``calendar_year_returns`` (year ->
-    decimal|None) and ``risk`` (risk_metrics dict).
+    decimal|None), ``risk`` (risk_metrics dict) and ``rolling_3y`` /
+    ``rolling_5y`` (rolling CAGR consistency dicts).
     portfolio entry has ``trailing_xirr`` (portfolio_trailing_xirrs),
     ``calendar_year_returns`` and ``risk`` (from the portfolio
     unit-adjusted series).
@@ -852,6 +945,10 @@ def personal_performance_summary(transactions, nav_series_by_scheme,
     series_by = {}
     for code, raw in (nav_series_by_scheme or {}).items():
         series_by[code] = normalise_nav_series(raw)
+    bench_by = {}
+    if benchmark_series_by_scheme:
+        for code, raw in benchmark_series_by_scheme.items():
+            bench_by[code] = normalise_nav_series(raw)
     all_codes = set(tx_by.keys())
     if codes:
         all_codes.update(str(c) for c in codes)
@@ -863,11 +960,14 @@ def personal_performance_summary(transactions, nav_series_by_scheme,
         trx = {f"{n}y": personal_trailing_xirr(txs, series, n) for n in TRAILING_HORIZONS}
         cal = personal_calendar_year_returns(txs, series, years=list(CALENDAR_YEARS))
         risk = risk_metrics_from_returns(daily_return_series(txs, series))
+        bench = bench_by.get(code)
         summary["schemes"][code] = {
             "trailing_xirr": trx,
             "since_inception_xirr": personal_since_inception_xirr(txs, series),
             "calendar_year_returns": cal,
             "risk": risk,
+            "rolling_3y": scheme_rolling_returns(series, window_years=3, benchmark_series=bench),
+            "rolling_5y": scheme_rolling_returns(series, window_years=5, benchmark_series=bench),
         }
     ptrx = portfolio_trailing_xirrs(tx_by, series_by, horizons=TRAILING_HORIZONS)
     _twr_pts = [(to_date(x["date"]), float(x["nav"])) for x in portfolio_daily_return_series(tx_by, series_by)]
