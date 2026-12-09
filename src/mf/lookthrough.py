@@ -876,25 +876,53 @@ def set_amfi_code_map_db(path: str | None) -> None:
     _AMFI_CODE_MAP_DB = path if path else DEFAULT_CACHE_DB
 
 
-def resolve_amfi_scheme_code(code, scheme_name=None) -> str:
-    """Resolve an ICICI/AMC product code (e.g. ``B292G``) to a 6-digit
-    numeric AMFI scheme code (only 6-digit numeric codes qualify).
+def _expand_abbreviated_name(name: str) -> str:
+    """Expand common AMC abbreviation tokens in a scheme name.
+
+    ``Dir``  -> ``Direct``
+    ``Gr``   -> ``Growth``
+    ``IDCW`` -> ``IDCW`` (kept as-is)
+    ``DP``   -> ``Direct Plan`` (kept as-is)
+    """
+    mapping: dict[str, str] = {"DIR": "Direct", "GR": "Growth", "GR.": "Growth"}
+    tokens = name.split()
+    expanded: list[str] = []
+    for tok in tokens:
+        up = tok.upper().rstrip(".")
+        if up in mapping:
+            expanded.append(mapping[up])
+        else:
+            expanded.append(tok)
+    return " ".join(expanded)
+
+
+def resolve_amfi_scheme_code(code: str, scheme_name: str | None = None) -> str:
+    """Resolve an ICICI/AMC product code to a 6-digit AMFI scheme code.
 
     Lookup order: already-numeric codes, the SQLite mapping cache,
     the local stores (MFScheme / mf_fund_metadata / mf_nav_cache), and
     finally the public ``api.mfapi.in`` search API (by scheme name).
-    The discovered mapping is cached in SQLite.
+
+    When the raw ``scheme_name`` contains tokens like ``Dir`` / ``Gr``
+    they are first expanded so that a query such as
+    ``Kotak Mid Cap Fund Dir Gr`` is treated as ``Kotak Mid Cap Fund
+    Direct Growth`` and matches the appropriate AMFI code.
     """
     code = str(code or "").strip()
     if not code or _is_amfi_scheme_code(code):
         return code
+
+    # Normalise abbreviated tokens in the scheme name before searching.
+    name = _expand_abbreviated_name(scheme_name or "")
+
     cached = _load_amfi_code_map()
     if code in cached:
         return cached[code]
-    amfi = _find_amfi_code_in_stores(code, scheme_name)
-    if amfi is None and scheme_name:
-        results = _mfapi_search_schemes(scheme_name)
-        best = _match_search_result(scheme_name, results)
+
+    amfi = _find_amfi_code_in_stores(code, name)
+    if amfi is None and name:
+        results = _mfapi_search_schemes(name)
+        best = _match_search_result(name, results)
         if best is not None and best.get("scheme_code"):
             amfi = best["scheme_code"]
     if amfi and _is_amfi_scheme_code(amfi):

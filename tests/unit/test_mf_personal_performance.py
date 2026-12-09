@@ -53,7 +53,7 @@ def test_modified_dietz_known_value():
     dn = dt.date(2024, 12, 31)
     flows = [(d0, -1000.0), (dn, 1100.0)]
     m = pp.modified_dietz(flows, d0, dn)
-    assert m is not None and abs(m - 1.2) < 1e-9
+    assert m is not None and abs(m - 0.10) < 1e-9
 
 
 def test_personal_trailing_xirr_none_when_first_purchase_after_t0():
@@ -94,7 +94,7 @@ def test_risk_metrics_keys_and_dd():
          (dt.date(2024, 1, 3), 90.0), (dt.date(2024, 1, 4), 85.0),
          (dt.date(2024, 1, 5), 95.0)]
     res = pp.risk_metrics(s)
-    for k in ("annualized_return", "annualized_volatility", "max_drawdown",
+    for k in ("annualized_return", "volatility", "max_drawdown",
               "current_drawdown", "sharpe", "sortino"):
         assert k in res
     assert res["max_drawdown"] is not None
@@ -102,7 +102,7 @@ def test_risk_metrics_keys_and_dd():
     assert res["max_drawdown"]["peak_date"] == "2024-01-02"
     assert res["max_drawdown"]["trough_date"] == "2024-01-04"
     assert res["current_drawdown"] is not None and res["current_drawdown"] < 0
-    assert res["annualized_volatility"] is not None
+    assert res["volatility"] is not None
     assert res["sharpe"] is not None
     assert res["sortino"] is not None
 
@@ -114,9 +114,9 @@ def test_risk_metrics_window_years_restriction():
     # window_years=1 keeps only the two 2021 points -> 1 return -> vol None
     win = pp.risk_metrics(s, window_years=1)
     assert win["annualized_return"] is not None
-    assert win["annualized_volatility"] is None
+    assert win["volatility"] is None
     # full series has 3 returns -> vol computable
-    assert full["annualized_volatility"] is not None
+    assert full["volatility"] is not None
     assert full["annualized_return"] is not None
 
 
@@ -168,4 +168,93 @@ def test_summary_portfolio_since_inception_present():
     assert "since_inception_xirr" in s["portfolio"]
     assert isinstance(s["portfolio"]["since_inception_xirr"], float) or \
         s["portfolio"]["since_inception_xirr"] is None
+
+
+def test_trailing_xirr_none_when_scheme_entered_after_t0():
+    # T = 2026-12-31, n = 1 -> T0 = 2025-12-31; first purchase 2026-01-15 > T0
+    tx = [_tx("S1", "2026-01-15", "SIP", 10, 1000)]
+    s = _series([("2026-01-15", 100.0), ("2026-12-31", 120.0)])
+    assert pp.personal_trailing_xirr(tx, s, 1) is None
+
+
+def test_trailing_xirr_no_explosion_for_redemption_inside_window():
+    # S1: the 2Y window contains a redemption spike; the window flows
+    # must stay in unit-value terms (no >500% XIRR explosion).
+    out = pp.personal_trailing_xirr(S1_TXS, S1_SERIES, 2)
+    assert out is not None
+    assert -500.0 < out < 500.0
+
+
+def test_window_flows_t0_transactions_not_double_counted():
+    tx = [
+        _tx("S1", "2024-12-31", "SIP", 10, 1000),
+        _tx("S1", "2025-06-30", "SIP", 5, 500),
+    ]
+    s = _series([("2024-12-31", 100.0), ("2025-06-30", 110.0),
+                  ("2026-12-31", 120.0)])
+    T0 = dt.date(2024, 12, 31)
+    T = dt.date(2026, 12, 31)
+    flows = pp.window_flows(tx, s, T0, T)
+    # purchase on T0 belongs to the opening unit balance only
+    assert (T0, -1000.0) in flows
+    # purchase strictly inside (T0, T] is an intermediate unit-value flow
+    assert (dt.date(2025, 6, 30), -5 * 110.0) in flows
+    # terminal inflow: 15 units at the final NAV
+    assert (T, 15 * 120.0) in flows
+    assert len([f for f in flows if f[0] == T0]) == 1
+
+
+def test_solve_window_xirr_rejects_short_window():
+    tx = [_tx("S1", "2024-01-01", "SIP", 10, 1000)]
+    s = _series([("2024-01-01", 100.0), ("2024-01-20", 110.0)])
+    T0 = dt.date(2024, 1, 1)
+    T = dt.date(2024, 1, 20)
+    assert (T - T0).days < pp.MIN_HOLDING_DAYS
+    assert pp.solve_window_xirr(tx, s, T0, T) is None
+
+
+def test_daily_return_series_cashflow_adjustment():
+    tx = [
+        _tx("S1", "2024-01-01", "SIP", 10, 1000),
+        _tx("S1", "2024-01-03", "REDEMPTION", 2, 180),
+    ]
+    s = _series([("2024-01-01", 100.0), ("2024-01-02", 110.0),
+                  ("2024-01-03", 90.0), ("2024-01-04", 95.0)])
+    rets = pp.daily_return_series(tx, s)
+    assert rets
+    # first day has no previous value -> no return
+    assert rets[0][0] == dt.date(2024, 1, 2)
+    # day 2: no cashflow -> r = 110/100 - 1 = 0.1
+    assert abs(rets[0][1] - 0.1) < 1e-9
+    # day 3: time-weighted NAV return is 90/110 - 1 (unaffected by redemption)
+    exp = (90.0 / 110.0) - 1.0
+    assert abs(rets[1][1] - exp) < 1e-9
+
+
+def test_risk_metrics_from_returns_keys():
+    s = [
+        (dt.date(2024, 1, 1), 0.1),
+        (dt.date(2024, 1, 2), -0.05),
+        (dt.date(2024, 1, 3), -0.02),
+        (dt.date(2024, 1, 4), 0.02),
+    ]
+    res = pp.risk_metrics_from_returns(s)
+    for k in ("annualized_return", "volatility", "max_drawdown",
+              "current_drawdown", "sharpe", "sortino"):
+        assert k in res
+    assert res["annualized_return"] is not None
+    assert res["volatility"] is not None
+    assert res["max_drawdown"] is not None and res["max_drawdown"]["max_drawdown"] < 0
+    assert res["sharpe"] is not None
+    assert res["sortino"] is not None
+
+
+def test_summary_risk_uses_daily_return_series():
+    s = pp.personal_performance_summary(S1_TXS, {"S1": S1_SERIES})
+    risk = s["schemes"]["S1"]["risk"]
+    for k in ("annualized_return", "volatility", "max_drawdown",
+              "current_drawdown", "sharpe", "sortino"):
+        assert k in risk
+    assert risk["annualized_return"] is not None
+    assert risk["max_drawdown"] is not None and risk["max_drawdown"]["max_drawdown"] <= 0
 

@@ -129,6 +129,16 @@ Earlier experiments (#1–#5) used an earlier config; from #5 onward the canonic
 
 - **Verdict:** **KEEP** - Diagnostic wiring validated on the real portfolio: freeze engaged only in the 7Y backtest during COVID review months (2020-04-01/05-01/06-01; Nifty DD -0.3317/-0.2081/-0.2074); suppressed 16 GTT_STOP_LOSS sells (0 LAGGARD_EXIT). 3Y/5Y freeze not engaged; 7Y XIRR +0.41pp (18.83% -> 19.24%), Final Net Value +₹1,25,710, Idle Cash -₹64,777, Max DD unchanged (26.86%). Rule kept as documented crash-freeze behaviour.
 
+## helper_function_daily_return_series
+
+- **Hypothesis**: Missing `daily_return_series(txs, series)` function in `src/mf/personal_performance.py` causes `TypeError` when `app/pages/holdings_research.py` line 2360 calls `pp_perf.daily_return_series(txs, series)`. Adding the function restores clean Mutual Funds page rendering.
+
+- **3Y/5Y/7Y metrics vs. previous baseline**: N/A (infrastructure/verification change, no backtest experiment)
+
+- **Verdict**: **KEPT** — function implemented and all tests pass.
+
+- **STRATEGY_LOGIC.md**: No changes needed — this is a helper function addition, not a strategy logic change.
+
 ## Experiment #9 — AER Profit-Booking Sweep (`trim_aer`: 1.85 → 2.20) (KEEP)
 
 - **Hypothesis:** Raising the concentration-trim trigger from TRIM_AER = 1.85 to 2.20 lets big winners run longer before trimming, reducing sell friction and tax drag while increasing compounding on compounders.

@@ -215,11 +215,14 @@ def classify_bucket(
         return "Mid Cap", "metadata"
     if "small cap" in text:
         return "Small Cap", "metadata"
-    if any(k in text for k in ("hybrid", "balanced", "multi asset", "arbitrage",
+    if any(k in text for k in ("hybrid", "balanced", "multi asset",
                                "equity savings")):
         if "conservative" in text:
             return "Debt", "metadata"
         return "Hybrid", "metadata"
+    if "arbitrage" in text:
+        # Arbitrage funds are debt-style (cash-like) schemes.
+        return "Debt", "metadata"
     return None, "unmapped"
 
 
@@ -434,6 +437,48 @@ def _is_zero_balance_row(r) -> bool:
         except (TypeError, ValueError):
             pass
     return False
+
+
+def _is_active_holding(r) -> bool:
+    """True when a scheme row represents a currently held position.
+
+    A row is active only when it has positive ``units``, positive
+    ``market_value`` and a positive ``weight_mv`` (redeemed /
+    switched-out schemes have ``units <= 0`` or ``market_value <= 0``).
+    """
+    if not isinstance(r, dict):
+        return False
+    try:
+        if float(r.get("units") or 0) <= 0:
+            return False
+        if float(r.get("market_value") or 0) <= 0:
+            return False
+        if float(r.get("weight_mv") or 0) <= 0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _active_holding_rows(rows: list[dict] | None) -> list[dict]:
+    """Filter to currently held schemes, sorted by market-value weight desc."""
+    out = [r for r in (rows or []) if _is_active_holding(r)]
+    out.sort(key=lambda r: -(float(r.get("weight_mv") or 0)))
+    return out
+
+
+def _filter_transactions_by_codes(txs: list[dict] | None,
+                                  codes: list[str] | None) -> list[dict]:
+    """Keep transactions for known scheme codes plus rows without a code."""
+    allowed = {str(c).strip().upper() for c in (codes or [])}
+    kept: list[dict] = []
+    for t in txs or []:
+        if not isinstance(t, dict):
+            continue
+        c = t.get("scheme_code")
+        if c is None or str(c).strip().upper() in allowed:
+            kept.append(t)
+    return kept
 
 
 # ---------------------------------------------------------------------------
@@ -1240,10 +1285,24 @@ HORIZON_YEARS = {"3Y": 3, "5Y": 5, "7Y": 7, "Max available": None}
 
 
 def _cached_nav_series(code: str) -> list[tuple[str, float]]:
-    """Read cached AMFI NAV history for a scheme (offline, no network)."""
+    """Read cached AMFI NAV history for a scheme (offline, no network),
+    resolving short RTA stub series to their full 6-digit AMFI history."""
     try:
         svc = MFDataService(provider="mfapi")
-        return svc.cached_nav_history(code) or []
+        hist = svc.cached_nav_history(code) or []
+        if len(hist) > 5:
+            return hist
+        if len(hist) >= 1:
+            ref_dt, ref_nav = hist[-1]
+            for cand in svc.cached_scheme_codes() or []:
+                if cand == code:
+                    continue
+                cand_hist = svc.cached_nav_history(cand) or []
+                if len(cand_hist) > 5:
+                    for d, n in cand_hist:
+                        if d == ref_dt and abs(float(n) - float(ref_nav)) < 1e-4:
+                            return cand_hist
+        return hist
     except Exception:  # noqa: BLE001
         return []
 
@@ -1883,7 +1942,7 @@ def _year_partial(txs, series, Y) -> bool:
 
 _RISK_KEY_MAP = {
     "Annualized Return": "annualized_return",
-    "Volatility": "annualized_volatility",
+    "Volatility": "volatility",
     "Max Drawdown": "max_drawdown",
     "Current Drawdown": "current_drawdown",
     "Sharpe": "sharpe",
@@ -1897,12 +1956,17 @@ def _risk_cell(risk: dict | None, key: str) -> str:
         return "—"
     v = risk.get(_RISK_KEY_MAP.get(key, key))
     if key == "Max Drawdown":
-        if not isinstance(v, dict) or v.get("max_drawdown") is None:
+        if isinstance(v, dict):
+            val = v.get("max_drawdown")
+            if val is None:
+                return "—"
+            cell = f"{float(val) * 100:.1f}%"
+            if v.get("peak_date"):
+                cell += f" ({v['peak_date']} → {v['trough_date']})"
+            return cell
+        if v is None:
             return "—"
-        cell = f"{v['max_drawdown'] * 100:.1f}%"
-        if v.get("peak_date"):
-            cell += f" ({v['peak_date']} → {v['trough_date']})"
-        return cell
+        return f"{float(v) * 100:.1f}%" 
     if key in ("Annualized Return", "Volatility", "Current Drawdown"):
         if v is None:
             return "—"
@@ -1919,48 +1983,68 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
     st.markdown(
         "##### 2 · Personal Holding Performance, Calendar Returns & Risk Analytics"
     )
+    # Only currently held schemes (positive units, market value and
+    # market-value weight) participate in this section. Redeemed /
+    # switched-out schemes (e.g. ABSL Focused Fund, FTI STIP) must not
+    # dilute the personal XIRR / risk metrics.
+    rows = _active_holding_rows(rows)
     codes: list[str] = []
     for r in (rows or []):
         c = r.get("scheme_code")
         if c and c not in codes:
             codes.append(c)
-    if mf_txs:
-        for t in mf_txs:
-            if isinstance(t, dict):
-                c = t.get("scheme_code")
-                if c and c not in codes:
-                    codes.append(c)
     series_by = _load_nav_series_map(codes)
     # Normalise NAV series into (date, nav) tuples for the analytics layer.
     series_by = {c: pp_perf.normalise_nav_series(s) for c, s in series_by.items()}
-    summary = pp_perf.personal_performance_summary(mf_txs or [], series_by, codes=codes)
+    # Restrict the transaction ledger to the active (held) schemes so
+    # redeemed / switched-out schemes (e.g. ABSL Focused Fund, FTI
+    # STIP) do not distort the portfolio XIRR / risk metrics.
+    tx_code_set = {str(c).strip() for c in codes if c is not None}
+    def _tx_code(t):
+        c = t.get("scheme_code") if isinstance(t, dict) else getattr(t, "scheme_code", None)
+        return str(c).strip() if c is not None else ""
+    active_txs = [t for t in (mf_txs or []) if _tx_code(t) in tx_code_set]
+    summary = pp_perf.personal_performance_summary(active_txs, series_by, codes=codes)
     port = summary["portfolio"]
     total_mv = sum(float(r.get("market_value") or 0) for r in (rows or []))
-    tx_by = pp_perf.txs_by_scheme(mf_txs or [])
+    tx_by = pp_perf.txs_by_scheme(active_txs)
 
-    # KPI cards (4).
+    # KPI cards (4) — concise primary values with clean sub-captions
+    # (avoiding text truncation in the metric value box).
     c1, c2, c3, c4 = st.columns([1, 1, 1, 1])
     with c1:
         tr = port["trailing_xirr"]
-        parts = [f"{k[:-1]}Y: {_fmt_opt_pct(tr.get(k))}" for k in ("1y", "3y", "5y")]
-        st.metric("Portfolio Trailing XIRR (1Y / 3Y / 5Y)", " | ".join(parts))
+        xirrs = [(k[:-1] + "Y", _fmt_opt_pct(tr.get(k)))
+                 for k in ("1y", "3y", "5y")]
+        xirrs = [(lbl, v) for lbl, v in xirrs if v is not None and v != "—"]
+        primary = f"{xirrs[0][0]}: {xirrs[0][1]}" if xirrs else "—"
+        st.metric("Portfolio Trailing XIRR", primary)
+        rest = [f"{lbl}: {v}" for lbl, v in xirrs[1:]]
+        st.caption(" | ".join(rest) if rest else "No XIRR data.")
     with c2:
         mdd = port["risk"].get("max_drawdown")
-        if mdd is not None and mdd.get("max_drawdown") is not None:
-            st.metric("Portfolio Max Drawdown (Experienced)",
-                      f"{mdd['max_drawdown'] * 100:.1f}%")
+        mdd_val = mdd.get("max_drawdown") if isinstance(mdd, dict) else mdd
+        if mdd_val is not None:
+            st.metric("Portfolio Max Drawdown", f"{float(mdd_val) * 100:.1f}%")
         else:
-            st.metric("Portfolio Max Drawdown (Experienced)", "—")
+            st.metric("Portfolio Max Drawdown", "—")
     with c3:
         sh = port["risk"].get("sharpe")
         so = port["risk"].get("sortino")
-        subs = [x for x in (
-            f"Sharpe {sh:.2f}" if sh is not None else None,
-            f"Sortino {so:.2f}" if so is not None else None,
-        ) if x]
-        st.metric("Portfolio Sharpe / Sortino", " | ".join(subs) if subs else "—")
+        subs = []
+        if sh is not None:
+            subs.append(f"Sharpe {sh:.2f}")
+        if so is not None:
+            subs.append(f"Sortino {so:.2f}")
+        if subs:
+            st.metric("Portfolio Sharpe / Sortino", subs[0])
+            st.caption(" | ".join(subs[1:]) if len(subs) > 1 else "No ratio data.")
+        else:
+            st.metric("Portfolio Sharpe / Sortino", "—")
     with c4:
-        vol = port["risk"].get("annualized_volatility")
+        vol = port["risk"].get("volatility")
+        if vol is None:
+            vol = port["risk"].get("annualized_volatility")
         st.metric("Portfolio Volatility (Annualized)",
                   f"{vol * 100:.1f}%" if vol is not None else "—")
 
@@ -2036,7 +2120,7 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
         window = None
     else:
         window = int(str(period)[:-1])
-    port_series = pp_perf.portfolio_unit_adjusted_series(tx_by, series_by)
+    port_series = [(pp_perf.to_date(x["date"]), float(x["nav"])) for x in pp_perf.portfolio_daily_return_series(tx_by, series_by)]
     port_risk = pp_perf.risk_metrics(port_series, window_years=window)
     risk_keys = ["Annualized Return", "Volatility", "Max Drawdown",
                  "Current Drawdown", "Sharpe", "Sortino"]
@@ -2052,8 +2136,8 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
                 continue
             txs = tx_by.get(code, [])
             series = series_by.get(code, [])
-            risk = pp_perf.risk_metrics(
-                pp_perf.unit_adjusted_series(txs, series), window_years=window)
+            risk = pp_perf.risk_metrics_from_returns(
+                pp_perf.daily_return_series(txs, series), window_years=window)
             row = {"Scheme": r.get("scheme_name") or code,
                    "Bucket": r.get("bucket") or "—"}
             for k in risk_keys:

@@ -11,14 +11,17 @@ from decimal import Decimal
 
 from app.pages.holdings_research import (
     BUCKETS,
+    _active_holding_rows,
     _asset_split_headline,
     _bucket_pie_figure,
     _drawdown_series,
+    _filter_transactions_by_codes,
     _format_inr,
     _format_inr_compact,
     _format_pct,
     _format_signed_inr,
     _indian_group,
+    _is_active_holding,
     _lot_tax_category,
     _master_holdings_rows,
     _rule_based_target_allocation,
@@ -47,7 +50,7 @@ def test_classify_bucket_metadata_keywords():
 def test_classify_bucket_hybrid_keywords_map_to_hybrid_bucket():
     assert classify_bucket(None, None, "HDFC Balanced Advantage Fund", {}) == ("Hybrid", "metadata")
     assert classify_bucket(None, None, "Multi Asset Fund", {}) == ("Hybrid", "metadata")
-    assert classify_bucket(None, None, "Arbitrage Fund", {}) == ("Hybrid", "metadata")
+    assert classify_bucket(None, None, "Arbitrage Fund", {}) == ("Debt", "metadata")
     assert classify_bucket(None, None, "Equity Savings Fund", {}) == ("Hybrid", "metadata")
 
 
@@ -420,3 +423,33 @@ def test_unrealized_gain_headline_and_asset_split_headline():
     lt = {"total": {"equity_pct": 73.6, "debt_pct": 26.4}}
     assert _asset_split_headline(lt) == "73.6% Eq / 26.4% Debt"
     assert _asset_split_headline(None) == "—"
+
+
+def test_is_active_holding_requires_units_mv_and_weight():
+    assert not _is_active_holding(
+        {"scheme_code": "A", "units": 0, "market_value": 0, "weight_mv": 0})
+    assert not _is_active_holding(
+        {"scheme_code": "B", "units": 10, "market_value": 0, "weight_mv": 0})
+    assert not _is_active_holding(
+        {"scheme_code": "C", "units": 0, "market_value": 500, "weight_mv": 100})
+    assert _is_active_holding(
+        {"scheme_code": "D", "units": 10, "market_value": 500, "weight_mv": 100})
+
+
+def test_active_holding_rows_exclude_sold_off_and_sort_by_weight_desc():
+    rows = [
+        {"scheme_code": "A", "units": 0, "market_value": 0, "weight_mv": 0},
+        {"scheme_code": "B", "units": 10, "market_value": 500, "weight_mv": 30},
+        {"scheme_code": "C", "units": 5, "market_value": 700, "weight_mv": 70},
+        {"scheme_code": "D", "units": 3, "market_value": 0, "weight_mv": 0},
+    ]
+    out = _active_holding_rows(rows)
+    assert [r["scheme_code"] for r in out] == ["C", "B"]
+
+
+def test_filter_transactions_by_codes_keeps_known_and_orphan():
+    txs = [{"scheme_code": "B", "side": "SIP"},
+           {"scheme_code": "Z", "side": "SELL"},
+           {"side": "X"}]
+    kept = _filter_transactions_by_codes(txs, ["B"])
+    assert [t.get("scheme_code") for t in kept] == ["B", None]

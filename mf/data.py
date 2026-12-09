@@ -149,7 +149,13 @@ class MFDataService:
         return _cm()
 
     def cached_nav_history(self, scheme_code: str) -> list[tuple[str, float]]:
-        """Read NAV history from the analytics cache (no network)."""
+        """Read NAV history from the analytics cache (no network).
+
+        Records are deduplicated by ``as_of_date``, sorted ascending by date,
+        and filtered to ``nav > 0``.  Corrupted or stale entries (nav <= 0)
+        are silently dropped so that downstream analytics never see a zero or
+        negative NAV.
+        """
         with self._ctx() as s:
             rows = (
                 s.query(MFNavCache)
@@ -157,7 +163,17 @@ class MFDataService:
                 .order_by(MFNavCache.as_of_date)
                 .all()
             )
-            return [(r.as_of_date, float(r.nav)) for r in rows]
+        # De-duplicate by as_of_date and keep only positive NAVs
+        seen: set[str] = set()
+        out: list[tuple[str, float]] = []
+        for r in rows:
+            if r.as_of_date in seen:
+                continue
+            seen.add(r.as_of_date)
+            nav = float(r.nav)
+            if nav > 0:
+                out.append((r.as_of_date, nav))
+        return out
 
     def cached_scheme_codes(self) -> list[str]:
         """Distinct scheme codes that have cached NAV observations."""

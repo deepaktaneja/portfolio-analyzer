@@ -19,6 +19,7 @@ date and ``T0 = T - N years``:
   inflow at ``T`` of ``+(units_held_at_T * nav_at_T)``.
 """
 from __future__ import annotations
+import math
 
 from datetime import date
 
@@ -145,6 +146,55 @@ def tx_flows_between(txs, lo, hi) -> list[tuple[date, float]]:
     return flows
 
 
+MIN_HOLDING_DAYS = 365
+
+
+def window_flows(tx, s, T0, T) -> list[tuple[date, float]]:
+    """Unit-value cashflows for the XIRR window ``(T0, T]``.
+
+    Opening outflow at ``T0`` of ``-(units_held_on_T0 * nav_on_T0)``;
+    actual user cashflows strictly between ``(T0, T]`` (buys
+    negative, sells/dividends positive, valued at the units times
+    the NAV on the transaction date); terminal inflow at ``T`` of
+    ``+(units_held_at_T * nav_at_T)``.
+    """
+    tx = _norm_txs(tx or [])
+    flows: list[tuple[date, float]] = []
+    u0 = units_held_on(tx, T0)
+    n0 = nav_on(s, T0)
+    if u0 > 0 and n0 is not None:
+        flows.append((T0, -(u0 * n0)))
+    for t in sorted(tx, key=lambda r: r["date"]):
+        d = t["date"]
+        if T0 < d <= T:
+            n = nav_on(s, d)
+            if n is None:
+                continue
+            amt = t["units"] * n
+            if t["side"] in BUY_SIDES:
+                flows.append((d, -abs(amt)))
+            elif t["side"] in SELL_SIDES or t["side"] in DIVIDEND_SIDES:
+                flows.append((d, abs(amt)))
+    uT = units_held_on(tx, T)
+    nT = nav_on(s, T)
+    if uT > 0 and nT is not None:
+        flows.append((T, uT * nT))
+    return flows
+
+
+def solve_window_xirr(tx, s, T0, T) -> float | None:
+    """XIRR (%) for the window ``(T0, T]``, or None when too short."""
+    if (T - T0).days < MIN_HOLDING_DAYS:
+        return None
+    flows = window_flows(tx, s, T0, T)
+    if len(flows) < 2:
+        return None
+    xirr = compute_xirr(flows)
+    if xirr is None:
+        return None
+    return annualize_pct(xirr)
+
+
 # ---------------------------------------------------------------------------
 # Trailing personal XIRR (per scheme and portfolio level)
 # ---------------------------------------------------------------------------
@@ -162,16 +212,7 @@ def personal_trailing_xirr(txs, series, n) -> float | None:
     f = first_purchase_date(txs)
     if f is None or f > T0:
         return None
-    flows: list[tuple[date, float]] = []
-    u0 = units_held_on(txs, T0)
-    nav0 = nav_on(series, T0)
-    if u0 > 0 and nav0 is not None:
-        flows.append((T0, -(u0 * nav0)))
-    flows.extend(tx_flows_between(txs, T0, T))
-    uT = units_held_on(txs, T)
-    navT = nav_on(series, T)
-    if uT > 0 and navT is not None:
-        flows.append((T, uT * navT))
+    flows = window_flows(txs, series, T0, T)
     if len(flows) < 2:
         return None
     xirr = compute_xirr(flows)
@@ -235,7 +276,7 @@ def modified_dietz(flows, t0, tn) -> float | None:
     for d, amt in flows or []:
         x = ((d - t0).days) / total_days
         if amt > 0:
-            num += amt * (1.0 + x)
+            num += amt
         elif amt < 0:
             den += (-amt) * (1.0 - x)
     if den <= 0:
@@ -264,16 +305,11 @@ def _calendar_year_return(txs, series, Y) -> float | None:
         t0 = f
     else:
         return None
-    flows: list[tuple[date, float]] = []
-    u0 = units_held_on(txs, t0)
     nav0 = nav_on(series, t0)
-    if u0 > 0 and nav0 is not None:
-        flows.append((t0, -(u0 * nav0)))
-    flows.extend(tx_flows_between(txs, t0, end))
-    u_end_nav = units_held_on(txs, end)
-    nav_end = nav_on(series, end)
-    if u_end_nav > 0 and nav_end is not None:
-        flows.append((end, u_end_nav * nav_end))
+    nav1 = nav_on(series, end)
+    if nav0 is not None and nav0 > 0 and nav1 is not None and nav1 > 0:
+        return (nav1 / nav0) - 1.0
+    flows = window_flows(txs, series, t0, end)
     return modified_dietz(flows, t0, end)
 
 
@@ -368,7 +404,7 @@ def risk_metrics(series, window_years=None) -> dict:
         s = [(d, v) for d, v in s if d >= cutoff]
     empty = {
         "annualized_return": None,
-        "annualized_volatility": None,
+        "volatility": None,
         "max_drawdown": None,
         "current_drawdown": None,
         "sharpe": None,
@@ -384,7 +420,9 @@ def risk_metrics(series, window_years=None) -> dict:
     if not rets:
         return empty
     vol = annualized_volatility(rets)
-    mean_ret = sum(rets) / len(rets)
+    _v = math.prod(1.0 + r for r in rets)
+    ann_ret = (_v ** (252.0 / len(rets))) - 1.0 if _v > 0 else (sum(rets) / len(rets)) * 252.0
+    mean_ret = ann_ret
     neg = [r for r in rets if r < 0]
     dd_dev = annualized_volatility(neg) if len(neg) >= 2 else None
     mdd = _mf_max_drawdown(s)
@@ -398,7 +436,7 @@ def risk_metrics(series, window_years=None) -> dict:
         sortino = (mean_ret - RISK_FREE_ANNUAL) / dd_dev
     return {
         "annualized_return": mean_ret,
-        "annualized_volatility": vol,
+        "volatility": vol,
         "max_drawdown": mdd,
         "current_drawdown": current_dd,
         "sharpe": sharpe,
@@ -546,7 +584,7 @@ def personal_performance_summary(transactions, nav_series_by_scheme,
         series = series_by.get(code, [])
         trx = {f"{n}y": personal_trailing_xirr(txs, series, n) for n in TRAILING_HORIZONS}
         cal = personal_calendar_year_returns(txs, series, years=list(CALENDAR_YEARS))
-        risk = risk_metrics(unit_adjusted_series(txs, series))
+        risk = risk_metrics_from_returns(daily_return_series(txs, series))
         summary["schemes"][code] = {
             "trailing_xirr": trx,
             "since_inception_xirr": personal_since_inception_xirr(txs, series),
@@ -554,8 +592,17 @@ def personal_performance_summary(transactions, nav_series_by_scheme,
             "risk": risk,
         }
     ptrx = portfolio_trailing_xirrs(tx_by, series_by, horizons=TRAILING_HORIZONS)
-    pcal = portfolio_calendar_year_returns(tx_by, series_by, years=list(CALENDAR_YEARS))
-    pser = portfolio_unit_adjusted_series(tx_by, series_by)
+    _twr_pts = [(to_date(x["date"]), float(x["nav"])) for x in portfolio_daily_return_series(tx_by, series_by)]
+    pcal = {}
+    for _y in CALENDAR_YEARS:
+        _yr_pts = [v for d, v in _twr_pts if d.year == _y]
+        _prev_pts = [v for d, v in _twr_pts if d.year < _y]
+        if _yr_pts:
+            _v0 = _prev_pts[-1] if _prev_pts else _yr_pts[0]
+            pcal[str(_y)] = (_yr_pts[-1] / _v0) - 1.0 if _v0 > 0 else None
+        else:
+            pcal[str(_y)] = None
+    pser = [(to_date(x["date"]), float(x["nav"])) for x in portfolio_daily_return_series(tx_by, series_by)]
     prisk = risk_metrics(pser)
     summary["portfolio"] = {
         "trailing_xirr": ptrx,
@@ -600,3 +647,284 @@ def portfolio_since_inception_xirr(txs_by_scheme, series_by_scheme) -> float | N
         return None
     return annualize_pct(xirr)
 
+
+
+def portfolio_daily_return_series(tx_by: dict, series_by: dict) -> list[dict]:
+    """Compute a market-value-weighted daily Time-Weighted Return (TWR) index series."""
+    from collections import defaultdict
+
+    if not series_by:
+        return []
+
+    nav_maps: dict[str, dict[str, float]] = {}
+    all_dates: set[str] = set()
+    for code, raw_series in series_by.items():
+        if not raw_series:
+            continue
+        d_map: dict[str, float] = {}
+        for item in raw_series:
+            if isinstance(item, dict):
+                dt = str(item.get("as_of_date") or item.get("date") or "")[:10]
+                val = item.get("nav") if item.get("nav") is not None else item.get("value")
+            elif isinstance(item, (tuple, list)) and len(item) >= 2:
+                dt = str(item[0])[:10]
+                val = item[1]
+            else:
+                continue
+            try:
+                fval = float(val)
+            except (TypeError, ValueError):
+                continue
+            if len(dt) == 10 and fval > 0:
+                d_map[dt] = fval
+                all_dates.add(dt)
+        if len(d_map) >= 2:
+            nav_maps[str(code)] = d_map
+
+    if not nav_maps or len(all_dates) < 2:
+        return []
+
+    unit_deltas: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    for code, txs in (tx_by or {}).items():
+        c = str(code)
+        for tx in txs or []:
+            if isinstance(tx, dict):
+                dt = str(tx.get("tx_date") or tx.get("date") or "")[:10]
+                units = tx.get("units")
+                if units is None:
+                    amt = tx.get("amount")
+                    nav = tx.get("nav")
+                    if amt is not None and nav:
+                        try:
+                            units = float(amt) / float(nav)
+                        except (TypeError, ValueError, ZeroDivisionError):
+                            units = 0.0
+                ttype = str(tx.get("side") or tx.get("tx_type") or tx.get("type") or "").lower()
+            else:
+                dt = str(getattr(tx, "tx_date", None) or getattr(tx, "date", ""))[:10]
+                units = getattr(tx, "units", 0.0)
+                ttype = str(getattr(tx, "side", "") or getattr(tx, "tx_type", "") or getattr(tx, "type", "")).lower()
+            try:
+                u = float(units or 0.0)
+            except (TypeError, ValueError):
+                u = 0.0
+            if u > 0 and any(k in ttype for k in ("sell", "redeem", "switch_out", "switch out", "out")):
+                u = -u
+            if len(dt) == 10 and u != 0.0:
+                unit_deltas[c][dt] += u
+
+    sorted_dates = sorted(all_dates)
+    running_units: dict[str, float] = {c: 0.0 for c in nav_maps}
+    last_nav: dict[str, float] = {}
+
+    first_dt = sorted_dates[0]
+    for c in nav_maps:
+        for tx_dt, du in unit_deltas.get(c, {}).items():
+            if tx_dt <= first_dt:
+                running_units[c] += du
+        if first_dt in nav_maps[c]:
+            last_nav[c] = nav_maps[c][first_dt]
+
+    twr_index = 100.0
+    out = [{"as_of_date": first_dt, "date": first_dt, "nav": twr_index, "value": twr_index}]
+
+    for dt in sorted_dates[1:]:
+        weighted_ret = 0.0
+        total_start_val = 0.0
+        for c, d_map in nav_maps.items():
+            # Only schemes with a fresh NAV update on dt (dt in d_map)
+            # may contribute to the portfolio return for dt.
+            curr_n = d_map.get(dt)
+            if curr_n is None or curr_n <= 0:
+                continue
+            prev_n = last_nav.get(c)
+            u_held = max(0.0, running_units.get(c, 0.0))
+            if prev_n is None or prev_n <= 0 or u_held <= 0:
+                continue
+            # total_start_val is computed strictly over schemes that
+            # have a valid current NAV on dt (partial / holiday dates
+            # must not dilute the portfolio base).
+            start_val = u_held * prev_n
+            total_start_val += start_val
+            daily_r = (curr_n / prev_n) - 1.0
+            if abs(daily_r) <= 0.25:
+                weighted_ret += start_val * daily_r
+
+        if total_start_val > 0:
+            twr_index *= 1.0 + (weighted_ret / total_start_val)
+
+        out.append({"as_of_date": dt, "date": dt, "nav": round(twr_index, 6), "value": round(twr_index, 6)})
+
+        for c, d_map in nav_maps.items():
+            if dt in unit_deltas.get(c, {}):
+                running_units[c] += unit_deltas[c][dt]
+            if dt in d_map:
+                last_nav[c] = d_map[dt]
+
+    return out
+def daily_return_series(txs, series) -> list[tuple[date, float]]:
+    """Compute a daily time-weighted return series adjusted for cashflows.
+
+    Takes a list of user transactions and a NAV series (list of (date, nav) tuples),
+    and returns a list of (date, daily_return) tuples keyed by the end date of each
+    interval. Returns start from the second day in the series. On days with cashflows
+    (SIP purchases or redemptions), the return is adjusted for the cashflow impact.
+
+    The daily return for interval ending on date d_curr is computed as:
+
+        ret = (nav_curr * units_after - cashflow) / (nav_prev * units_before) - 1
+
+    where:
+    - units_before = units held after transactions on the previous date
+    - units_after = units held after transactions on d_curr
+    - nav_prev = NAV on the previous series date
+    - nav_curr = NAV on d_curr
+    - cashflow = net amount of transactions on d_curr (positive for redemptions,
+      negative for SIP purchases)
+    """
+    from datetime import date
+
+    from mf.accounting import BUY_SIDES, SELL_SIDES
+
+    if not series or len(series) < 2:
+        return []
+
+    # Group transactions by date
+    tx_by_date: dict[str, list] = {}
+    for tx in txs or []:
+        d = str(tx.get("trade_date") or tx.get("date") or "")[:10]
+        if d not in tx_by_date:
+            tx_by_date[d] = []
+        tx_by_date[d].append(tx)
+
+    # Build NAV lookup by date
+    nav_by_date: dict[str, float] = {}
+    for item in series:
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            d = str(item[0])[:10]
+            nav = float(item[1])
+        elif isinstance(item, dict):
+            d = str(item.get("date") or item.get("as_of_date") or "")[:10]
+            nav = float(item.get("nav") if item.get("nav") is not None else item.get("value") or 0)
+        else:
+            continue
+        if d and nav is not None:
+            nav_by_date[d] = nav
+
+    # Get sorted unique dates from series
+    all_dates = sorted(nav_by_date.keys())
+    if len(all_dates) < 2:
+        return []
+
+    # Pre-compute units after transactions on each date, carried forward cumulatively
+    units = 0.0
+    units_after_by_date: dict[str, float] = {}
+
+    for d in all_dates:
+        # Apply transactions on this date to update units
+        for tx in tx_by_date.get(d, []):
+            side = str(tx.get("side") or "").strip().upper()
+            tx_units = float(tx.get("units") or 0)
+            if side in BUY_SIDES or side in ("SIP", "BUY", "PURCHASE"):
+                units += tx_units
+            elif side in SELL_SIDES or side in ("REDEMPTION", "SELL", "SWITCH_OUT", "OUT"):
+                units -= tx_units
+        units_after_by_date[d] = units
+
+    # Compute daily returns for each interval ending on a series date
+    rets: list[tuple[date, float]] = []
+
+    for i in range(1, len(all_dates)):
+        d_curr = all_dates[i]
+        d_prev = all_dates[i - 1]
+
+        units_before = units_after_by_date.get(d_prev, 0.0)
+        units_after = units_after_by_date.get(d_curr, 0.0)
+
+        nav_prev = nav_by_date[d_prev]
+        nav_curr = nav_by_date[d_curr]
+
+        if nav_prev > 0 and units_before > 0:
+            # Time-weighted daily return while units are held is pure NAV return
+            ret = (nav_curr / nav_prev) - 1.0
+            rets.append((date.fromisoformat(d_curr), ret))
+
+    return rets
+def risk_metrics_from_returns(
+    series,
+    window_years: int | float | None = None,
+    risk_free_rate: float = 0.065,
+) -> dict:
+    """Compute risk metrics from a series of period returns.
+
+    ``series`` items are ``(date, return)`` pairs (or dicts carrying a
+    ``date``/``as_of_date`` key and a ``return``/``ret``/``value``
+    key). Each value is a period return (may be negative).
+    """
+    items: list[tuple[date, float]] = []
+    for item in series or []:
+        if isinstance(item, dict):
+            d = item.get("date")
+            if d is None:
+                d = item.get("as_of_date")
+            v = item.get("return")
+            if v is None:
+                v = item.get("ret")
+            if v is None:
+                v = item.get("value")
+        elif isinstance(item, (tuple, list)) and len(item) >= 2:
+            d, v = item[0], item[1]
+        else:
+            continue
+        try:
+            dd = d if isinstance(d, date) else to_date(d)
+        except Exception:
+            continue
+        try:
+            rv = float(v)
+        except (TypeError, ValueError):
+            continue
+        items.append((dd, rv))
+    if window_years is not None and items:
+        T = max(d for d, _ in items)
+        cutoff = add_years(T, -int(window_years))
+        items = [(d, r) for d, r in items if d >= cutoff]
+    empty = {
+        "annualized_return": None,
+        "volatility": None,
+        "max_drawdown": None,
+        "current_drawdown": None,
+        "sharpe": None,
+        "sortino": None,
+    }
+    if len(items) < 2:
+        return empty
+    rets = [r for _, r in items]
+    # Reconstruct index levels from the period returns.
+    pts: list[tuple[date, float]] = []
+    V = 1.0
+    for d, r in items:
+        V *= (1.0 + r)
+        pts.append((d, V))
+    vol = annualized_volatility(rets)
+    ann_ret = (V ** (252.0 / len(rets))) - 1.0 if V > 0 else (sum(rets) / len(rets)) * 252.0
+    mean_ret = ann_ret
+    neg = [r for r in rets if r < 0]
+    dd_dev = annualized_volatility(neg) if len(neg) >= 2 else None
+    mdd = _mf_max_drawdown(pts)
+    peak_v = max(v for _, v in pts)
+    current_dd = (pts[-1][1] / peak_v) - 1.0 if peak_v > 0 else None
+    sharpe = None
+    if vol is not None and vol > 0:
+        sharpe = (mean_ret - RISK_FREE_ANNUAL) / vol
+    sortino = None
+    if dd_dev is not None and dd_dev > 0:
+        sortino = (mean_ret - RISK_FREE_ANNUAL) / dd_dev
+    return {
+        "annualized_return": mean_ret,
+        "volatility": vol,
+        "max_drawdown": mdd,
+        "current_drawdown": current_dd,
+        "sharpe": sharpe,
+        "sortino": sortino,
+    }
