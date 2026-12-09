@@ -258,3 +258,87 @@ def test_summary_risk_uses_daily_return_series():
     assert risk["annualized_return"] is not None
     assert risk["max_drawdown"] is not None and risk["max_drawdown"]["max_drawdown"] <= 0
 
+
+def test_personal_benchmark_xirr_matches_scheme_when_benchmark_equals_scheme():
+    # When benchmark NAV equals scheme NAV, PME XIRR == scheme XIRR -> alpha == 0.
+    txs = [
+        _tx("S1", "2022-06-30", "SIP", 100, 100000),
+        _tx("S1", "2024-01-15", "SIP", 50, 60000),
+    ]
+    series = _series([("2022-06-30", 1000.0), ("2024-01-15", 1200.0),
+                      ("2026-12-31", 2000.0)])
+    as_of = dt.date(2026, 12, 31)
+    bm, alpha = pp.personal_benchmark_xirr_for_scheme(txs, series, series, as_of)
+    scheme_xirr = pp.personal_since_inception_xirr(txs, series)
+    assert bm is not None
+    assert alpha is not None
+    assert abs(bm - scheme_xirr) < 1e-9
+    assert abs(alpha - 0.0) < 1e-9
+
+
+def test_personal_benchmark_xirr_none_when_benchmark_missing():
+    txs = [_tx("S1", "2022-06-30", "SIP", 100, 100000)]
+    series = _series([("2022-06-30", 1000.0), ("2026-12-31", 2000.0)])
+    as_of = dt.date(2026, 12, 31)
+    # No benchmark series -> None (graceful fallback)
+    assert pp.personal_benchmark_xirr(txs, [], as_of) is None
+    bm, alpha = pp.personal_benchmark_xirr_for_scheme(txs, series, [], as_of)
+    assert bm is None
+    assert alpha is None
+
+
+def test_personal_benchmark_xirr_none_when_holding_too_short():
+    # Span < MIN_HOLDING_DAYS -> None
+    txs = [_tx("S1", "2026-06-01", "SIP", 10, 1000)]
+    series = _series([("2026-06-01", 1000.0), ("2026-08-01", 1100.0)])
+    as_of = dt.date(2026, 8, 1)
+    assert pp.personal_benchmark_xirr(txs, series, as_of) is None
+
+
+def test_scheme_lot_unlock_profile_equity_vs_debt():
+    as_of = dt.date(2026, 1, 1)
+    nav = 1200.0
+    # Equity lot bought 2025-06-01: 214 days held < 365 -> locked.
+    eq_txs = [_tx("E1", "2025-06-01", "SIP", 100, 100000)]
+    prof = pp.scheme_lot_unlock_profile(eq_txs, "E1", nav, as_of, "Large Cap")
+    assert prof["ltcg_free_value"] == 0.0
+    assert prof["ltcg_free_pct"] == 0.0
+    assert prof["next_unlock_date"] == dt.date(2026, 6, 2)
+    assert prof["next_unlock_value"] == 100 * nav
+    # Same lot as Debt: threshold 730 -> locked, unlock 2027-06-02.
+    prof_d = pp.scheme_lot_unlock_profile(eq_txs, "E1", nav, as_of, "Debt")
+    assert prof_d["ltcg_free_value"] == 0.0
+    assert prof_d["next_unlock_date"] == dt.date(2027, 6, 2)
+    assert prof_d["next_unlock_value"] == 100 * nav
+    # International also uses 730-day threshold.
+    prof_i = pp.scheme_lot_unlock_profile(eq_txs, "E1", nav, as_of, "International")
+    assert prof_i["next_unlock_date"] == dt.date(2027, 6, 2)
+
+
+def test_scheme_lot_unlock_profile_old_equity_lot_fully_free():
+    as_of = dt.date(2026, 1, 1)
+    nav = 1200.0
+    # Equity lot bought 2023-01-01: ~1096 days held > 365 -> fully free.
+    old_txs = [_tx("E1", "2023-01-01", "SIP", 100, 100000)]
+    prof = pp.scheme_lot_unlock_profile(old_txs, "E1", nav, as_of, "Large Cap")
+    assert prof["ltcg_free_value"] == 100 * nav
+    assert prof["ltcg_free_pct"] == 100.0
+    assert prof["next_unlock_date"] is None
+    assert prof["next_unlock_value"] is None
+
+
+def test_scheme_lot_unlock_profile_mixed_free_and_locked():
+    as_of = dt.date(2026, 1, 1)
+    nav = 1000.0
+    # One free lot (2023-01-01) + one locked lot (2025-06-01), equity.
+    mixed_txs = [
+        _tx("E1", "2023-01-01", "SIP", 100, 100000),
+        _tx("E1", "2025-06-01", "SIP", 50, 60000),
+    ]
+    prof = pp.scheme_lot_unlock_profile(mixed_txs, "E1", nav, as_of, "Large Cap")
+    # Free: 100 units * 1000 = 100000; locked: 50 units * 1000 = 50000
+    assert prof["ltcg_free_value"] == 100000.0
+    assert prof["ltcg_free_pct"] == 66.67
+    assert prof["next_unlock_date"] == dt.date(2026, 6, 2)
+    assert prof["next_unlock_value"] == 50000.0
+

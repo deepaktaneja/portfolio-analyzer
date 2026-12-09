@@ -830,6 +830,8 @@ MASTER_TABLE_COLUMN_CONFIG = {
     "Weight %": {"minWidth": 0.9},
     "Scheme XIRR %": {"minWidth": 1.1},
     "Look-Through Split": {"minWidth": 2.2},
+    "LTCG / Load-Free ₹": {"minWidth": 1.9},
+    "Next Lot Unlock": {"minWidth": 1.6},
 }
 
 
@@ -896,12 +898,15 @@ def _lookthrough_split_text(alloc: dict | None) -> str:
 
 def _master_holdings_rows(rows: list[dict] | None, total_cost: float,
                           total_mv: float, lt: dict | None,
-                          portfolio_xirr: float | None = None) -> list[dict]:
+                          portfolio_xirr: float | None = None,
+                          mf_txs: list[dict] | None = None,
+                          as_of_date: date | None = None) -> list[dict]:
     """Unified Master Holdings & XIRR table rows.
 
-    One row per scheme (clean scheme names, no source badge), plus a
-    bold Total / Portfolio Weighted Average footer row that always
-    reflects the full, unfiltered portfolio dataset.
+    One per scheme (clean scheme names, no source badge), plus a bold
+    Total / Portfolio Weighted Average footer row that always reflects the
+    full, unfiltered portfolio dataset. When ``mf_txs`` and ``as_of_date``
+    are provided, LTCG / exit-load-free unlock columns are appended.
     """
     alloc_by_code: dict[str, dict] = {}
     for f in (lt or {}).get("funds") or []:
@@ -914,6 +919,8 @@ def _master_holdings_rows(rows: list[dict] | None, total_cost: float,
         name = r.get("scheme_name") or code
         mv = float(r.get("market_value") or 0)
         cost = float(r.get("cost") or 0)
+        nav = float(r.get("nav") or 0)
+        bucket = r.get("bucket")
         unreal = r.get("unrealized")
         if unreal is None:
             unreal_txt = "—"
@@ -924,16 +931,28 @@ def _master_holdings_rows(rows: list[dict] | None, total_cost: float,
         total_mv_f = float(total_mv or 0)
         weight = (mv / total_mv_f * 100.0) if total_mv_f > 0 else 0.0
         xirr = r.get("xirr_pct")
-        out.append({
+        row = {
             "Scheme": name,
-            "Bucket": r.get("bucket") or "Unmapped",
+            "Bucket": bucket or "Unmapped",
             "Cost (₹)": _format_inr(cost),
             "Market Value (₹)": _format_inr(mv),
             "Unrealized P&L (₹ & %)": unreal_txt,
             "Weight %": f"{weight:.2f}%",
             "Scheme XIRR %": _format_pct(xirr) if xirr is not None else "—",
             "Look-Through Split": _lookthrough_split_text(alloc) if alloc else "—",
-        })
+        }
+        # LTCG / exit-load-free unlock columns (Section 1).
+        if mf_txs is not None and as_of_date is not None and code:
+            prof = pp_perf.scheme_lot_unlock_profile(
+                mf_txs, str(code), nav, as_of_date, bucket)
+            row["LTCG / Load-Free ₹"] = _fmt_ltcg_free(
+                prof["ltcg_free_value"], prof["ltcg_free_pct"])
+            row["Next Lot Unlock"] = _fmt_next_unlock(
+                prof["next_unlock_date"], prof["next_unlock_value"])
+        else:
+            row["LTCG / Load-Free ₹"] = "—"
+            row["Next Lot Unlock"] = "—"
+        out.append(row)
     # Total / Portfolio Weighted Average row (always the full dataset).
     total_cost_f = float(total_cost or 0)
     total_mv_f = float(total_mv or 0)
@@ -948,6 +967,8 @@ def _master_holdings_rows(rows: list[dict] | None, total_cost: float,
         "Weight %": "100.00%",
         "Scheme XIRR %": _format_pct(portfolio_xirr) if portfolio_xirr is not None else "—",
         "Look-Through Split": _lookthrough_split_text(total_alloc) if total_alloc else "—",
+        "LTCG / Load-Free ₹": "—",
+        "Next Lot Unlock": "—",
     })
     return out
 
@@ -955,7 +976,9 @@ def _master_holdings_rows(rows: list[dict] | None, total_cost: float,
 def _render_master_holdings_table(ctx: AppContext, rows: list[dict] | None,
                                   total_cost: float, total_mv: float,
                                   lt: dict | None,
-                                  portfolio_xirr: float | None = None) -> None:
+                                  portfolio_xirr: float | None = None,
+                                  mf_txs: list[dict] | None = None,
+                                  as_of_date: date | None = None) -> None:
     """Unified Master Holdings & XIRR table (bucket filter pills)."""
     st.markdown("##### Unified Master Holdings & XIRR Table")
     show_nil = st.checkbox(
@@ -968,7 +991,8 @@ def _render_master_holdings_table(ctx: AppContext, rows: list[dict] | None,
     ]
     sel = st.segmented_control("Filter", MASTER_FILTER_OPTIONS, key="mf_master_filter")
     data = _master_holdings_rows(display_rows, total_cost, total_mv, lt,
-                                 portfolio_xirr)
+                                 portfolio_xirr, mf_txs=mf_txs,
+                                 as_of_date=as_of_date)
     # The Total / Portfolio Weighted Average footer row always reflects
     # the full, unfiltered portfolio dataset (never exclude unmapped
     # schemes from the bottom table's cost sum).
@@ -1075,7 +1099,10 @@ def _render_section1_allocation(ctx: AppContext) -> None:
         if lt is not None:
             _render_allocation_charts(ctx, lt, rows)
         # Section C: unified master holdings & XIRR table.
-        _render_master_holdings_table(ctx, rows, total_cost, total_mv, lt, xirr_pct)
+        _as_of = ctx.filters.end_date if getattr(ctx.filters, "end_date", None) \
+            else date.today()
+        _render_master_holdings_table(ctx, rows, total_cost, total_mv, lt, xirr_pct,
+                                      mf_txs=mf_txs, as_of_date=_as_of)
         # Section Cb: personal holding performance, calendar returns & risk.
         _render_personal_performance_section(ctx, rows, mf_txs)
     # Bottom: collapsible Data Health & Manual Overrides expander (Refresh
@@ -1923,6 +1950,46 @@ def _fmt_opt_signed_pct(v) -> str:
         return "—"
 
 
+def _fmt_inr_l_cr(amount) -> str:
+    """Indian Rupee in L / Cr (whole-rupee below 1 lakh)."""
+    try:
+        v = float(amount)
+    except (TypeError, ValueError):
+        return "—"
+    if v >= 1e7:
+        return f"₹{v / 1e7:.2f} Cr"
+    if v >= 1e5:
+        return f"₹{v / 1e5:.2f} L"
+    return _format_inr(v)
+
+
+def _fmt_ltcg_free(value, pct) -> str:
+    """'₹2.45 Cr (89%)' style LTCG/load-free cell; None -> '—'."""
+    if value is None:
+        return "—"
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    try:
+        p = float(pct)
+    except (TypeError, ValueError):
+        p = 0.0
+    return f"{_fmt_inr_l_cr(v)} ({p:.0f}%)"
+
+
+def _fmt_next_unlock(unlock_date, unlock_value) -> str:
+    """'14 Jan 2027 (₹18.4 L)' or '100% Unlocked'; None -> '—'."""
+    if unlock_date is None:
+        return "100% Unlocked"
+    try:
+        d = unlock_date if isinstance(unlock_date, date) else date.fromisoformat(
+            str(unlock_date)[:10])
+    except (TypeError, ValueError):
+        return "—"
+    return f"{d:%d %b %Y} ({_fmt_inr_l_cr(unlock_value)})"
+
+
 def _year_partial(txs, series, Y) -> bool:
     """True if the scheme's first purchase falls mid-year ``Y``."""
     f = pp_perf.first_purchase_date(txs)
@@ -2056,7 +2123,28 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
 
     # Tab 1: trailing personal XIRR (1Y–7Y).
     with tab1:
+        # Benchmark (PME) series per scheme, keyed by scheme code.\n
+        _tx_dates = [t["date"] for lst in tx_by.values() for t in lst]
+        _as_of = max(
+            [d for s in series_by.values() for d, _ in s] + _tx_dates,
+            default=date.today(),
+        )
+        benchmark_by_scheme: dict[str, list[tuple[date, float]]] = {}
+        buckets_by_scheme: dict[str, str] = {}
+        for r in (rows or []):
+            code = r.get("scheme_code")
+            bucket = r.get("bucket")
+            if not code or not bucket:
+                continue
+            buckets_by_scheme[str(code)] = bucket
+            sch_tx = tx_by.get(code, [])
+            start = min((t["date"] for t in sch_tx), default=_as_of)
+            bench = pp_perf.load_benchmark_series(
+                bucket, start, _as_of, market_db_path=ctx.market_db_path)
+            benchmark_by_scheme[str(code)] = bench or []
+
         cols1 = ["Scheme", "Bucket", "Weight %", "Since Inception XIRR",
+                 "Benchmark XIRR", "Alpha",
                  "1Y XIRR", "2Y XIRR", "3Y XIRR", "5Y XIRR", "7Y XIRR"]
         data1: list[dict] = [{
             "Scheme": "Total / Portfolio",
@@ -2064,6 +2152,16 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
             "Weight %": "100.00%",
             "Since Inception XIRR": _fmt_opt_pct(port.get("since_inception_xirr")),
         }]
+        port_bm_xirr = pp_perf.portfolio_benchmark_xirr(
+            tx_by, series_by, benchmark_by_scheme, _as_of,
+            market_db_path=ctx.market_db_path,
+            buckets_by_scheme=buckets_by_scheme)
+        port_since = port.get("since_inception_xirr")
+        port_alpha = None
+        if port_since is not None and port_bm_xirr is not None:
+            port_alpha = round(port_since - port_bm_xirr, 2)
+        data1[0]["Benchmark XIRR"] = _fmt_opt_pct(port_bm_xirr)
+        data1[0]["Alpha"] = _fmt_opt_signed_pct(port_alpha)
         for k in ("1y", "2y", "3y", "5y", "7y"):
             data1[0][f"{k[:-1]}Y XIRR"] = _fmt_opt_pct(port["trailing_xirr"].get(k))
         for r in (rows or []):
@@ -2078,6 +2176,13 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
                 "Weight %": f"{w:.2f}%",
                 "Since Inception XIRR": _fmt_opt_pct(sch["since_inception_xirr"]),
             }
+            str_code = str(code)
+            bench = benchmark_by_scheme.get(str_code) or []
+            sch_txs = tx_by.get(str_code, [])
+            bm_xirr, alpha = pp_perf.personal_benchmark_xirr_for_scheme(
+                sch_txs, series_by.get(str_code, []), bench, _as_of)
+            row["Benchmark XIRR"] = _fmt_opt_pct(bm_xirr)
+            row["Alpha"] = _fmt_opt_signed_pct(alpha)
             for k in ("1y", "2y", "3y", "5y", "7y"):
                 row[f"{k[:-1]}Y XIRR"] = _fmt_opt_pct(sch["trailing_xirr"].get(k))
             data1.append(row)

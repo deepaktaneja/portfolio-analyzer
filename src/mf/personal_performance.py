@@ -19,11 +19,11 @@ date and ``T0 = T - N years``:
   inflow at ``T`` of ``+(units_held_at_T * nav_at_T)``.
 """
 from __future__ import annotations
+
 import math
+from datetime import date, timedelta
 
-from datetime import date
-
-from mf.accounting import BUY_SIDES, DIVIDEND_SIDES, SELL_SIDES
+from mf.accounting import BUY_SIDES, DIVIDEND_SIDES, SELL_SIDES, get_scheme_fifo_lots
 from mf.analytics import annualized_volatility
 from mf.analytics import max_drawdown as _mf_max_drawdown
 from src.xirr import annualize_pct, compute_xirr, to_date
@@ -491,6 +491,284 @@ def personal_since_inception_xirr(txs, series) -> float | None:
     return annualize_pct(xirr)
 
 
+# ---------------------------------------------------------------------------
+# Benchmark XIRR (Public Market Equivalent / PME) & Alpha
+# ---------------------------------------------------------------------------
+
+BUCKET_BENCHMARK_INDEX: dict[str, list[str]] = {
+    "Large Cap": ["NIFTY100TRI", "NIFTY50TRI"],
+    "Mid Cap": ["NIFTYMIDCAP150TRI", "NIFTY500TRI"],
+    "Small Cap": ["NIFTYSMALLCAP250TRI", "NIFTY500TRI"],
+    "Flexi Cap": ["NIFTY500TRI", "NIFTY100TRI"],
+    "Hybrid": ["NIFTY500TRI", "NIFTY50TRI"],
+    "International": [],
+    "Debt": [],
+    "Arbitrage": [],
+}
+
+LTCG_DAYS_BY_BUCKET: dict[str, int] = {
+    "Large Cap": 365,
+    "Mid Cap": 365,
+    "Small Cap": 365,
+    "Flexi Cap": 365,
+    "Hybrid": 365,
+    "Arbitrage": 365,
+    "International": 730,
+    "Debt": 730,
+}
+
+EXIT_LOAD_DAYS_BY_BUCKET: dict[str, int] = {
+    "Large Cap": 365,
+    "Mid Cap": 365,
+    "Small Cap": 365,
+    "Flexi Cap": 365,
+    "Hybrid": 365,
+    "International": 365,
+    "Debt": 0,
+    "Arbitrage": 0,
+}
+
+
+def benchmark_index_ids_for_bucket(bucket: str | None) -> list[str]:
+    if not bucket:
+        return []
+    return list(BUCKET_BENCHMARK_INDEX.get(str(bucket).strip(), []))
+
+
+def _load_index_series(
+    index_id: str, start: date, end: date, market_db_path: str | None
+) -> list[tuple[date, float]] | None:
+    try:
+        from market_data.repository import MarketDataStore
+
+        db = market_db_path or "data/market_data.sqlite3"
+        rows = MarketDataStore(db).get_benchmark_history(
+            index_id, start.isoformat(), end.isoformat()
+        )
+    except Exception:  # noqa: BLE001 — DB may be absent offline
+        return None
+    out: list[tuple[date, float]] = []
+    for r in (rows or []):
+        try:
+            d = to_date(str(r.get("trade_date"))[:10])
+        except Exception:  # noqa: BLE001, S112 — skip corrupt rows
+            continue
+        if d is None:
+            continue
+        lvl = r.get("level") if r.get("level") is not None else r.get("close")
+        try:
+            v = float(lvl)
+        except (TypeError, ValueError):
+            continue
+        if d and v > 0:
+            out.append((d, v))
+    out.sort()
+    return out or None
+
+
+def load_benchmark_series(
+    bucket: str | None,
+    start: date,
+    end: date,
+    market_db_path: str | None = None,
+) -> list[tuple[date, float]] | None:
+    for iid in benchmark_index_ids_for_bucket(bucket):
+        series = _load_index_series(iid, start, end, market_db_path)
+        if series:
+            return series
+    return None
+
+
+def personal_benchmark_xirr(
+    txs, benchmark_series: list[tuple[date, float]], as_of_date: date
+) -> float | None:
+    txs = _norm_txs(txs or [])
+    if not txs or not benchmark_series:
+        return None
+    bench = normalise_nav_series(benchmark_series)
+    if not bench:
+        return None
+    first_date = min(t["date"] for t in txs)
+    if (as_of_date - first_date).days < MIN_HOLDING_DAYS:
+        return None
+    units = 0.0
+    flows: list[tuple[date, float]] = []
+    for t in sorted(txs, key=lambda r: r["date"]):
+        d = t["date"]
+        nav = nav_on(bench, d)
+        if nav is None or nav <= 0:
+            continue
+        if t["side"] in BUY_SIDES:
+            amt = abs(t["amount"])
+            u = amt / nav
+            units += u
+            flows.append((d, -amt))
+        elif t["side"] in SELL_SIDES or t["side"] in DIVIDEND_SIDES:
+            amt = abs(t["amount"])
+            u = amt / nav
+            units = max(0.0, units - u)
+            flows.append((d, amt))
+    nav_t = nav_on(bench, as_of_date)
+    if units > 0 and nav_t is not None and nav_t > 0:
+        flows.append((as_of_date, units * nav_t))
+    if len(flows) < 2:
+        return None
+    if not any(a < 0 for _, a in flows) or not any(a > 0 for _, a in flows):
+        return None
+    xirr = compute_xirr(flows)
+    if xirr is None:
+        return None
+    return annualize_pct(xirr)
+
+
+def personal_benchmark_xirr_for_scheme(
+    txs, series, benchmark_series, as_of_date: date
+) -> tuple[float | None, float | None]:
+    bm_xirr = personal_benchmark_xirr(txs, benchmark_series, as_of_date)
+    scheme_xirr = personal_since_inception_xirr(txs, series)
+    alpha = None
+    if scheme_xirr is not None and bm_xirr is not None:
+        alpha = round(scheme_xirr - bm_xirr, 2)
+    return bm_xirr, alpha
+
+
+def portfolio_benchmark_xirr(
+    txs_by_scheme: dict[str, list[dict]],
+    series_by_scheme: dict[str, list[tuple[date, float]]],
+    benchmark_by_scheme: dict[str, list[tuple[date, float]]],
+    as_of_date: date,
+    market_db_path: str | None = None,
+    buckets_by_scheme: dict[str, str] | None = None,
+) -> float | None:
+    all_flows: list[tuple[date, float]] = []
+    any_flow = False
+    for code, txs in (txs_by_scheme or {}).items():
+        txs = _norm_txs(txs or [])
+        if not txs:
+            continue
+        bench = benchmark_by_scheme.get(code) or []
+        if not bench and buckets_by_scheme:
+            start = min(t["date"] for t in txs)
+            bench = load_benchmark_series(
+                buckets_by_scheme.get(code), start, as_of_date,
+                market_db_path=market_db_path,
+            )
+        if not bench:
+            continue
+        bench = normalise_nav_series(bench)
+        if not bench:
+            continue
+        units = 0.0
+        for t in sorted(txs, key=lambda r: r["date"]):
+            d = t["date"]
+            nav = nav_on(bench, d)
+            if nav is None or nav <= 0:
+                continue
+            if t["side"] in BUY_SIDES:
+                amt = abs(t["amount"])
+                u = amt / nav
+                units += u
+                all_flows.append((d, -amt))
+                any_flow = True
+            elif t["side"] in SELL_SIDES or t["side"] in DIVIDEND_SIDES:
+                amt = abs(t["amount"])
+                u = amt / nav
+                units = max(0.0, units - u)
+                all_flows.append((d, amt))
+                any_flow = True
+        nav_t = nav_on(bench, as_of_date)
+        if units > 0 and nav_t is not None and nav_t > 0:
+            all_flows.append((as_of_date, units * nav_t))
+            any_flow = True
+    if not any_flow or len(all_flows) < 2:
+        return None
+    if not any(a < 0 for _, a in all_flows) or not any(a > 0 for _, a in all_flows):
+        return None
+    xirr = compute_xirr(all_flows)
+    if xirr is None:
+        return None
+    return annualize_pct(xirr)
+
+
+# ---------------------------------------------------------------------------
+# FIFO lot LTCG / exit-load-free unlock classification
+# ---------------------------------------------------------------------------
+
+def scheme_bucket_ltcg_days(bucket: str | None) -> int:
+    """LTCG holding-period days for a bucket (equity/hybrid 365; debt/intl 730)."""
+    if not bucket:
+        return 365
+    return int(LTCG_DAYS_BY_BUCKET.get(str(bucket).strip(), 365))
+
+
+def scheme_bucket_exit_load_days(bucket: str | None) -> int:
+    """Default exit-load window (days) for a bucket when metadata is silent."""
+    if not bucket:
+        return 365
+    return int(EXIT_LOAD_DAYS_BY_BUCKET.get(str(bucket).strip(), 365))
+
+
+def scheme_lot_unlock_profile(
+    txs, scheme_code: str, nav: float, as_of_date: date, bucket: str | None
+) -> dict:
+    """Classify open FIFO lots as LTCG/load-free vs. locked.
+
+    Returns a dict with:
+      ``ltcg_free_value``  - current market value of open lots that are both
+                             past the LTCG holding period and past the
+                             exit-load window (₹).
+      ``ltcg_free_pct``    - ltcg_free_value / current_value * 100.
+      ``next_unlock_date`` - earliest future unlock date among locked lots
+                             (lot_date + max(ltcg, exit_load) + 1 day), else
+                             None when 100% unlocked.
+      ``next_unlock_value``- current market value unlocking on that date (₹),
+                             else None when 100% unlocked.
+    """
+    lots = get_scheme_fifo_lots(txs, str(scheme_code), as_of_date.isoformat()) or []
+    ltcg_days = scheme_bucket_ltcg_days(bucket)
+    exit_load_days = scheme_bucket_exit_load_days(bucket)
+    threshold = max(ltcg_days, exit_load_days)
+
+    current_value = 0.0
+    free_value = 0.0
+    locked: list[tuple[date, float]] = []  # (unlock_date, value)
+
+    for lot in lots or []:
+        units = float(lot.get("units") or 0)
+        if units <= 0:
+            continue
+        value = units * float(nav or 0)
+        current_value += value
+        ld = to_date(lot.get("date")) if lot.get("date") else None
+        if ld is None:
+            # Cannot date the lot: treat as locked, no unlock date known.
+            continue
+        days_held = (as_of_date - ld).days
+        if days_held > threshold:
+            free_value += value
+        else:
+            unlock_date = ld + timedelta(days=threshold) + timedelta(days=1)
+            locked.append((unlock_date, value))
+
+    ltcg_free_pct = (free_value / current_value * 100.0) if current_value > 0 else 0.0
+
+    next_unlock_date = None
+    next_unlock_value = None
+    if locked:
+        next_unlock_date = min(d for d, _ in locked)
+        next_unlock_value = round(
+            sum(v for d, v in locked if d == next_unlock_date), 2
+        )
+
+    return {
+        "ltcg_free_value": round(free_value, 2),
+        "ltcg_free_pct": round(ltcg_free_pct, 2),
+        "next_unlock_date": next_unlock_date,
+        "next_unlock_value": next_unlock_value,
+        "current_value": round(current_value, 2),
+    }
+
+
 def _portfolio_calendar_year_return(txs_by_scheme, series_by_scheme, Y) -> float | None:
     merged_txs: list[dict] = []
     for lst in txs_by_scheme.values():
@@ -852,7 +1130,7 @@ def daily_return_series(txs, series) -> list[tuple[date, float]]:
     return rets
 def risk_metrics_from_returns(
     series,
-    window_years: int | float | None = None,
+    window_years: float | None = None,
     risk_free_rate: float = 0.065,
 ) -> dict:
     """Compute risk metrics from a series of period returns.
