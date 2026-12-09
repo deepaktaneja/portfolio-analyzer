@@ -2101,7 +2101,10 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
             continue
         buckets_by_scheme[str(code)] = bucket
         sch_tx = tx_by.get(code, [])
-        start = min((t["date"] for t in sch_tx), default=_as_of)
+        sch_nav = series_by.get(code) or []
+        tx_start = min((t["date"] for t in sch_tx), default=_as_of)
+        nav_start = sch_nav[0][0] if sch_nav else tx_start
+        start = min(tx_start, nav_start)
         bench = pp_perf.load_benchmark_series(
             bucket, start, _as_of, market_db_path=ctx.market_db_path)
         benchmark_by_scheme[str(code)] = bench or []
@@ -2181,7 +2184,7 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
         if port_since is not None and port_bm_xirr is not None:
             port_alpha = round(port_since - port_bm_xirr, 2)
         data1[0]["Benchmark XIRR"] = _fmt_opt_pct(port_bm_xirr)
-        data1[0]["Alpha"] = _fmt_opt_signed_pct(port_alpha)
+        data1[0]["Alpha"] = f"{port_alpha:+.2f}%" if port_alpha is not None else "—"
         for k in ("1y", "2y", "3y", "5y", "7y"):
             data1[0][f"{k[:-1]}Y XIRR"] = _fmt_opt_pct(port["trailing_xirr"].get(k))
         for r in (rows or []):
@@ -2202,7 +2205,7 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
             bm_xirr, alpha = pp_perf.personal_benchmark_xirr_for_scheme(
                 sch_txs, series_by.get(str_code, []), bench, _as_of)
             row["Benchmark XIRR"] = _fmt_opt_pct(bm_xirr)
-            row["Alpha"] = _fmt_opt_signed_pct(alpha)
+            row["Alpha"] = f"{alpha:+.2f}%" if alpha is not None else "—"
             for k in ("1y", "2y", "3y", "5y", "7y"):
                 row[f"{k[:-1]}Y XIRR"] = _fmt_opt_pct(sch["trailing_xirr"].get(k))
             data1.append(row)
@@ -2287,12 +2290,12 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
             row = {
                 "Scheme": r.get("scheme_name") or code,
                 "Bucket": r.get("bucket") or "—",
-                "3Y Median": _fmt_opt_pct(w3.get("median")),
+                "3Y Median": _fmt_opt_pct(w3["median"] * 100.0 if w3.get("median") is not None else None),
                 "3Y Min / Max": _fmt_min_max(w3.get("min"), w3.get("max")),
-                "3Y > Benchmark": _fmt_opt_pct(w3.get("beat_benchmark_pct")),
-                "5Y Median": _fmt_opt_pct(w5.get("median")),
+                "3Y > Benchmark": _fmt_opt_pct(w3["beat_benchmark_pct"] * 100.0 if w3.get("beat_benchmark_pct") is not None else None),
+                "5Y Median": _fmt_opt_pct(w5["median"] * 100.0 if w5.get("median") is not None else None),
                 "5Y Min / Max": _fmt_min_max(w5.get("min"), w5.get("max")),
-                "5Y > Benchmark": _fmt_opt_pct(w5.get("beat_benchmark_pct")),
+                "5Y > Benchmark": _fmt_opt_pct(w5["beat_benchmark_pct"] * 100.0 if w5.get("beat_benchmark_pct") is not None else None),
             }
             data4.append(row)
         ui.safe_dataframe(pd.DataFrame(data4, columns=cols4),

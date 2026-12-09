@@ -629,17 +629,58 @@ def benchmark_index_ids_for_bucket(bucket: str | None) -> list[str]:
 def _load_index_series(
     index_id: str, start: date, end: date, market_db_path: str | None
 ) -> list[tuple[date, float]] | None:
-    try:
-        from market_data.repository import MarketDataStore
+    from pathlib import Path
+    import sqlite3
 
-        db = market_db_path or "data/market_data.sqlite3"
-        rows = MarketDataStore(db).get_benchmark_history(
-            index_id, start.isoformat(), end.isoformat()
-        )
-    except Exception:  # noqa: BLE001 — DB may be absent offline
-        return None
+    raw_db = str(market_db_path or "data/market_data.sqlite3")
+    if raw_db.startswith("sqlite:///"):
+        raw_db = raw_db[len("sqlite:///"):]
+    elif raw_db.startswith("sqlite:/"):
+        raw_db = raw_db[len("sqlite:/"):]
+    db_candidates = [raw_db]
+    if raw_db != "data/market_data.sqlite3":
+        db_candidates.append("data/market_data.sqlite3")
+
+    rows: list[dict] = []
+    for db in db_candidates:
+        if not Path(db).exists():
+            continue
+        try:
+            with sqlite3.connect(db) as con:
+                con.row_factory = sqlite3.Row
+                for tbl in ("index_tri", "benchmark_history"):
+                    exists = con.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                        (tbl,),
+                    ).fetchone()
+                    if not exists:
+                        continue
+                    cur = con.execute(
+                        f"SELECT trade_date, level FROM {tbl} "
+                        "WHERE UPPER(index_id) = UPPER(?) AND trade_date >= ? AND trade_date <= ? "
+                        "ORDER BY trade_date ASC",
+                        (index_id, start.isoformat(), end.isoformat()),
+                    ).fetchall()
+                    if cur:
+                        rows = [dict(r) for r in cur]
+                        break
+        except Exception:  # noqa: BLE001 — DB may be absent offline
+            continue
+        if rows:
+            break
+
+    if not rows:
+        try:
+            from market_data.repository import MarketDataStore
+
+            rows = MarketDataStore(raw_db).get_benchmark_history(
+                index_id, start.isoformat(), end.isoformat()
+            ) or []
+        except Exception:  # noqa: BLE001
+            rows = []
+
     out: list[tuple[date, float]] = []
-    for r in (rows or []):
+    for r in rows:
         try:
             d = to_date(str(r.get("trade_date"))[:10])
         except Exception:  # noqa: BLE001, S112 — skip corrupt rows
