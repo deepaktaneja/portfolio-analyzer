@@ -62,6 +62,62 @@ def test_nav_cache_and_freshness(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# NAV backfill (top-up of sparse caches)
+# ---------------------------------------------------------------------------
+
+
+def test_backfill_tops_up_sparse_cache_only(tmp_path, monkeypatch):
+    import datetime as dt
+
+    from sqlalchemy.orm import sessionmaker
+
+    import models.mf_analytics as man
+    from mf.data import MFDataService
+    from models.mf_analytics import MFNavCache
+
+    analytics_db = tmp_path / "mf_analytics.sqlite3"
+    engine = man.get_mf_analytics_engine(f"sqlite:///{analytics_db}")
+    session = sessionmaker(bind=engine)()
+    try:
+        svc = MFDataService(provider="mfapi", session=session)
+        base = dt.date(2026, 1, 1)
+        for i in range(5):
+            session.add(MFNavCache(
+                scheme_code="A",
+                as_of_date=(base + dt.timedelta(days=i)).isoformat(),
+                nav=10.0 + i, source="amfi", provider="mfapi", fetched_at="2026-01-01",
+            ))
+        for i in range(50):
+            session.add(MFNavCache(
+                scheme_code="B",
+                as_of_date=(base + dt.timedelta(days=i)).isoformat(),
+                nav=10.0 + i, source="amfi", provider="mfapi", fetched_at="2026-01-01",
+            ))
+        session.commit()
+
+        fetched = []
+
+        class FakeProvider:
+            name = "mfapi"
+
+            def get_nav_history(self, scheme_code):
+                fetched.append(scheme_code)
+                return [("2026-02-01", 20.0), ("2026-02-02", 21.0)]
+
+        svc._provider = FakeProvider()
+
+        out = svc.backfill_nav_for_schemes(["A", "B"], min_rows=30)
+        # A had 5 rows (< 30) -> topped up; B had 50 (>= 30) -> skipped.
+        assert out == {"A": 21.0}
+        assert fetched == ["A"]
+        assert len(svc.cached_nav_history("A")) == 7
+        assert len(svc.cached_nav_history("B")) == 50
+    finally:
+        session.close()
+
+
+# ---------------------------------------------------------------------------
 # CSV loaders
 # ---------------------------------------------------------------------------
 

@@ -40,6 +40,7 @@ from market_data.repository import MarketDataStore
 from mf.accounting import calculate_realized_unrealized_gains, get_scheme_fifo_lots
 from mf.backtesting import backtest_allocation
 from mf.data import MFDataService
+from mf.importers import resolve_kfintech_amfi
 from mf.portfolio import refresh_all_holdings
 from mf.service import _load_transactions_from_folder
 from models.mf_analytics import get_mf_analytics_engine
@@ -185,6 +186,9 @@ def classify_bucket(
     cat_l = cat.lower()
     name_l = name.lower()
     text = f"{cat_l} {name_l}"
+    # Normalise punctuation so dotted RTA abbreviations (e.g. "Dyn.Ass.Alloc.")
+    # still match the keyword rules below.
+    text = re.sub(r"[^a-z0-9]+", " ", text)
     # (1) international keywords
     if any(k in text for k in ("international", "foreign", "overseas", "usbf", "nasdaq", "intl")):
         return "International", "metadata"
@@ -216,7 +220,7 @@ def classify_bucket(
     if "small cap" in text:
         return "Small Cap", "metadata"
     if any(k in text for k in ("hybrid", "balanced", "multi asset",
-                               "equity savings")):
+                               "equity savings", "asset alloc", "ass alloc")):
         if "conservative" in text:
             return "Debt", "metadata"
         return "Hybrid", "metadata"
@@ -237,6 +241,13 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
 
     folder = _mf_folder(ctx)
     mf_txs = _load_transactions_from_folder(folder)
+    # Canonicalise KFintech product codes / ISINs to 6-digit AMFI scheme codes so
+    # CAMS + KFintech rows of the same scheme share one code: FIFO remaining
+    # cost keys then line up with the (already resolved) scheme_rows codes and
+    # nothing is double-counted in Cost or Market Value.
+    mf_txs = resolve_kfintech_amfi(
+        mf_txs, resolve_fn=MFDataService(provider="mfapi").resolve_amfi_code
+    )
 
     nav_by_scheme: dict[str, float] = {}
     for r in mf.get("scheme_rows", []):
@@ -1311,12 +1322,26 @@ BUCKET_INDEX_PROXY = {
 HORIZON_YEARS = {"3Y": 3, "5Y": 5, "7Y": 7, "Max available": None}
 
 
-def _cached_nav_series(code: str) -> list[tuple[str, float]]:
+def _cached_nav_series(
+    code: str, isin: str | None = None
+) -> list[tuple[str, float]]:
     """Read cached AMFI NAV history for a scheme (offline, no network),
-    resolving short RTA stub series to their full 6-digit AMFI history."""
+    resolving short RTA stub series to their full 6-digit AMFI history.
+
+    When ``code`` itself carries little or no cache, the scheme's ISIN is
+    resolved to its canonical AMFI scheme code (``isin -> amfi_scheme_code``)
+    and that code's cache is used instead — so KFintech stub / product codes
+    still surface their NAV history instead of ``—``.
+    """
     try:
         svc = MFDataService(provider="mfapi")
         hist = svc.cached_nav_history(code) or []
+        if len(hist) < 30 and isin:
+            amfi = svc.resolve_amfi_code(isin, None)
+            if amfi and amfi != code:
+                hist2 = svc.cached_nav_history(amfi) or []
+                if len(hist2) > len(hist):
+                    hist = hist2
         if len(hist) > 5:
             return hist
         if len(hist) >= 1:
@@ -1332,6 +1357,25 @@ def _cached_nav_series(code: str) -> list[tuple[str, float]]:
         return hist
     except Exception:  # noqa: BLE001
         return []
+
+
+def _load_nav_series_map(
+    codes: list[str], isin_by_code: dict[str, str] | None = None
+) -> dict[str, list]:
+    """Load cached NAV series per scheme code (offline, no network).
+
+    ``isin_by_code`` optionally maps a scheme code to its ISIN so schemes whose
+    code has no usable cache can still resolve via ``isin -> amfi_scheme_code``.
+    """
+    isin_by_code = isin_by_code or {}
+    out: dict[str, list] = {}
+    for c in codes:
+        try:
+            s = _cached_nav_series(c, isin_by_code.get(c))
+        except Exception:  # noqa: BLE001
+            s = None
+        out[c] = s or []
+    return out
 
 
 def _index_series(index_id: str, start: str, end: str, market_db: str) -> list[tuple[str, float]]:
@@ -1791,84 +1835,82 @@ def _render_section4_tax_plan(ctx: AppContext) -> None:
                    "(based on FY 2026-27 rules and lot-level holding periods).")
 
 
+def _legacy_summary_values(ctx: AppContext) -> dict:
+    """Canonical MF Value / Invested / Gain / MF XIRR for the top banner.
+
+    Reads from the same FIFO open-lot valuation (``_scheme_rows``) and pooled
+    money-weighted XIRR (``_portfolio_xirr``) as Section 1 & Section 2, so the
+    top-of-page cards always show identical Invested / Market Value / Gain /
+    XIRR for the selected Person.
+    """
+    from app.pages.portfolio import _mf_scope
+
+    _mf, _nav_by_scheme, mf_txs, _folder = _mf_scope(ctx)
+    if not _mf.get("has_mf_data"):
+        return {"mf_val": 0.0, "mf_inv": 0.0, "gain": 0.0, "xirr": None,
+                "has_data": False}
+    _rows, _nav2, _gains, total_cost, total_mv, _txs = _scheme_rows(ctx)
+    xirr_pct = _portfolio_xirr(mf_txs, total_mv) if mf_txs else None
+    return {
+        "mf_val": float(total_mv),
+        "mf_inv": float(total_cost),
+        "gain": float(total_mv) - float(total_cost),
+        "xirr": xirr_pct,
+        "has_data": True,
+    }
+
+
 def _render_legacy_summary(ctx: AppContext) -> None:
     """Legacy page-3 Mutual Funds summary block.
 
-    Period dropdown + period-scoped metrics (MF Value / Invested / Gain /
-    MF XIRR). The scheme table, asset-class concentration, fund overlap and
-    fund quality live in the Annual Review tabs.
+    Period dropdown + MF metrics (MF Value / Invested / Gain / MF XIRR). The
+    cards now read from the same canonical FIFO open-lot valuation and pooled
+    XIRR as Section 1 & Section 2, so the banner and Section 1 always show
+    identical Invested / Market Value / Gain / XIRR for the selected Person.
+    The scheme table, asset-class concentration, fund overlap and fund quality
+    live in the Annual Review tabs.
     """
-    from app.pages.portfolio import (
-        _MF_DIV,
-        _MF_IN,
-        _MF_OUT,
-        _blended_xirr,
-        _mf_cost_basis_upto,
-        _mf_scope,
-        _mf_value_at,
-        _period_bounds,
-        _year_options,
-    )
+    from app.pages.portfolio import _mf_scope, _period_bounds, _year_options
 
     f = ctx.filters
     st.markdown("### Mutual Funds")
-    st.caption("Mutual fund returns and period-scoped metrics.")
-    mf, nav_by_scheme, mf_txs, _folder = _mf_scope(ctx)
+    st.caption("Mutual fund returns and person-scoped canonical metrics.")
+    mf, _nav_by_scheme, mf_txs, _folder = _mf_scope(ctx)
     if not mf.get("has_mf_data"):
         st.info("Import MF statements + NAVs in Data & Settings to view MF analytics.")
-    else:
-        try:
-            from app.context import _xirr_db
-            from src.people import PersonStore
+        return
+    try:
+        from app.context import _xirr_db
+        from src.people import PersonStore
 
-            people = PersonStore(_xirr_db()).list_people()
-            person_options = ["All people"] + [str(p["name"]) for p in people]
-        except Exception:  # noqa: BLE001
-            person_options = ["All people"]
-        current_person = st.session_state.get("filter_person", None)
-        if current_person is None:
-            current_person = getattr(ctx.filters, "person_name", None) or "All people"
-        if current_person not in person_options:
-            current_person = "All people"
-        st.selectbox(
-            "Person", person_options,
-            index=person_options.index(current_person),
-            key="mf3_person",
-        )
-        opts = _year_options(ctx.txs, mf_txs, f)
-        if st.session_state.get("mf3_period") not in opts:
-            st.session_state["mf3_period"] = "Since inception"
-        sel = st.selectbox("Period", opts, key="mf3_period")
-        ps, pe = _period_bounds(f, sel)
-        valid = ps is not None and pe is not None and ps <= pe
-        mf_val = float(mf.get("total_value") or 0)
-        mf_inv = float(mf.get("total_invested") or 0)
-        mf_xirr = None
-        if valid:
-            mf_val = _mf_value_at(mf_txs, nav_by_scheme, pe)
-            mf_inv = _mf_cost_basis_upto(mf_txs, pe)
-            me_s = str(pe)[:10]
-            flows: list[tuple[str, float]] = []
-            for t in mf_txs or []:
-                d = str(t.get("trade_date") or "")[:10]
-                if not d or d > me_s:
-                    continue
-                side = str(t.get("side") or "").upper()
-                amt = abs(float(t.get("amount") or 0))
-                if side in _MF_IN:
-                    flows.append((d, -amt))
-                elif side in _MF_OUT or side in _MF_DIV:
-                    flows.append((d, amt))
-            if mf_val > 0:
-                flows.append((me_s, mf_val))
-            mf_xirr = _blended_xirr([], flows)
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("MF Value", inr(mf_val))
-        c2.metric("Invested", inr(mf_inv))
-        c3.metric("Gain", inr(mf_val - mf_inv))
-        c4.metric("MF XIRR", fmt_pct(mf_xirr) if mf_xirr is not None else "N/A")
-        if valid:
-            st.caption(f"Values as of {str(pe)[:10]} (cost basis + latest NAV).")
+        people = PersonStore(_xirr_db()).list_people()
+        person_options = ["All people"] + [str(p["name"]) for p in people]
+    except Exception:  # noqa: BLE001
+        person_options = ["All people"]
+    current_person = st.session_state.get("filter_person", None)
+    if current_person is None:
+        current_person = getattr(ctx.filters, "person_name", None) or "All people"
+    if current_person not in person_options:
+        current_person = "All people"
+    st.selectbox(
+        "Person", person_options,
+        index=person_options.index(current_person),
+        key="mf3_person",
+    )
+    opts = _year_options(ctx.txs, mf_txs, f)
+    if st.session_state.get("mf3_period") not in opts:
+        st.session_state["mf3_period"] = "Since inception"
+    sel = st.selectbox("Period", opts, key="mf3_period")
+    _period_bounds(f, sel)  # kept for UI continuity; values are canonical since-inception
+
+    vals = _legacy_summary_values(ctx)
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("MF Value", inr(vals["mf_val"]))
+    c2.metric("Invested", inr(vals["mf_inv"]))
+    c3.metric("Gain", inr(vals["gain"]))
+    c4.metric("MF XIRR", fmt_pct(vals["xirr"]) if vals["xirr"] is not None else "N/A")
+    st.caption("Canonical FIFO open-lot valuation + pooled money-weighted XIRR "
+               "(same as Section 1 / Section 2), scoped to the selected Person.")
 
 
 def _mf_documentation_path() -> Path:
@@ -2072,7 +2114,15 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
         c = r.get("scheme_code")
         if c and c not in codes:
             codes.append(c)
-    series_by = _load_nav_series_map(codes)
+    # scheme_code -> ISIN map from the transaction ledger so series lookups can
+    # fall back to `isin -> amfi_scheme_code` when a code lacks cached NAVs.
+    isin_by_code: dict[str, str] = {}
+    for t in (mf_txs or []):
+        c = t.get("scheme_code") if isinstance(t, dict) else getattr(t, "scheme_code", None)
+        i = t.get("isin") if isinstance(t, dict) else getattr(t, "isin", None)
+        if c and i and str(c).strip() and str(i).strip() and c not in isin_by_code:
+            isin_by_code[str(c).strip()] = str(i).strip()
+    series_by = _load_nav_series_map(codes, isin_by_code)
     # Normalise NAV series into (date, nav) tuples for the analytics layer.
     series_by = {c: pp_perf.normalise_nav_series(s) for c, s in series_by.items()}
     # Restrict the transaction ledger to the active (held) schemes so
@@ -2114,15 +2164,30 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
         benchmark_series_by_scheme=benchmark_by_scheme)
     port = summary["portfolio"]
     total_mv = sum(float(r.get("market_value") or 0) for r in (rows or []))
-    port = summary["portfolio"]
-    total_mv = sum(float(r.get("market_value") or 0) for r in (rows or []))
+
+    # Pooled Total / Portfolio XIRR over ALL transactions (active + closed /
+    # exited schemes). Closed schemes contribute their historical buy/sell /
+    # dividend flows even though they carry zero open units; they stay out of
+    # the per-scheme active-holdings table but count toward the portfolio
+    # money-weighted return.
+    all_tx_codes = {
+        str(_tx_code(t)).strip() for t in (mf_txs or []) if _tx_code(t)
+    }
+    all_series_by = {
+        c: pp_perf.normalise_nav_series(s)
+        for c, s in _load_nav_series_map(sorted(all_tx_codes), isin_by_code).items()
+    }
+    all_tx_by = pp_perf.txs_by_scheme(list(mf_txs or []))
+    port_all = pp_perf.portfolio_trailing_xirrs(all_tx_by, all_series_by)
+    closed_codes = sorted(all_tx_codes - tx_code_set)
+
     tx_by = pp_perf.txs_by_scheme(active_txs)
 
     # KPI cards (4) — concise primary values with clean sub-captions
     # (avoiding text truncation in the metric value box).
     c1, c2, c3, c4 = st.columns([1, 1, 1, 1])
     with c1:
-        tr = port["trailing_xirr"]
+        tr = port_all
         xirrs = [(k[:-1] + "Y", _fmt_opt_pct(tr.get(k)))
                  for k in ("1y", "3y", "5y")]
         xirrs = [(lbl, v) for lbl, v in xirrs if v is not None and v != "—"]
@@ -2130,6 +2195,15 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
         st.metric("Portfolio Trailing XIRR", primary)
         rest = [f"{lbl}: {v}" for lbl, v in xirrs[1:]]
         st.caption(" | ".join(rest) if rest else "No XIRR data.")
+        if closed_codes:
+            shown = ", ".join(closed_codes[:5])
+            if len(closed_codes) > 5:
+                shown += f" … ({len(closed_codes) - 5} more)"
+            st.caption(
+                f"Pooled XIRR also includes {len(closed_codes)} closed/exited scheme(s) "
+                f"({shown}); their historical inflows/outflows count, they stay out of "
+                "the active-holdings table."
+            )
     with c2:
         mdd = port["risk"].get("max_drawdown")
         mdd_val = mdd.get("max_drawdown") if isinstance(mdd, dict) else mdd
@@ -2186,7 +2260,8 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
         data1[0]["Benchmark XIRR"] = _fmt_opt_pct(port_bm_xirr)
         data1[0]["Alpha"] = f"{port_alpha:+.2f}%" if port_alpha is not None else "—"
         for k in ("1y", "2y", "3y", "5y", "7y"):
-            data1[0][f"{k[:-1]}Y XIRR"] = _fmt_opt_pct(port["trailing_xirr"].get(k))
+            data1[0][f"{k[:-1]}Y XIRR"] = _fmt_opt_pct(
+                port_all.get(k))
         for r in (rows or []):
             code = r.get("scheme_code")
             sch = summary["schemes"].get(code)

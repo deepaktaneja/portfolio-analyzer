@@ -434,10 +434,14 @@ def _render_mf_data(ctx: AppContext) -> None:
 
         # 1) Upload MF TRANSACTION statement files
         uploads = st.file_uploader(
-            "Upload MF transaction statement(s) (CSV/XLSX/XLS)",
+            "Upload MF transaction statements — CAMS / KFintech Transaction Statement (.xls, .xlsx, .csv)",
             type=["csv", "xlsx", "xls"],
             accept_multiple_files=True,
             key="mf_upload",
+            help="CAMS or KFintech transaction exports (Consolidated Account Statement "
+                 "and Investor Transaction Report / WITR). Both registrar formats are "
+                 "accepted in a single upload; the file type is auto-detected and "
+                 "re-uploading the same statement skips duplicates.",
         )
         if uploads and st.button("Save uploaded MF statements", key="mf_save_uploads"):
             import pandas as pd
@@ -449,6 +453,7 @@ def _render_mf_data(ctx: AppContext) -> None:
             _tx_total = 0
             _new_tx_total = 0
             _skipped_tx_total = 0
+            _new_rows_all: list[dict] = []
             _mf_duplicates: list[dict] = []
             _codes: set[str] = set()
             _dates: list[str] = []
@@ -466,11 +471,32 @@ def _render_mf_data(ctx: AppContext) -> None:
                 _tx_total += len(_rows)
                 _new_tx_total += len(_new_rows)
                 _skipped_tx_total += len(_duplicate_rows)
+                _new_rows_all.extend(_new_rows)
                 _mf_duplicates.extend(_duplicate_rows)
                 _codes.update(str(r.get("scheme_code")) for r in _new_rows if r.get("scheme_code"))
                 _dates.extend(str(r.get("trade_date") or "")[:10] for r in _new_rows if r.get("trade_date"))
                 _warns.extend(_w[:5])
             _clear_data_caches()
+
+            # Auto backfill NAV history for newly imported schemes missing from
+            # the cache so active holdings never sit at market_value = 0.
+            try:
+                _nav_codes = {
+                    str(r.get("scheme_code") or "")
+                    for r in _new_rows_all
+                    if r.get("scheme_code")
+                }
+                if _nav_codes:
+                    from mf.data import MFDataService
+
+                    _nav_svc = MFDataService()
+                    _backfilled = _nav_svc.backfill_nav_for_schemes(sorted(_nav_codes))
+                    if _backfilled:
+                        st.caption(
+                            f"NAV backfilled for {len(_backfilled)} newly imported scheme(s)."
+                        )
+            except Exception:  # noqa: BLE001, S110 — backfill must never block import
+                pass
             if _tx_total:
                 _span = f"{min(_dates)} to {max(_dates)}" if _dates else "n/a"
                 _mf_msg = (
@@ -481,6 +507,8 @@ def _render_mf_data(ctx: AppContext) -> None:
                     st.warning(_mf_msg)
                 else:
                     st.success(_mf_msg)
+                st.caption("Administrative / non-financial statement rows (address updates, "
+                           "cancellations, zero-amount/zero-unit entries) are ignored automatically.")
                 if _upload_person != "All people":
                     st.info(f"Tip: set the sidebar **Person** filter to '{_upload_person}' to view this portfolio.")
             else:
@@ -511,6 +539,32 @@ def _render_mf_data(ctx: AppContext) -> None:
                 )
             for _w in _warns[:5]:
                 st.caption("• " + str(_w))
+
+        if st.button("Refresh MF NAVs (backfill cache)", key="mf_refresh_nav"):
+            try:
+                from mf.data import MFDataService
+
+                _nav_svc = MFDataService()
+                _all_codes: set[str] = set()
+                for f in sorted(target_dir.rglob("*")):
+                    if not f.is_file() or f.suffix.lower() not in (".csv", ".xlsx", ".xls"):
+                        continue
+                    try:
+                        _rws, _ = parse_mf_statement(str(f))
+                    except Exception:  # noqa: BLE001
+                        _rws = []
+                    for _r in _rws:
+                        if _r.get("scheme_code"):
+                            _all_codes.add(str(_r["scheme_code"]))
+                _bf = _nav_svc.backfill_nav_for_schemes(sorted(_all_codes))
+                _clear_data_caches()
+                if _bf:
+                    st.success(f"NAV backfilled for {len(_bf)} scheme(s).")
+                else:
+                    st.info("All schemes already have cached NAVs (or fetch was unavailable).")
+                st.rerun()
+            except Exception as e:  # noqa: BLE001
+                st.error(f"NAV refresh failed: {e}")
 
         # 1b) Upload CURRENT VALUATION (holding) statement files
         st.markdown("##### Current valuation / holding statements")

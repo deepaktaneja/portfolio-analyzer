@@ -18,14 +18,20 @@ SELL_SIDES = frozenset({"REDEMPTION", "SWITCH_OUT", "SWP", "WITHDRAW", "SELL", "
 DIVIDEND_SIDES = frozenset({"IDCW", "DIVIDEND", "DIVIDEND_PAYOUT", "PAYOUT"})
 
 
-def _mf_duplicate_key(row: dict) -> tuple[str, str, str, float, float]:
-    """Build a normalized duplicate key for MF transactions."""
+def _mf_duplicate_key(row: dict) -> tuple[str, str, str, str, float, float]:
+    """Build a normalized duplicate key for MF transactions.
+
+    Key: ``(normalized_folio, trade_date, scheme, side, abs(amount), abs(units))``
+    after normalizing dates, identifiers, sides, units and amounts, so
+    overlapping CAMS + KFintech rows of the same scheme are never double-counted.
+    """
     trade_date = str(row.get("trade_date") or row.get("date") or "")[:10]
     scheme = str(row.get("scheme_code") or row.get("isin") or row.get("scheme_name") or "").strip().upper()
     folio = str(row.get("folio") or "").strip().upper()
-    units = round(float(row.get("units") or 0), 4)
-    amount = round(float(row.get("amount") or 0), 2)
-    return (trade_date, scheme, folio, units, amount)
+    side = str(row.get("side") or "").strip().upper()
+    units = round(abs(float(row.get("units") or 0)), 4)
+    amount = round(abs(float(row.get("amount") or 0)), 2)
+    return (folio, trade_date, scheme, side, amount, units)
 
 
 def partition_new_mf_transactions(
@@ -137,6 +143,20 @@ def build_mf_context(
     for code, txs in by_scheme.items():
         nav_series = nav_records_by_scheme.get(code, [])
         latest_nav = nav_series[-1][1] if nav_series else None
+        nav_status = "ok" if nav_series else "missing"
+        if latest_nav is None:
+            # Fall back to the NAV quoted on the last transaction (KFintech CAS /
+            # WITR statements carry PURCH_PRICE / NAV per unit) so an actively
+            # held scheme with a temporarily stale cache still values.
+            for t in reversed(txs or []):
+                tnav = t.get("nav")
+                if tnav:
+                    try:
+                        latest_nav = float(tnav)
+                    except (TypeError, ValueError):
+                        continue
+                    nav_status = "fallback"
+                    break
         val = _scheme_valuation(txs, latest_nav, end_date)
         summ = analytics.summarize_fund(nav_series, benchmark_nav_by_scheme.get(code)) if nav_series else {}
         meta = fund_metadata.get(code, {})
@@ -147,7 +167,7 @@ def build_mf_context(
             "expense_ratio": meta.get("expense_ratio_direct") or meta.get("expense_ratio_regular"),
             **val,
             "analytics": summ,
-            "nav_status": "ok" if nav_series else "missing",
+            "nav_status": nav_status,
         })
 
     total_value = sum(r["current_value"] for r in scheme_rows)
@@ -271,6 +291,25 @@ def load_mf_context(folder: str = "data/mf", fetch_nav: bool = False,
         scheme_codes = sorted(set(holdings_by_scheme) | set(metadata))
 
     svc = MFDataService(provider=provider)
+
+    # Resolve KFintech (ISIN / product code) rows to 6-digit AMFI scheme codes so
+    # downstream NAV fetching works automatically. The original code is kept in
+    # ``_resolved_from``; dedup / FIFO / XIRR grouping below uses the resolved
+    # code so CAMS + KFintech statements of the same scheme coalesce.
+    from mf.importers import resolve_kfintech_amfi
+
+    txs = resolve_kfintech_amfi(txs, resolve_fn=svc.resolve_amfi_code)
+
+    # Once CAMS + KFintech rows share the canonical AMFI code, re-deduplicate
+    # so overlapping transactions (same folio/date/scheme/side/amount/units)
+    # are counted exactly once in Cost, Market Value and XIRR.
+    txs, _resolved_dups = partition_new_mf_transactions(txs)
+
+    # Re-derive scheme codes after AMFI resolution.
+    scheme_codes = sorted({str(t.get("scheme_code") or "") for t in txs if t.get("scheme_code")})
+    if not scheme_codes:
+        scheme_codes = sorted(set(holdings_by_scheme) | set(metadata))
+
     nav_map: dict[str, list[tuple[str, float]]] = {}
     cached_codes = svc.cached_scheme_codes()
     for code in scheme_codes:
@@ -289,6 +328,19 @@ def load_mf_context(folder: str = "data/mf", fetch_nav: bool = False,
                         break
         if recs:
             nav_map[code] = recs
+
+    # Automatic NAV backfill: top up every imported scheme whose cached history
+    # has fewer than 30 observations so active holdings never sit at
+    # market_value = 0. Best-effort and failure-tolerant (offline => no-op).
+    try:
+        active_codes = sorted(
+            {str(t.get("scheme_code") or "") for t in txs if t.get("scheme_code")}
+        )
+        backfilled = svc.backfill_nav_for_schemes(active_codes, min_rows=30)
+        for code in backfilled:
+            nav_map[code] = svc.cached_nav_history(code)
+    except Exception:  # noqa: BLE001, S110 — backfill must never block import
+        pass
 
     ctx = build_mf_context(
         txs, nav_map, holdings_by_scheme=holdings_by_scheme,

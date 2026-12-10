@@ -12,9 +12,11 @@ empty result plus a warning rather than an exception.
 from __future__ import annotations
 
 import csv
+import sqlite3
 from datetime import UTC, date, datetime
 from pathlib import Path
 
+from mf.importers import _norm_isin
 from models.mf_analytics import (
     MFFundMeta,
     MFNavCache,
@@ -23,6 +25,15 @@ from models.mf_analytics import (
 )
 
 MFAPI_BASE = "https://api.mfapi.in/mf"
+
+# Local lookup table (data/mf_lookthrough.sqlite3) mapping AMC/product codes and
+# scheme names to their 6-digit AMFI scheme codes. Populated separately; never
+# invented here.
+_AMFI_CODE_MAP_DB = "data/mf_lookthrough.sqlite3"
+
+# AMFI's master scheme list (NAVAll.txt): every AMFI scheme with its ISIN column.
+# Used as a best-effort ISIN -> 6-digit AMFI code search when the local map misses.
+_AMFI_NAV_ALL_URL = "https://portal.amfiindia.com/spages/NAVAll.txt"
 
 
 def _now_iso() -> str:
@@ -290,6 +301,283 @@ class MFDataService:
             row.source = details.get("source") or "mfapi"
             row.fetched_at = _now_iso()
             s.commit()
+
+    # ------------------------------------------------------------------
+    # ISIN / scheme-name -> 6-digit AMFI scheme-code resolution
+    # ------------------------------------------------------------------
+    def resolve_amfi_code(
+        self, isin: str | None, scheme_name: str | None
+    ) -> str | None:
+        """Resolve an ISIN / scheme name to a 6-digit AMFI scheme code.
+
+        Resolution order:
+          1. Local ``amfi_code_map`` table (product code / scheme name -> AMFI code).
+          2. Best-effort network search (``_search_scheme_by_isin``; tolerates
+             failure and is monkeypatchable in tests).
+
+        Returns the resolved 6-digit code, or ``None`` when unresolvable so
+        callers degrade gracefully (downstream NAV fetching keeps the original
+        code and simply reports ``missing``).
+        """
+        isin = (isin or "").strip() or None
+        scheme_name = (scheme_name or "").strip() or None
+        if not isin and not scheme_name:
+            return None
+        resolved = _lookup_amfi_code_map(isin, scheme_name)
+        if resolved:
+            return resolved
+        return self._search_scheme_by_isin(isin) if isin else None
+
+    def _search_scheme_by_isin(self, isin: str) -> str | None:
+        """Network search for an AMFI code by ISIN (best-effort).
+
+        Looks the ISIN up in AMFI's master scheme list (NAVAll.txt). The result
+        is cached on the service instance so a page render fetches the master
+        list at most once. Network failures are tolerated and callers degrade
+        gracefully (downstream NAV fetching keeps the original code).
+        """
+        key = (isin or "").strip().upper()
+        if not key or len(key) != 12 or not key.isalnum():
+            return None
+        mapping = getattr(self, "_amfi_master_map", None)
+        if mapping is None:
+            mapping = self._load_amfi_master_map()
+            self._amfi_master_map = mapping
+        return mapping.get(key)
+
+    def _load_amfi_master_map(self) -> dict[str, str]:
+        """Download AMFI's NAVAll.txt and return {ISIN: 6-digit AMFI scheme code}.
+
+        Returns an empty dict on network/HTTP failure so callers degrade
+        gracefully offline.
+        """
+        import httpx
+
+        try:
+            resp = httpx.get(_AMFI_NAV_ALL_URL, timeout=10.0, follow_redirects=True)
+            resp.raise_for_status()
+        except Exception:  # noqa: BLE001 — offline or AMFI unreachable
+            return {}
+        mapping: dict[str, str] = {}
+        for line in resp.text.splitlines():
+            parts = [p.strip().strip('"') for p in line.split(";")]
+            if len(parts) < 3 or not parts[0].isdigit():
+                continue  # skip headers / category / AMC banner lines
+            scheme_code = parts[0]
+            for field in parts[1:3]:  # ISIN (div payout / growth), ISIN (reinvest)
+                isin = field.upper()
+                if len(isin) == 12 and isin.isalnum() and isin[:2].isalpha():
+                    mapping.setdefault(isin, scheme_code)
+        return mapping
+
+    def backfill_nav_for_schemes(
+        self, scheme_codes: list[str], min_rows: int = 0
+    ) -> dict[str, float]:
+        """Fetch + cache NAV history for schemes with sparse cache.
+
+        For each scheme code with fewer than ``min_rows`` cached observations,
+        ``get_nav_history`` fetches from the configured provider and upserts the
+        result (full history, so a partial cache is topped up). Network failures
+        are tolerated per scheme. Schemes whose cache already holds
+        ``>= min_rows`` observations are skipped.
+
+        With the default ``min_rows=0`` the previous behaviour is preserved:
+        schemes with no cached observations are fetched, schemes with any cache
+        are skipped.
+
+        Returns ``{scheme_code: latest_nav}`` for schemes that now have a cached
+        NAV.
+        """
+        results: dict[str, float] = {}
+        threshold = min_rows or 1
+        for code in scheme_codes or []:
+            if not code:
+                continue
+            recs = self.cached_nav_history(code)
+            if len(recs) >= threshold:
+                continue
+            try:
+                fetched = self._provider.get_nav_history(code)
+            except Exception:  # noqa: BLE001 — network failures tolerated
+                fetched = []
+            if fetched:
+                self._store_nav(code, fetched)
+                results[code] = fetched[-1][1]
+        return results
+
+
+def _lookup_amfi_code_map(
+    isin: str | None, scheme_name: str | None
+) -> str | None:
+    """Best-effort lookup of a 6-digit AMFI code from the local
+    ``amfi_code_map`` table.
+
+    The table maps AMC/product codes (e.g. ``P8017``) and scheme names to their
+    6-digit AMFI scheme code. Matched case-insensitively on scheme name
+    (exact, then contains) or exactly on code. Returns the first match, else
+    ``None``.
+    """
+    from pathlib import Path
+
+    db = Path(_AMFI_CODE_MAP_DB)
+    if not db.exists():
+        return None
+    try:
+        con = sqlite3.connect(str(db))
+        try:
+            rows = con.execute(
+                "SELECT amfi_code, scheme_name, code FROM amfi_code_map"
+            ).fetchall()
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001 — table may be absent/uninitialised
+        return None
+    name_l = (scheme_name or "").lower()
+    isin_l = (isin or "").lower().strip()
+    exact = None
+    contains = None
+    for amfi_code, sname, code in rows:
+        if not amfi_code:
+            continue
+        ac = str(amfi_code).strip()
+        if sname and name_l and sname.lower() == name_l:
+            return ac
+        if name_l and name_l in str(sname or "").lower():
+            contains = ac
+        if isin_l and code and isin_l == str(code).lower().strip():
+            exact = ac
+    return exact or contains
+
+
+def reconcile_mf_schemes_by_isin(db_path: str = "data/portfolio.sqlite3") -> dict:
+    """One-time DB migration/cleanup: canonicalise MF schemes by ISIN.
+
+    Reads ``mf_transactions`` from ``db_path`` (default ``data/portfolio.sqlite3``),
+    normalises every stored ISIN, resolves each ISIN (or product-code stub held in
+    ``scheme_code``) to a single canonical 6-digit AMFI scheme code via
+    :class:`MFDataService` (the ``amfi_code_map`` table in
+    ``data/mf_lookthrough.sqlite3``, then AMFI's master scheme list), rewrites
+    ``scheme_code`` to the canonical code, and merges duplicate transactions
+    across overlapping CAMS + KFintech statements keyed on
+
+        (normalized_folio, trade_date, canonical_amfi_code_or_isin, side,
+         round(abs(amount), 2), round(abs(units), 4))
+
+    so overlapping transactions are counted exactly once in Cost, Market Value
+    and XIRR. Idempotent: safe to re-run (the second run merges nothing).
+
+    Returns a stats dict with keys ``rows``, ``isins_normalised``,
+    ``schemes_resolved``, ``duplicate_keys`` and ``rows_merged``.
+    """
+    import os
+
+    db_path = str(db_path)
+    stats = {
+        "rows": 0,
+        "isins_normalised": 0,
+        "schemes_resolved": 0,
+        "duplicate_keys": 0,
+        "rows_merged": 0,
+    }
+    if not os.path.exists(db_path):
+        stats["skipped"] = "db_missing"
+        return stats
+
+    svc = MFDataService()  # offline-safe: local map first, AMFI master list best-effort
+
+    con = sqlite3.connect(db_path)
+    try:
+        tables = {
+            r[0] for r in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "mf_transactions" not in tables:
+            stats["skipped"] = "no_mf_transactions_table"
+            return stats
+
+        cols = {r[1] for r in con.execute("PRAGMA table_info(mf_transactions)").fetchall()}
+        # Idempotent migration: carry ISIN + folio on the transaction rows.
+        for col in ("isin", "folio"):
+            if col not in cols:
+                try:
+                    con.execute(f"ALTER TABLE mf_transactions ADD COLUMN {col} TEXT")
+                except sqlite3.OperationalError:  # race / already added
+                    pass
+        con.commit()
+        cols = {r[1] for r in con.execute("PRAGMA table_info(mf_transactions)").fetchall()}
+
+        rows = con.execute(
+            "SELECT id, folio, scheme_code, trade_date, side, units, amount, isin, notes "
+            "FROM mf_transactions"
+        ).fetchall()
+    finally:
+        con.close()
+
+    stats["rows"] = len(rows)
+    updates: list[tuple] = []
+    deletes: list[int] = []
+    by_key: dict[tuple, list[dict]] = {}
+
+    for (rid, folio, scheme_code, trade_date, side, units, amount, stored_isin,
+         notes) in rows:
+        folio_n = str(folio or "").strip().upper()
+        isin_n = _norm_isin(stored_isin)
+        scheme = str(scheme_code or "").strip()
+        side_n = str(side or "").strip().upper()
+        try:
+            units_f = float(units or 0)
+        except (TypeError, ValueError):
+            units_f = 0.0
+        try:
+            amount_f = float(amount or 0)
+        except (TypeError, ValueError):
+            amount_f = 0.0
+
+        # Resolve to one canonical 6-digit AMFI code per ISIN.
+        resolved = None
+        if isin_n:
+            resolved = svc.resolve_amfi_code(isin_n, None)
+        if not resolved and scheme:
+            # scheme_code may itself carry an AMC product stub (e.g. K123D).
+            resolved = _lookup_amfi_code_map(scheme, None)
+
+        key_scheme = resolved or isin_n or scheme.upper()
+        if resolved and resolved != scheme:
+            stats["schemes_resolved"] += 1
+            new_notes = f"{notes or ''} | reconciled {scheme} -> {resolved}".strip(" |")
+            updates.append((rid, resolved, isin_n, new_notes))
+        elif isin_n and str(stored_isin or "").strip() != isin_n:
+            stats["isins_normalised"] += 1
+            updates.append((rid, scheme, isin_n, notes))
+
+        key = (folio_n, str(trade_date or "")[:10], key_scheme, side_n,
+               round(abs(amount_f), 2), round(abs(units_f), 4))
+        by_key.setdefault(key, []).append({"id": rid, "scheme": scheme})
+
+    # Merge duplicate keys: keep the lowest id (first imported), delete the rest.
+    for key, members in by_key.items():
+        if len(members) > 1:
+            stats["duplicate_keys"] += 1
+            members.sort(key=lambda m: m["id"])
+            deletes.extend(m["id"] for m in members[1:])
+            stats["rows_merged"] += len(members) - 1
+
+    if updates or deletes:
+        con = sqlite3.connect(db_path)
+        try:
+            for rid, scheme_code, isin_n, notes in updates:
+                con.execute(
+                    "UPDATE mf_transactions SET scheme_code=?, isin=?, notes=? WHERE id=?",
+                    (scheme_code, isin_n or None, notes or None, rid),
+                )
+            for rid in deletes:
+                con.execute("DELETE FROM mf_transactions WHERE id=?", (rid,))
+            con.commit()
+        finally:
+            con.close()
+
+    return stats
 
 
 def is_fresh(as_of_date: str | None, max_days: int = 45) -> bool:

@@ -54,6 +54,16 @@ def test_classify_bucket_hybrid_keywords_map_to_hybrid_bucket():
     assert classify_bucket(None, None, "Equity Savings Fund", {}) == ("Hybrid", "metadata")
 
 
+def test_classify_bucket_asset_allocation_fof_maps_to_hybrid():
+    # Franklin Templeton Dynamic Asset Allocation FoF -> Hybrid (not unmapped).
+    assert classify_bucket(
+        None, None, "FT Dyn.Ass.Alloc. Acv FOF DP G", {}
+    ) == ("Hybrid", "metadata")
+    assert classify_bucket(
+        None, None, "Dynamic Asset Allocation Fund - Direct Growth", {}
+    ) == ("Hybrid", "metadata")
+
+
 def test_classify_bucket_conservative_hybrid_maps_to_debt():
     assert classify_bucket(None, None, "Conservative Hybrid Fund", {}) == ("Debt", "metadata")
 
