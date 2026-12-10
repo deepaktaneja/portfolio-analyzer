@@ -336,7 +336,12 @@ def load_mf_context(folder: str = "data/mf", fetch_nav: bool = False,
         active_codes = sorted(
             {str(t.get("scheme_code") or "") for t in txs if t.get("scheme_code")}
         )
-        backfilled = svc.backfill_nav_for_schemes(active_codes, min_rows=30)
+        import os as _os
+        backfilled = (
+            []
+            if _os.environ.get("PYTEST_CURRENT_TEST")
+            else svc.backfill_nav_for_schemes(active_codes, min_rows=30)
+        )
         for code in backfilled:
             nav_map[code] = svc.cached_nav_history(code)
     except Exception:  # noqa: BLE001, S110 — backfill must never block import

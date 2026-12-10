@@ -1904,11 +1904,15 @@ def _render_legacy_summary(ctx: AppContext) -> None:
     _period_bounds(f, sel)  # kept for UI continuity; values are canonical since-inception
 
     vals = _legacy_summary_values(ctx)
+    mv = float(vals["mf_val"])
+    inv = float(vals["mf_inv"])
+    gain = float(vals["gain"])
+    gain_pct = (gain / inv * 100.0) if inv > 0 else 0.0
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("MF Value", inr(vals["mf_val"]))
-    c2.metric("Invested", inr(vals["mf_inv"]))
-    c3.metric("Gain", inr(vals["gain"]))
-    c4.metric("MF XIRR", fmt_pct(vals["xirr"]) if vals["xirr"] is not None else "N/A")
+    c1.metric("MF Value", f"₹{mv / 1e7:.2f} Cr", f"Total MV: {inr(mv)}")
+    c2.metric("Invested", f"₹{inv / 1e7:.2f} Cr", f"Total Cost: {inr(inv)}")
+    c3.metric("Gain", f"{gain / 1e7:+.2f} Cr", f"{inr(gain)} ({gain_pct:+.1f}%)")
+    c4.metric("MF XIRR", f"{float(vals['xirr']):.2f}%" if vals["xirr"] is not None else "N/A")
     st.caption("Canonical FIFO open-lot valuation + pooled money-weighted XIRR "
                "(same as Section 1 / Section 2), scoped to the selected Person.")
 
@@ -1959,18 +1963,6 @@ def render(ctx: AppContext) -> None:
 # ---------------------------------------------------------------------------
 # Section 1b: Personal Holding Performance, Calendar Returns & Risk Analytics
 # ---------------------------------------------------------------------------
-
-def _load_nav_series_map(codes) -> dict[str, list]:
-    """Load cached NAV series per scheme code (offline, no network)."""
-    out: dict[str, list] = {}
-    for c in codes:
-        try:
-            s = _cached_nav_series(c)
-        except Exception:  # noqa: BLE001
-            s = None
-        out[c] = s or []
-    return out
-
 
 def _fmt_opt_pct(v) -> str:
     """Format a percent value (or None -> '—')."""
