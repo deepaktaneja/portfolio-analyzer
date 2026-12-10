@@ -17,6 +17,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 from mf.importers import _norm_isin
+from mf.service import _flow_bucket, _parse_iso_date
 from models.mf_analytics import (
     MFFundMeta,
     MFNavCache,
@@ -460,11 +461,16 @@ def reconcile_mf_schemes_by_isin(db_path: str = "data/portfolio.sqlite3") -> dic
     ``scheme_code`` to the canonical code, and merges duplicate transactions
     across overlapping CAMS + KFintech statements keyed on
 
-        (normalized_folio, trade_date, canonical_amfi_code_or_isin, side,
-         round(abs(amount), 2), round(abs(units), 4))
+        (normalized_folio, canonical_amfi_code, flow_bucket,
+         round(abs(amount), 1), round(abs(units), 3))
 
-    so overlapping transactions are counted exactly once in Cost, Market Value
-    and XIRR. Idempotent: safe to re-run (the second run merges nothing).
+    where ``flow_bucket`` is ``INFLOW`` / ``OUTFLOW`` / ``DIVIDEND`` (coarse
+    direction).  Two rows sharing the same key are treated as duplicates whenever
+    their trade dates fall within ``<= 3 calendar days`` of each other, absorbing
+    KFintech CAS ``TRXN_DATE`` vs ``POSTED_DATE`` offsets and ``PURCHASE`` vs
+    ``SIP`` side relabels.  So overlapping transactions are counted exactly once
+    in Cost, Market Value and XIRR. Idempotent: safe to re-run (the second run
+    merges nothing).
 
     Returns a stats dict with keys ``rows``, ``isins_normalised``,
     ``schemes_resolved``, ``duplicate_keys`` and ``rows_merged``.
@@ -508,8 +514,8 @@ def reconcile_mf_schemes_by_isin(db_path: str = "data/portfolio.sqlite3") -> dic
         cols = {r[1] for r in con.execute("PRAGMA table_info(mf_transactions)").fetchall()}
 
         rows = con.execute(
-            "SELECT id, folio, scheme_code, trade_date, side, units, amount, isin, notes "
-            "FROM mf_transactions"
+            "SELECT id, folio, scheme_code, trade_date, side, units, amount, "
+            "isin, notes, source_file FROM mf_transactions"
         ).fetchall()
     finally:
         con.close()
@@ -519,12 +525,27 @@ def reconcile_mf_schemes_by_isin(db_path: str = "data/portfolio.sqlite3") -> dic
     deletes: list[int] = []
     by_key: dict[tuple, list[dict]] = {}
 
+    # Build the set of (folio, isin) pairs already covered by KFintech CAS files
+    # so CAMS rows for the same folio+ISIN can be skipped (avoid double counting
+    # schemes that are 0.000 units in KFintech CAS but still appear in CAMS CAS).
+    kfintech_folio_isin: set[tuple[str, str]] = set()
     for (rid, folio, scheme_code, trade_date, side, units, amount, stored_isin,
-         notes) in rows:
+         notes, source_file) in rows:
+        sf = str(source_file or "").lower()
+        # KFintech CAS detail files match "*Details.xls" / "*Details.xlsx".
+        if "details" in sf:
+            folio_n = str(folio or "").strip().upper()
+            isin_n = _norm_isin(stored_isin)
+            if folio_n and isin_n:
+                kfintech_folio_isin.add((folio_n, isin_n))
+
+    for (rid, folio, scheme_code, trade_date, side, units, amount, stored_isin,
+         notes, source_file) in rows:
         folio_n = str(folio or "").strip().upper()
         isin_n = _norm_isin(stored_isin)
         scheme = str(scheme_code or "").strip()
         side_n = str(side or "").strip().upper()
+        row_sf = str(source_file or "").lower()
         try:
             units_f = float(units or 0)
         except (TypeError, ValueError):
@@ -533,6 +554,10 @@ def reconcile_mf_schemes_by_isin(db_path: str = "data/portfolio.sqlite3") -> dic
             amount_f = float(amount or 0)
         except (TypeError, ValueError):
             amount_f = 0.0
+
+        # Skip CAMS rows for folio+ISIN already covered by KFintech CAS.
+        if ("details" not in row_sf) and (folio_n, isin_n) in kfintech_folio_isin:
+            continue
 
         # Resolve to one canonical 6-digit AMFI code per ISIN.
         resolved = None
@@ -551,17 +576,48 @@ def reconcile_mf_schemes_by_isin(db_path: str = "data/portfolio.sqlite3") -> dic
             stats["isins_normalised"] += 1
             updates.append((rid, scheme, isin_n, notes))
 
-        key = (folio_n, str(trade_date or "")[:10], key_scheme, side_n,
-               round(abs(amount_f), 2), round(abs(units_f), 4))
-        by_key.setdefault(key, []).append({"id": rid, "scheme": scheme})
+        # Normalized dedup key (no date — the <=3-day window is applied below).
+        key = (folio_n, key_scheme, _flow_bucket(side_n),
+               round(abs(amount_f), 1), round(abs(units_f), 3))
+        by_key.setdefault(key, []).append(
+            {"id": rid, "scheme": scheme, "date": _parse_iso_date(trade_date),
+             "source_file": str(source_file or "")}
+        )
 
-    # Merge duplicate keys: keep the lowest id (first imported), delete the rest.
+    # Merge duplicate keys: cluster rows sharing the same key whose trade dates
+    # fall within <= 3 calendar days of each other (chained transitively).
+    # Rows from the same source_file are never deduplicated (multiple identical
+    # SIP/STP/Switch rows inside one registrar file are distinct installments).
+    # Keep the lowest id (first imported) per cluster, delete the rest.
     for key, members in by_key.items():
-        if len(members) > 1:
-            stats["duplicate_keys"] += 1
-            members.sort(key=lambda m: m["id"])
-            deletes.extend(m["id"] for m in members[1:])
-            stats["rows_merged"] += len(members) - 1
+        # Sort by date (None last), then by id for deterministic ordering.
+        members.sort(key=lambda m: (m["date"] is None, m["date"], m["id"]))
+        clusters: list[list[dict]] = []
+        for m in members:
+            placed = False
+            if m["date"] is not None:
+                for cluster in clusters:
+                    if any(
+                        cm["date"] is not None
+                        and abs((m["date"] - cm["date"]).days) <= 3
+                        and not (
+                            cm["source_file"]
+                            and cm["source_file"] == m["source_file"]
+                        )
+                        for cm in cluster
+                    ):
+                        cluster.append(m)
+                        placed = True
+                        break
+            if not placed:
+                clusters.append([m])
+
+        for cluster in clusters:
+            if len(cluster) > 1:
+                stats["duplicate_keys"] += 1
+                cluster.sort(key=lambda m: m["id"])
+                deletes.extend(m["id"] for m in cluster[1:])
+                stats["rows_merged"] += len(cluster) - 1
 
     if updates or deletes:
         con = sqlite3.connect(db_path)

@@ -107,6 +107,8 @@ MF_COLUMN_ALIASES = {
     "units": {"units", "unit", "quantity", "qty", "allottedunits", "allotted_units"},
     "nav": {"nav", "price", "nav_price", "unit_price", "rate"},
     "amount": {"amount", "net_amount", "value", "transaction_amount", "gross_amount"},
+    "folio": {"folio", "folionumber", "folio_number", "accountnumber"},
+    "amc": {"mf_name", "mfname", "fund_house", "amc", "amc_name", "fundhouse"},
 }
 
 
@@ -288,12 +290,18 @@ def _norm_side(raw):
     if not s:
         return None
     real = any(k in s for k in ("switch", "redempt", "redeem", "purchase", "sip", "stp",
-                                "swp", "idcw", "dividend", "payout", "invest", "allotment"))
+                                "swp", "idcw", "dividend", "payout", "invest", "allotment",
+                                "systematictransfer", "stpout", "unitsextinguished",
+                                "gifting", "gift", "transferout", "switchoutto"))
     admin = any(k in s for k in ("nominee", "registered", "registration", "cancel", "address",
                                  "kra", "mandate", "panchange", "consolidation", "terminated",
-                                 "correction", "contact", "nilbalance", "changeof"))
+                                 "correction", "contact", "nilbalance", "changeof",
+                                 "nct", "vca", "can data", "stp rejection"))
     if admin and not real:
         return None
+    # CAMS-specific outflow types
+    if any(k in s for k in ("systematictransferto", "stpout", "switchoutto")):
+        return "SWITCH_OUT"
     if "switch" in s and "out" in s:
         return "SWITCH_OUT"
     if "switch" in s and "in" in s:
@@ -302,10 +310,14 @@ def _norm_side(raw):
         return "STP_OUT"
     if "stp" in s and "in" in s:
         return "STP_IN"
-    if any(k in s for k in ("redempt", "redeem", "withdraw", "swp", "extinguish")):
+    if any(k in s for k in ("redempt", "redeem", "withdraw", "swp", "extinguish",
+                            "unitsextinguished", "extinguished")):
         return "REDEMPTION"
     if any(k in s for k in ("idcw", "dividend", "payout")):
         return "IDCW"
+    # Gifting of units / transfer out -> outflow
+    if any(k in s for k in ("gifting", "gift", "transferout")):
+        return "REDEMPTION"
     if "switch" in s:
         return "SWITCH_IN"
     if "sip" in s:
@@ -314,6 +326,21 @@ def _norm_side(raw):
                             "reinvest", "growth", "accumulation", "creation", "systematicpurchase")):
         return "PURCHASE"
     return SIDE_ALIASES.get(s)
+
+
+def _normalize_cams_amc(mf_name: str) -> str:
+    """Normalize a CAMS CAS ``MF_NAME`` value to a clean AMC name.
+
+    Strips a trailing ``" Mutual Fund"`` suffix (case-insensitive) and returns
+    the cleaned name, e.g. ``"ICICI Prudential Mutual Fund"`` -> ``"ICICI Prudential"``.
+    Returns ``""`` for blank input.
+    """
+    s = (mf_name or "").strip()
+    if not s:
+        return ""
+    if s.upper().endswith(" MUTUAL FUND"):
+        s = s[: -len(" MUTUAL FUND")]
+    return s.strip()
 
 
 VAL_COLUMN_ALIASES = {
@@ -717,7 +744,13 @@ def resolve_kfintech_amfi(
     for row in rows or []:
         isin = row.get("isin") or ""
         code = row.get("scheme_code") or ""
-        resolved = resolve_fn(isin, row.get("scheme_name") or "")
+        # When no ISIN is present, fall back to the scheme_code (e.g. AMC
+        # product code ``P8017``) as the lookup key so
+        # :func:`MFDataService.resolve_amfi_code` can match it against the
+        # ``code`` column of the local amfi_code_map table. This keeps
+        # product-code-only rows aligned with canonical AMFI codes.
+        lookup_isin = isin or code
+        resolved = resolve_fn(lookup_isin, row.get("scheme_name") or "")
         if resolved and resolved != code:
             row["_resolved_from"] = code
             row["scheme_code"] = resolved
@@ -761,7 +794,16 @@ def parse_mf_statement(path) -> tuple[list[dict], list[str]]:
     archives) and KFintech Investor Transaction Report (WITR) files
     (``9410734WITR*.xls``) are auto-detected and routed to
     :func:`parse_kfintech_cas` / :func:`parse_kfintech_witr`.
+
+    Every returned row carries ``source_file`` (basename of the statement file),
+    ``folio`` (when present), and ``amc`` (normalized from ``MF_NAME`` when present).
+    Units and amounts carry sign: negative for outflows
+    (``REDEMPTION``, ``SWITCH_OUT``, ``SELL``, ``SWP``, ``WITHDRAW``, ``STP_OUT``),
+    positive for inflows (``PURCHASE``, ``SIP``, ``SWITCH_IN``, ``STP_IN``,
+    ``DIVIDEND_REINVEST``, ``BUY``).
     """
+    import os
+
     warnings: list[str] = []
     try:
         if _is_kfintech_cas(path):
@@ -774,9 +816,13 @@ def parse_mf_statement(path) -> tuple[list[dict], list[str]]:
     if df is None or getattr(df, "empty", True):
         return [], [f"Could not read MF statement: {path}"]
 
+    source_file = os.path.basename(str(path))
     cols = _detect_mf_columns(df)
     if "trade_date" not in cols or "units" not in cols:
         return [], ["MF statement missing required date/units columns"]
+
+    OUTFLOW_SIDES = frozenset({"REDEMPTION", "SWITCH_OUT", "SELL", "SWP",
+                               "WITHDRAW", "STP_OUT"})
 
     rows: list[dict] = []
     for i, r in df.iterrows():
@@ -793,8 +839,12 @@ def parse_mf_statement(path) -> tuple[list[dict], list[str]]:
             if amount is None:
                 amount = (units or 0.0) * nav if nav else None
             units_abs = abs(units) if units is not None else 0.0
+            amount_abs = abs(amount) if amount is not None else 0.0
+            # Skip administrative rows with no financial movement.
+            if units_abs == 0 and amount_abs == 0:
+                continue  # non-unit / administrative row
             # Keep IDCW/dividend cash payouts even when units don't change.
-            if units_abs == 0 and not (side == "IDCW" and amount and amount > 0):
+            if units_abs == 0 and not (side == "IDCW" and amount_abs > 0):
                 continue  # non-unit / administrative row
             if amount is None:
                 warnings.append(f"row {i}: missing amount/nav, skipped")
@@ -814,15 +864,35 @@ def parse_mf_statement(path) -> tuple[list[dict], list[str]]:
                 v = r[cols["isin"]]
                 if v is not None and str(v).strip().lower() not in ("", "nan", "none", "nat"):
                     isin = _norm_isin(v)
+            folio = None
+            if "folio" in cols:
+                v = r[cols["folio"]]
+                if v is not None and str(v).strip().lower() not in ("", "nan", "none"):
+                    folio = str(v).strip()
+            amc = ""
+            if "amc" in cols:
+                v = r[cols["amc"]]
+                if v is not None and str(v).strip().lower() not in ("", "nan", "none"):
+                    amc = _normalize_cams_amc(str(v).strip())
+            # Enforce unit sign consistency.
+            if side in OUTFLOW_SIDES:
+                units_signed = -units_abs
+                amount_signed = -amount_abs
+            else:
+                units_signed = units_abs
+                amount_signed = amount_abs
             rows.append({
+                "source_file": source_file,
+                "folio": folio or "",
                 "scheme_code": scheme_code or scheme_name,
                 "scheme_name": scheme_name,
                 "isin": isin,
+                "amc": amc,
                 "trade_date": trade_date,
                 "side": side,
-                "units": units_abs,
+                "units": units_signed,
                 "nav": nav,
-                "amount": abs(amount),
+                "amount": amount_signed,
             })
         except Exception as e:  # noqa: BLE001
             warnings.append(f"row {i}: {e}")
@@ -971,11 +1041,17 @@ def parse_kfintech_witr(path) -> tuple[list[dict], list[str]]:
     return parse_kfintech_witr_transactions(data, source_file=p)
 
 
-def parse_current_valuation(path) -> list[dict]:
+def parse_current_valuation(path, include_zero_balance: bool = False) -> list[dict]:
     """Parse an AMC 'current valuation' statement into per-scheme holding rows.
 
     Each row: scheme_code, scheme_name, folio, units, nav (current/units),
-    nav_date (ISO), current_value, cost_value. Rows with no units are skipped.
+    nav_date (ISO), current_value, cost_value. By default rows with no positive
+    units are skipped (exited / zero-balance schemes). Set ``include_zero_balance``
+    to True to also surface exited schemes (units <= 0) so callers can tell which
+    historically-held schemes are no longer held per the registrar snapshot.
+
+    Returns a list of row dicts keyed by the raw scheme code as it appears in
+    the valuation file (e.g. AMC product code ``P8009``, stub ``952`` or ISIN).
     """
     try:
         df = _load_table(path)
@@ -991,7 +1067,9 @@ def parse_current_valuation(path) -> list[dict]:
         code = r.get(cols["scheme_code"])
         code = "" if code is None else str(code).strip()
         units = _to_float(r.get(cols["units"])) if "units" in cols else None
-        if not code or code.lower() in ("nan", "none") or units is None or units <= 0:
+        if not code or code.lower() in ("nan", "none") or units is None:
+            continue
+        if units <= 0 and not include_zero_balance:
             continue
         cur = _to_float(r.get(cols["current_value"])) if "current_value" in cols else None
         cost = _to_float(r.get(cols["cost_value"])) if "cost_value" in cols else None

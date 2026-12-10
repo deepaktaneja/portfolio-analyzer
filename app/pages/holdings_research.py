@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 import re
 from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -33,11 +34,17 @@ from sqlalchemy import text as sql_text
 from app.components import ui
 from app.context import AppContext
 from app.mf_ui import get_mf_context
-from app.shared import fmt_pct, inr, resolve_person_name
+from app.shared import inr, resolve_person_name
 from copilot.config import load_copilot_config
 from copilot.engine import answer as copilot_answer
 from market_data.repository import MarketDataStore
-from mf.accounting import calculate_realized_unrealized_gains, get_scheme_fifo_lots
+from mf.accounting import (
+    DUST_UNITS,
+    calculate_realized_unrealized_gains,
+    clamp_open_units,
+    get_scheme_fifo_lots,
+    is_active_units,
+)
 from mf.backtesting import backtest_allocation
 from mf.data import MFDataService
 from mf.importers import resolve_kfintech_amfi
@@ -230,10 +237,53 @@ def classify_bucket(
     return None, "unmapped"
 
 
+def _aggregate_by_scheme_code(rows: list[dict]) -> list[dict]:
+    """Aggregate scheme rows that share the same canonical AMFI ``scheme_code``.
+
+    Multiple folios or variant scheme names (e.g. ``(Non Demat)`` vs plain name)
+    that resolve to one canonical AMFI code are merged into a single row so the
+    same fund never appears twice in any table.  Units, cost and market value
+    are summed; the first non-empty name / category is kept.
+    """
+    by_code: dict[str, dict] = {}
+    order: list[str] = []
+    for r in rows or []:
+        code = str(r.get("scheme_code") or "").strip()
+        if not code:
+            continue
+        code = code.upper()
+        if code not in by_code:
+            by_code[code] = dict(r)
+            order.append(code)
+        else:
+            agg = by_code[code]
+            for k in ("units", "cost", "market_value", "unrealized"):
+                try:
+                    agg[k] = float(agg.get(k) or 0) + float(r.get(k) or 0)
+                except (TypeError, ValueError):
+                    pass
+            # Keep the first non-empty name / category / amc.
+            if not agg.get("scheme_name") and r.get("scheme_name"):
+                agg["scheme_name"] = r.get("scheme_name")
+            if not agg.get("category") and r.get("category"):
+                agg["category"] = r.get("category")
+            if not agg.get("nav") and r.get("nav"):
+                agg["nav"] = r.get("nav")
+            if not agg.get("amc") and r.get("amc"):
+                agg["amc"] = r.get("amc")
+    return [by_code[c] for c in order]
+
+
 def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float, list]:
     """Person-scoped scheme rows enriched with bucket + FIFO cost basis.
 
     Returns (rows, nav_by_scheme, gains_by_code, total_cost, total_market_value).
+
+    Rows are aggregated by canonical AMFI ``scheme_code`` so the same fund
+    never appears twice (even when held under multiple folios or variant
+    names).  Negative orphaned unit balances from partial-history statements
+    are clamped to zero for active market valuation and any affected folios are
+    surfaced in a warning banner.
     """
     mf = get_mf_context(ctx)
     if not mf or not mf.get("has_mf_data"):
@@ -256,20 +306,22 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
         if code and nav:
             nav_by_scheme[code] = float(nav)
 
-    from decimal import Decimal
-
     nav_data = {code: Decimal(str(v)) for code, v in nav_by_scheme.items() if v}
     gains_by_code = calculate_realized_unrealized_gains(mf_txs, nav_data) or {}
 
     overrides = load_bucket_overrides()
     fund_houses = load_fund_house_map()
     rows: list[dict] = []
+    clamped_folios: list[str] = []
     for r in mf.get("scheme_rows", []):
         code = str(r.get("scheme_code") or "")
         name = r.get("scheme_name") or code
-        house = fund_houses.get(code.upper())
-        if house and house not in name:
-            name = f"{house} {name}"
+        # Prefer the per-row AMC (from CAMS MF_NAME / KFintech AMC_NAME) so
+        # scheme names always show the fund house even when the DB metadata
+        # lacks it.
+        amc = r.get("amc") or fund_houses.get(code.upper()) or ""
+        if amc and amc.lower() not in name.lower():
+            name = f"{amc} - {name}"
         category = r.get("category")
         bucket, bsrc = classify_bucket(code, category, name, overrides)
         mv = float(r.get("current_value") or 0)
@@ -277,6 +329,14 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
         xirr = r.get("xirr")
         units = float(r.get("units") or 0)
         nav = float(r.get("nav") or 0)
+        # Clamp negative / dust orphaned unit balances to zero for active
+        # market valuation and record affected folios for the warning banner.
+        if units < 0 or abs(units) <= float(DUST_UNITS):
+            if units < 0:
+                folio = str(r.get("folio") or code)
+                clamped_folios.append(folio)
+            units = float(clamp_open_units(Decimal(str(units))))
+            mv = units * nav
         rows.append(
             {
                 "scheme_code": code,
@@ -296,11 +356,58 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
             }
         )
 
+    # Aggregate multiple folios / variant names under one canonical scheme_code.
+    rows = _aggregate_by_scheme_code(rows)
+
+    # --- Valuation-snapshot reconciliation (active vs exited schemes) ---
+    # When the registrar valuation snapshot is available, it is ground truth for
+    # which schemes are currently held. A scheme is Active iff its canonical
+    # scheme_code exists in valuation_holdings with units > 0.01 or
+    # market_value > 100. Schemes in transaction history but NOT active per the
+    # valuation snapshot (exited / redeemed / switched out) are zeroed out so
+    # they drop from Active Holdings, Asset Allocation, Total Current Value and
+    # Rebalancing — while ALL historical transactions stay in the pooled XIRR
+    # stream (mf_txs is returned unfiltered).
+    valuation = mf.get("valuation_holdings") or {}
+    if valuation:
+        for r in rows:
+            code = str(r.get("scheme_code") or "").upper()
+            vh = valuation.get(code)
+            if vh is None:
+                # In transactions but absent from the registrar snapshot -> exited.
+                r["units"] = 0.0
+                r["market_value"] = 0.0
+                r["nav"] = 0.0
+                continue
+            v_units = float(vh.get("units") or 0)
+            v_mv = float(vh.get("market_value") or 0)
+            v_nav = vh.get("nav")
+            is_active = (v_units > 0.01) or (v_mv > 100)
+            if not is_active:
+                # Exited scheme per registrar valuation (zero-balance row).
+                r["units"] = 0.0
+                r["market_value"] = 0.0
+                r["nav"] = 0.0
+                continue
+            # Active scheme: reconcile units to the valuation snapshot while
+            # preserving FIFO lot cost basis (cost stays as computed).
+            r["units"] = round(v_units, 4)
+            if v_mv > 0:
+                r["market_value"] = round(v_mv, 2)
+            elif v_nav and v_units > 0:
+                r["market_value"] = round(v_units * v_nav, 2)
+            if v_nav:
+                r["nav"] = v_nav
+
     total_cost = sum(r["cost"] for r in rows)
     total_mv = sum(r["market_value"] for r in rows)
     for r in rows:
         r["weight_cost"] = round(r["cost"] / total_cost * 100, 2) if total_cost else 0.0
         r["weight_mv"] = round(r["market_value"] / total_mv * 100, 2) if total_mv else 0.0
+
+    # Stamp clamped-folio info on the rows so the caller can render a banner.
+    for r in rows:
+        r["_clamped_folios"] = clamped_folios
     return rows, nav_by_scheme, gains_by_code, total_cost, total_mv, mf_txs
 
 
@@ -426,10 +533,11 @@ def _set2_pie_series(alloc: dict | None) -> dict[str, float]:
 
 
 def _is_zero_balance_row(r) -> bool:
-    """True when a scheme row has a non-positive current_value or units.
+    """True when a scheme row has no active units (sold out / dust / negative).
 
-    Redeemed / switched-out schemes (``current_value <= 0`` or
-    ``units <= 0``) must never show up in the look-through table.
+    Redeemed / switched-out schemes (``units <= 0.01`` dust or negative
+    orphaned balances, ``current_value <= 0``) must never show up in the
+    look-through table.
     """
     if not isinstance(r, dict):
         return False
@@ -443,7 +551,7 @@ def _is_zero_balance_row(r) -> bool:
     u = r.get("units")
     if u is not None:
         try:
-            if float(u) <= 0:
+            if not is_active_units(Decimal(str(float(u)))):
                 return True
         except (TypeError, ValueError):
             pass
@@ -453,14 +561,15 @@ def _is_zero_balance_row(r) -> bool:
 def _is_active_holding(r) -> bool:
     """True when a scheme row represents a currently held position.
 
-    A row is active only when it has positive ``units``, positive
-    ``market_value`` and a positive ``weight_mv`` (redeemed /
-    switched-out schemes have ``units <= 0`` or ``market_value <= 0``).
+    A row is active only when it has ``units > 0.01`` (open_units above the
+    dust threshold), positive ``market_value`` and a positive ``weight_mv``
+    (redeemed / switched-out schemes have ``units <= 0.01`` or
+    ``market_value <= 0``).
     """
     if not isinstance(r, dict):
         return False
     try:
-        if float(r.get("units") or 0) <= 0:
+        if not is_active_units(Decimal(str(float(r.get("units") or 0)))):
             return False
         if float(r.get("market_value") or 0) <= 0:
             return False
@@ -998,7 +1107,8 @@ def _render_master_holdings_table(ctx: AppContext, rows: list[dict] | None,
         key="mf_show_nil_holding",
     )
     display_rows = rows if show_nil else [
-        r for r in (rows or []) if float(r.get("market_value") or 0) > 0
+        r for r in (rows or [])
+        if is_active_units(Decimal(str(float(r.get("units") or 0))))
     ]
     sel = st.segmented_control("Filter", MASTER_FILTER_OPTIONS, key="mf_master_filter")
     data = _master_holdings_rows(display_rows, total_cost, total_mv, lt,
@@ -1096,6 +1206,18 @@ def _render_section1_allocation(ctx: AppContext) -> None:
         "master holdings & XIRR table.",
     )
     rows, _nav, _gains, total_cost, total_mv, mf_txs = _scheme_rows(ctx)
+    # Warning banner for folios with clamped negative / dust units
+    # (missing opening purchase history from partial-history statements).
+    # Those schemes remain in the pooled portfolio XIRR cashflow stream.
+    _clamped = list(rows[0].get("_clamped_folios") or []) if rows else []
+    if _clamped:
+        st.warning(
+            "Missing opening purchase history for folio(s): "
+            + ", ".join(sorted(set(_clamped)))
+            + ". Negative / dust unit balances were clamped to zero for "
+            "active market valuation; these schemes remain in the pooled "
+            "portfolio XIRR cashflow stream."
+        )
     lt = _compute_lookthrough(ctx)
     if not rows:
         st.info(

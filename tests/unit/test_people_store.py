@@ -115,7 +115,10 @@ def test_partition_new_mf_transactions_skips_duplicates(tmp_path):
         "amount": 5000.0,
         "source_file": "new.csv",
     }
-    new_rows, duplicates = partition_new_mf_transactions([within, dict(within)])
+    # Same source_file rows are NOT deduplicated (distinct installments).
+    # Use different source_file for the duplicate to exercise cross-file dedup.
+    dup = dict(within, source_file="other.csv")
+    new_rows, duplicates = partition_new_mf_transactions([within, dup])
     assert len(new_rows) == 1
     assert len(duplicates) == 1
 

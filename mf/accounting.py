@@ -9,6 +9,33 @@ from src.xirr import annualize_pct, compute_xirr
 
 TOL = 1e-9
 
+# Threshold below which open units are treated as zero / closed (floating-point
+# dust, fully redeemed schemes, or negative orphaned balances from partial
+# history statements).  An *active* holding strictly requires open_units > 0.01.
+DUST_UNITS = Decimal("0.01")
+
+
+def is_active_units(units: Decimal) -> bool:
+    """True when open units exceed the dust threshold (an active holding).
+
+    ``units <= 0.01`` (dust, zero, or negative orphaned balances) are not
+    active; only strictly positive units above the dust threshold qualify.
+    """
+    return units > DUST_UNITS
+
+
+def clamp_open_units(units: Decimal) -> Decimal:
+    """Clamp negative / dust open units to zero for active market valuation.
+
+    Negative orphaned unit balances (statement starts after the original
+    purchase date) are clamped to ``0.0`` and a warning banner listing affected
+    folios is surfaced by the UI layer.  Dust residuals (<= 0.01) are also
+    clamped to zero.
+    """
+    if units < 0 or abs(units) <= DUST_UNITS:
+        return Decimal(0)
+    return units
+
 
 def _to_date(v):
     if isinstance(v, date) and not isinstance(v, datetime):
@@ -85,6 +112,7 @@ def build_folio_units(transactions: list) -> dict[str, Decimal]:
     Handles SIPs/lump-sum purchases, redemptions, **switches (in & out)**, SWP/STP,
     bonus/reinvestment allotments and IDCW (no unit change). Accepts MFTransaction
     objects or dict-like transactions. (Stage 11 audit fix.)
+    Units may carry sign (negative for outflows); magnitude is taken via abs().
     """
     holdings: dict[str, Decimal] = {}
     for t in transactions or []:
@@ -92,7 +120,7 @@ def build_folio_units(transactions: list) -> dict[str, Decimal]:
         if not sid:
             continue
         side = _side_r(t)
-        units = _units_r(t)
+        units = abs(_units_r(t))
         if side in BUY_SIDES:
             holdings[sid] = holdings.get(sid, Decimal(0)) + units
         elif side in SELL_SIDES:
@@ -224,7 +252,7 @@ def _fifo_gains_for_scheme(transactions: list, sid: str) -> dict:
         if _sid_r(t) != sid:
             continue
         side = _side_r(t)
-        units = _units_r(t)
+        units = abs(_units_r(t))
         amt = _amount_r(t)
         if side in BUY_SIDES:
             invested += amt

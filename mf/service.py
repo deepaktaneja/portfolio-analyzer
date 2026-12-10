@@ -18,20 +18,68 @@ SELL_SIDES = frozenset({"REDEMPTION", "SWITCH_OUT", "SWP", "WITHDRAW", "SELL", "
 DIVIDEND_SIDES = frozenset({"IDCW", "DIVIDEND", "DIVIDEND_PAYOUT", "PAYOUT"})
 
 
-def _mf_duplicate_key(row: dict) -> tuple[str, str, str, str, float, float]:
+# Coarse flow buckets for cross-statement deduplication.  Overlapping CAMS /
+# KFintech rows often differ only in side label (``PURCHASE`` vs ``SIP``) or
+# trade date (``TRXN_DATE`` vs ``POSTED_DATE`` off by 1-2 days); bucketing the
+# direction and rounding amounts/units collapses those near-duplicates into one
+# key while still keeping genuinely different transactions separate.
+BUCKET_INFLOW = "INFLOW"
+BUCKET_OUTFLOW = "OUTFLOW"
+BUCKET_DIVIDEND = "DIVIDEND"
+
+
+def _flow_bucket(side: str) -> str:
+    """Normalize a transaction side into a coarse flow bucket.
+
+    ``INFLOW``  -> purchases / SIPs / switch-ins
+    ``OUTFLOW`` -> redemptions / switch-outs
+    ``DIVIDEND``-> IDCW / dividend payouts
+    Anything else keeps its own side label so unrelated flows never collide.
+    """
+    s = str(side or "").strip().upper()
+    if s in BUY_SIDES:
+        return BUCKET_INFLOW
+    if s in SELL_SIDES:
+        return BUCKET_OUTFLOW
+    if s in DIVIDEND_SIDES:
+        return BUCKET_DIVIDEND
+    return f"OTHER:{s}"
+
+
+def _parse_iso_date(d) -> date | None:
+    """Parse a date value to ``date`` (ISO prefix), tolerant of None / bad input."""
+    if d is None:
+        return None
+    try:
+        return date.fromisoformat(str(d)[:10])
+    except (ValueError, TypeError):
+        return None
+
+
+def _mf_duplicate_key(row: dict) -> tuple[str, str, str, float, float]:
     """Build a normalized duplicate key for MF transactions.
 
-    Key: ``(normalized_folio, trade_date, scheme, side, abs(amount), abs(units))``
-    after normalizing dates, identifiers, sides, units and amounts, so
-    overlapping CAMS + KFintech rows of the same scheme are never double-counted.
+    Key: ``(normalized_folio, canonical_amfi_scheme_code, flow_bucket,
+    round(abs(amount), 1), round(abs(units), 3))``
+
+    The exact trade *date* is intentionally not part of the key: two rows that
+    share the same folio, scheme, flow bucket and (rounded) amount/units are
+    treated as duplicates whenever their dates fall within
+    ``<= 3 calendar days`` of each other (see
+    :func:`partition_new_mf_transactions` and the cleanup pass in
+    ``reconcile_mf_schemes_by_isin``).  This absorbs KFintech CAS ``TRXN_DATE``
+    vs ``POSTED_DATE`` offsets and ``PURCHASE`` vs ``SIP`` side relabels.
     """
-    trade_date = str(row.get("trade_date") or row.get("date") or "")[:10]
-    scheme = str(row.get("scheme_code") or row.get("isin") or row.get("scheme_name") or "").strip().upper()
     folio = str(row.get("folio") or "").strip().upper()
+    scheme = (
+        str(row.get("scheme_code") or row.get("isin") or row.get("scheme_name") or "")
+        .strip()
+        .upper()
+    )
     side = str(row.get("side") or "").strip().upper()
-    units = round(abs(float(row.get("units") or 0)), 4)
-    amount = round(abs(float(row.get("amount") or 0)), 2)
-    return (folio, trade_date, scheme, side, amount, units)
+    units = round(abs(float(row.get("units") or 0)), 3)
+    amount = round(abs(float(row.get("amount") or 0)), 1)
+    return (folio, scheme, _flow_bucket(side), amount, units)
 
 
 def partition_new_mf_transactions(
@@ -41,24 +89,59 @@ def partition_new_mf_transactions(
 ) -> tuple[list[dict], list[dict]]:
     """Split MF transactions into new and duplicate rows.
 
-    Duplicate detection uses ``(trade_date, scheme, folio, units, amount)`` after
-    normalizing dates, identifiers, units, and amounts.
+    Duplicate detection uses ``(folio, scheme_code, flow_bucket, round(amount, 1),
+    round(units, 3))`` after normalizing identifiers, sides (into coarse flow
+    buckets), units and amounts.  Two rows sharing the same key are treated as
+    duplicates whenever their dates fall within ``<= 3 calendar days`` of each
+    other, absorbing KFintech CAS ``TRXN_DATE`` vs ``POSTED_DATE`` offsets and
+    ``PURCHASE`` vs ``SIP`` side relabels.
+
+    Rows that originate from the same ``source_file`` are never deduplicated
+    against each other — multiple identical-amount SIP/STP/Switch rows inside a
+    single registrar file are distinct real installments.  Deduplication only
+    applies across different source files (e.g. overlapping CAMS CAS vs KFintech
+    CAS).
     """
-    existing_keys: set[tuple[str, str, str, float, float]] = set()
+    # Index existing rows by dedup key -> list of parsed dates.
+    existing_dates: dict[tuple, list[date]] = {}
     for t in existing_rows or []:
         if exclude_source_file and str(t.get("source_file") or "") == exclude_source_file:
             continue
-        existing_keys.add(_mf_duplicate_key(t))
+        key = _mf_duplicate_key(t)
+        d = _parse_iso_date(t.get("trade_date") or t.get("date") or t.get("posted_date"))
+        existing_dates.setdefault(key, []).append((d, str(t.get("source_file") or "")))
 
     new_rows: list[dict] = []
     duplicate_rows: list[dict] = []
-    seen: set[tuple[str, str, str, float, float]] = set()
+    seen_dates: dict[tuple, list[tuple[date | None, str]]] = {}
     for row in rows or []:
         key = _mf_duplicate_key(row)
-        if key in seen or key in existing_keys:
+        d = _parse_iso_date(row.get("trade_date") or row.get("date") or row.get("posted_date"))
+        row_sf = str(row.get("source_file") or "")
+
+        is_dup = False
+        for ed, ed_sf in existing_dates.get(key, []):
+            # existing_rows are previously imported: same source_file means
+            # re-upload of the same file -> those ARE duplicates.
+            if d is not None and ed is not None and abs((d - ed).days) <= 3:
+                is_dup = True
+                break
+        if not is_dup:
+            for sd, sd_sf in seen_dates.get(key, []):
+                # Within the current batch, never deduplicate two rows from the
+                # same non-empty source file — multiple identical-amount
+                # SIP/STP/Switch rows inside one registrar file are distinct
+                # real installments (not cross-file overlaps).
+                if sd_sf and sd_sf == row_sf:
+                    continue
+                if d is not None and sd is not None and abs((d - sd).days) <= 3:
+                    is_dup = True
+                    break
+
+        if is_dup:
             duplicate_rows.append(row)
             continue
-        seen.add(key)
+        seen_dates.setdefault(key, []).append((d, row_sf))
         new_rows.append(row)
     return new_rows, duplicate_rows
 
@@ -86,7 +169,7 @@ def _scheme_valuation(txs: list[dict], nav: float | None, end_date: str) -> dict
     redeemed = 0.0
     for t in txs:
         side = str(t.get("side") or "").upper()
-        u = float(t.get("units") or 0)
+        u = abs(float(t.get("units") or 0))
         amt = abs(float(t.get("amount") or 0))
         if side in BUY_SIDES:
             units += u
@@ -160,11 +243,13 @@ def build_mf_context(
         val = _scheme_valuation(txs, latest_nav, end_date)
         summ = analytics.summarize_fund(nav_series, benchmark_nav_by_scheme.get(code)) if nav_series else {}
         meta = fund_metadata.get(code, {})
+        amc = meta.get("fund_house") or txs[0].get("amc") or ""
         scheme_rows.append({
             "scheme_code": code,
             "scheme_name": meta.get("scheme_name") or txs[0].get("scheme_name") or code,
             "category": meta.get("category"),
             "expense_ratio": meta.get("expense_ratio_direct") or meta.get("expense_ratio_regular"),
+            "amc": amc,
             **val,
             "analytics": summ,
             "nav_status": nav_status,
@@ -250,6 +335,104 @@ def _load_transactions_from_folder(folder: str) -> list[dict]:
         except Exception:  # noqa: BLE001, S112
             continue
     return txs
+
+
+def load_valuation_holdings(folder: str = "data/mf",
+                            resolve_fn=None) -> dict[str, dict]:
+    """Locate and parse the registrar valuation snapshot for an investor folder.
+
+    Scans ``<folder>/valuation/CurrentValuation*.xls*`` (or ``*.csv``) for the
+    investor's current valuation file. Each row is canonicalized to its 6-digit
+    AMFI ``scheme_code`` (via ``resolve_fn`` / ``MFDataService.resolve_amfi_code``)
+    so valuation rows line up with transaction-derived scheme codes.
+
+    Returns a dict keyed by canonical scheme_code with keys: ``units``, ``nav``,
+    ``market_value`` (aka current_value), ``cost_value``, ``folio``, ``amc``,
+    ``scheme_name``, ``nav_date``. Zero-balance / exited schemes (units <= 0.01
+    or market_value <= 100) are included so callers can tell which schemes the
+    registrar no longer considers active.
+
+    Returns ``{}`` when no valuation file is found or it cannot be parsed.
+    """
+    from pathlib import Path
+
+    from mf.importers import parse_current_valuation, resolve_kfintech_amfi
+
+    p = Path(folder)
+    val_dir = p / "valuation"
+    if not val_dir.exists():
+        return {}
+
+    candidates = []
+    for pat in ("CurrentValuation*.xls", "CurrentValuation*.xlsx",
+                "CurrentValuation*.csv"):
+        candidates.extend(sorted(val_dir.glob(pat)))
+    if not candidates:
+        return {}
+    val_path = str(candidates[0])
+
+    rows = parse_current_valuation(val_path, include_zero_balance=True)
+    if not rows:
+        return {}
+
+    if resolve_fn is None:
+        from mf.data import MFDataService
+
+        resolve_fn = MFDataService(provider="mfapi").resolve_amfi_code
+    rows = resolve_kfintech_amfi(rows, resolve_fn=resolve_fn)
+
+    out: dict[str, dict] = {}
+    for r in rows or []:
+        code = str(r.get("scheme_code") or "").strip().upper()
+        if not code:
+            continue
+        # When the valuation row carries no real ISIN, fall back to the raw
+        # scheme_code as the lookup key. Valuation files may carry codes with
+        # or without the ``P`` prefix that the local amfi_code_map uses
+        # (e.g. valuation ``8145`` vs map ``P8145``), so try both forms to
+        # keep valuation codes aligned with the canonical AMFI codes used for
+        # transactions.
+        lookup_isin = r.get("isin") or ""
+        candidates = [c for c in (lookup_isin, code) if c]
+        # Valuation files may drop the leading letter of product codes
+        # (e.g. valuation "MCOGT" vs map "HMCOGT", or "8017" vs "P8017").
+        # Try adding each single-letter prefix so valuation codes align with
+        # the canonical AMFI codes used for transactions.
+        if code and len(code) <= 6:
+            import string as _string
+
+            candidates.extend(
+                letter + code for letter in _string.ascii_uppercase
+            )
+        resolved = None
+        for cand in candidates:
+            resolved = resolve_fn(cand, r.get("scheme_name") or "")
+            if resolved:
+                break
+        if resolved:
+            code = resolved
+        units = float(r.get("units") or 0)
+        nav = r.get("nav")
+        try:
+            nav = float(nav) if nav is not None else None
+        except (TypeError, ValueError):
+            nav = None
+        mv = float(r.get("current_value") or 0)
+        cost = float(r.get("cost_value") or 0)
+        if mv <= 0 and nav and units > 0:
+            mv = units * nav
+        out[code] = {
+            "scheme_code": code,
+            "scheme_name": r.get("scheme_name") or "",
+            "folio": r.get("folio") or "",
+            "amc": r.get("amc") or "",
+            "units": units,
+            "nav": nav,
+            "market_value": mv,
+            "cost_value": cost,
+            "nav_date": r.get("nav_date") or "",
+        }
+    return out
 
 
 def load_mf_context(folder: str = "data/mf", fetch_nav: bool = False,
@@ -354,4 +537,13 @@ def load_mf_context(folder: str = "data/mf", fetch_nav: bool = False,
     )
     ctx["has_mf_data"] = bool(txs or holdings_by_scheme or metadata)
     ctx["scheme_codes"] = scheme_codes
+
+    # Ground-truth active holdings from the registrar valuation snapshot, so
+    # exited schemes can be zeroed out in active holdings while their
+    # historical cashflows stay in the pooled XIRR stream.
+    try:
+        ctx["valuation_holdings"] = load_valuation_holdings(folder)
+    except Exception:  # noqa: BLE001 — valuation snapshot must never block import
+        ctx["valuation_holdings"] = {}
+
     return ctx
