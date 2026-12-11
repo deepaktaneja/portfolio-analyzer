@@ -402,15 +402,8 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
             code = str(r.get("scheme_code") or "").upper()
             vh = valuation.get(code)
             if vh is None:
-                r_name_l = str(r.get("scheme_name") or "").lower()
-                for v_entry in valuation.values():
-                    v_name_l = str(v_entry.get("scheme_name") or "").lower()
-                    if v_name_l and (v_name_l in r_name_l or r_name_l in v_name_l):
-                        vh = v_entry
-                        break
-            if vh is None:
                 # Absent from CAMS valuation snapshot (e.g., KFintech-serviced AMC like Axis):
-                # keep transaction-derived holdings intact.
+                # keep transaction-derived holdings intact (never substring-match across schemes/AMCs).
                 continue
             v_units = float(vh.get("units") or 0)
             v_mv = float(vh.get("market_value") or 0)
@@ -433,6 +426,7 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
                 r["market_value"] = round(v_units * v_nav, 2)
             if v_nav:
                 r["nav"] = v_nav
+            r["unrealized"] = round(float(r["market_value"]) - float(r["cost"]), 2)
 
     def _clean_nil_name(raw_name: str) -> str:
         s = re.sub(r"\s+", " ", (raw_name or "").strip())
@@ -447,9 +441,10 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
 
     def _nil_stem(name: str) -> str:
         n = name.lower()
-        n = re.sub(r"\b(direct|regular|plan|growth|option|fund|non demat|dp|segregated|portfolio|idcw|dividend|cumulative|gr|pl)\b", " ", n)
+        plan_tag = "dir" if re.search(r"\b(direct|dire)\b", n) else ("reg" if re.search(r"\b(regular|reg)\b", n) else "")
+        n = re.sub(r"\b(direct|dire|regular|reg|plan|growth|option|fund|non demat|dp|segregated|portfolio|idcw|dividend|cumulative|gr|pl)\b", " ", n)
         n = re.sub(r"[^a-z0-9]", "", n)
-        return n[:24]
+        return f"{n[:24]}_{plan_tag}" if plan_tag else n[:24]
 
     def _infer_nil_bucket(code: str, cat, name: str) -> tuple[str, str]:
         b, src = classify_bucket(code, cat, name, overrides)
@@ -2271,6 +2266,9 @@ def render(ctx: AppContext) -> None:
     )
     _render_documentation()
     _render_legacy_summary(ctx)
+
+    from app.components.mf_advisor import render_mf_advisor
+    render_mf_advisor(ctx)
 
     tabs = st.tabs([
         "1 · Allocation & XIRR",
