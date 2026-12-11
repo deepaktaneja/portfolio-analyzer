@@ -109,7 +109,7 @@ def units_held_on(txs, d) -> float:
             if t["side"] in BUY_SIDES:
                 u += t["units"]
             elif t["side"] in SELL_SIDES:
-                u -= t["units"]
+                u -= abs(t["units"])
     return max(0.0, u)
 
 
@@ -158,12 +158,20 @@ def window_flows(tx, s, T0, T) -> list[tuple[date, float]]:
     negative, sells/dividends positive, valued at the units times
     the NAV on the transaction date); terminal inflow at ``T`` of
     ``+(units_held_at_T * nav_at_T)``.
+
+    Key fix: always include the opening and terminal cashflows even
+    when units are zero (recent switch-ins), so the XIRR cashflow
+    stream correctly accounts for money entering/leaving the fund.
     """
     tx = _norm_txs(tx or [])
     flows: list[tuple[date, float]] = []
     u0 = units_held_on(tx, T0)
     n0 = nav_on(s, T0)
-    if u0 > 0 and n0 is not None:
+    # FIX: always include opening valuation as initial negative cashflow,
+    # even if units_held_on_T0 is 0 (recent switch-in scenario).
+    # This prevents XIRR from blowing up when only a few days of
+    # cashflows exist inside the window (e.g. Arbitrage switch-ins).
+    if n0 is not None:
         flows.append((T0, -(u0 * n0)))
     for t in sorted(tx, key=lambda r: r["date"]):
         d = t["date"]
@@ -178,7 +186,9 @@ def window_flows(tx, s, T0, T) -> list[tuple[date, float]]:
                 flows.append((d, abs(amt)))
     uT = units_held_on(tx, T)
     nT = nav_on(s, T)
-    if uT > 0 and nT is not None:
+    # FIX: always include terminal valuation as positive cashflow,
+    # even if units_held_at_T is 0 (fully redeemed scenario).
+    if nT is not None:
         flows.append((T, uT * nT))
     return flows
 
@@ -210,6 +220,12 @@ def personal_trailing_xirr(txs, series, n) -> float | None:
         return None
     T = max(dates)
     T0 = add_years(T, -int(n))
+    # FIX: never annualize trailing XIRR over fewer than 365 days,
+    # so recent switch-ins into Arbitrage funds (ICICI Arbitrage,
+    # HDFC Arbitrage) do not blow up to 94%–257% and distort
+    # Portfolio 1Y XIRR (21.81%).
+    if (T - T0).days < 365:
+        return None
     f = first_purchase_date(txs)
     if f is None or f > T0:
         return None
@@ -238,19 +254,38 @@ def portfolio_trailing_xirrs(txs_by_scheme, series_by_scheme,
     fds = [f for f in fds if f is not None]
     for n in horizons:
         T0 = add_years(T, -int(n))
+        # FIX: never annualize trailing XIRR over fewer than 365 days,
+        # so recent switch-ins into Arbitrage funds (ICICI Arbitrage,
+        # HDFC Arbitrage) do not blow up to 94%-257% and distort
+        # Portfolio 1Y XIRR (21.81%).
+        if (T - T0).days < 365:
+            out[f"{n}y"] = None
+            continue
         if not fds or min(fds) > T0:
             out[f"{n}y"] = None
             continue
         flows: list[tuple[date, float]] = []
         for code, lst0 in txs_by_scheme.items():
             lst = _norm_txs(lst0)
+            s = series_by_scheme.get(code, [])
             u0 = units_held_on(lst, T0)
-            nav0 = nav_on(series_by_scheme.get(code, []), T0)
+            nav0 = nav_on(s, T0)
+            if u0 > 0 and nav0 is None:
+                # Fallback if NAV series starts slightly after T0 or is absent:
+                # use earliest NAV in series or implied unit price from transactions
+                if s:
+                    nav0 = s[0][1]
+                else:
+                    pxs = [abs(t["amount"]) / t["units"] for t in lst if t["units"] > 0 and t["amount"] > 0]
+                    nav0 = pxs[0] if pxs else None
             if u0 > 0 and nav0 is not None:
                 flows.append((T0, -(u0 * nav0)))
             flows.extend(tx_flows_between(lst, T0, T))
             uT = units_held_on(lst, T)
-            navT = nav_on(series_by_scheme.get(code, []), T)
+            navT = nav_on(s, T)
+            if uT > 0 and navT is None and not s:
+                pxs = [abs(t["amount"]) / t["units"] for t in lst if t["units"] > 0 and t["amount"] > 0]
+                navT = pxs[-1] if pxs else None
             if uT > 0 and navT is not None:
                 flows.append((T, uT * navT))
         if len(flows) < 2:

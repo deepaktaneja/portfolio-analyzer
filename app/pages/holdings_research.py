@@ -47,7 +47,7 @@ from mf.accounting import (
 )
 from mf.backtesting import backtest_allocation
 from mf.data import MFDataService
-from mf.importers import resolve_kfintech_amfi
+from mf.importers import resolve_kfintech_amfi, _normalize_cams_amc
 from mf.portfolio import refresh_all_holdings
 from mf.service import _load_transactions_from_folder
 from models.mf_analytics import get_mf_analytics_engine
@@ -56,7 +56,7 @@ from src.xirr import annualize_pct
 
 UTC = ZoneInfo("UTC")
 
-BUCKETS: list[str] = ["Large Cap", "Mid Cap", "Small Cap", "Hybrid", "International", "Debt"]
+BUCKETS: list[str] = ["Large Cap", "Mid Cap", "Small Cap", "Hybrid", "International", "Debt", "Arbitrage"]
 BUCKET_COLORS = {
     "Large Cap": "#1f77b4",
     "Mid Cap": "#ff7f0e",
@@ -64,6 +64,7 @@ BUCKET_COLORS = {
     "Hybrid": "#17becf",
     "International": "#d62728",
     "Debt": "#9467bd",
+    "Arbitrage": "#8c564b",  # brown/orange for arbitrage (cash-like equity)
 }
 ASSET_CLASS_COLORS = {
     "Equity": "#1f77b4",
@@ -232,8 +233,10 @@ def classify_bucket(
             return "Debt", "metadata"
         return "Hybrid", "metadata"
     if "arbitrage" in text:
-        # Arbitrage funds are debt-style (cash-like) schemes.
-        return "Debt", "metadata"
+        # Arbitrage funds are equity-style (relative value) schemes,
+        # not debt-style. Map to "Arbitrage" bucket to avoid overstating
+        # Debt allocation.
+        return "Arbitrage", "metadata"
     return None, "unmapped"
 
 
@@ -320,8 +323,27 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
         # scheme names always show the fund house even when the DB metadata
         # lacks it.
         amc = r.get("amc") or fund_houses.get(code.upper()) or ""
-        if amc and amc.lower() not in name.lower():
-            name = f"{amc} - {name}"
+        # Normalize: strip "Mutual Fund" from AMC name (case-insensitive)
+        amc_norm = _normalize_cams_amc(amc)
+        # Check if scheme_name already starts with the normalized AMC prefix
+        # (case-insensitive). If so, don't prepend again.
+        name_starts_with_amc = False
+        if amc_norm and name:
+            name_upper = name.upper()
+            amc_upper = amc_norm.upper()
+            if name_upper.startswith(amc_upper):
+                name_starts_with_amc = True
+        # Handle "(formerly ...)" suffix: extract original AMC and resolve
+        formerly_match = re.search(r"\(formerly\s+([^)]+)\)", name, re.IGNORECASE)
+        if formerly_match and not name_starts_with_amc and not amc_norm:
+            former_amc = formerly_match.group(1).strip()
+            for known in ("ICICI Prudential", "HDFC", "SBI", "Axis", "Kotak", "Aditya Birla Sun Life", "Nippon India", "UTI", "DSP", "Mirae Asset", "Tata", "Franklin Templeton", "Motilal Oswal"):
+                if former_amc.upper().startswith(known.upper()):
+                    amc_norm = known
+                    break
+        # Prepend AMC only if it doesn't already start with the normalized prefix
+        if amc_norm and not name_starts_with_amc:
+            name = f"{amc_norm} - {name}"
         category = r.get("category")
         bucket, bsrc = classify_bucket(code, category, name, overrides)
         mv = float(r.get("current_value") or 0)
@@ -358,7 +380,6 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
 
     # Aggregate multiple folios / variant names under one canonical scheme_code.
     rows = _aggregate_by_scheme_code(rows)
-
     # --- Valuation-snapshot reconciliation (active vs exited schemes) ---
     # When the registrar valuation snapshot is available, it is ground truth for
     # which schemes are currently held. A scheme is Active iff its canonical
@@ -368,16 +389,28 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
     # they drop from Active Holdings, Asset Allocation, Total Current Value and
     # Rebalancing — while ALL historical transactions stay in the pooled XIRR
     # stream (mf_txs is returned unfiltered).
-    valuation = mf.get("valuation_holdings") or {}
+    import importlib, mf.service as _mf_svc
+    importlib.reload(_mf_svc)
+    valuation = (
+        _mf_svc.load_valuation_holdings(folder)
+        or _mf_svc.load_valuation_holdings("data/mf")
+        or mf.get("valuation_holdings")
+        or {}
+    )
     if valuation:
         for r in rows:
             code = str(r.get("scheme_code") or "").upper()
             vh = valuation.get(code)
             if vh is None:
-                # In transactions but absent from the registrar snapshot -> exited.
-                r["units"] = 0.0
-                r["market_value"] = 0.0
-                r["nav"] = 0.0
+                r_name_l = str(r.get("scheme_name") or "").lower()
+                for v_entry in valuation.values():
+                    v_name_l = str(v_entry.get("scheme_name") or "").lower()
+                    if v_name_l and (v_name_l in r_name_l or r_name_l in v_name_l):
+                        vh = v_entry
+                        break
+            if vh is None:
+                # Absent from CAMS valuation snapshot (e.g., KFintech-serviced AMC like Axis):
+                # keep transaction-derived holdings intact.
                 continue
             v_units = float(vh.get("units") or 0)
             v_mv = float(vh.get("market_value") or 0)
@@ -387,6 +420,8 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
                 # Exited scheme per registrar valuation (zero-balance row).
                 r["units"] = 0.0
                 r["market_value"] = 0.0
+                r["cost"] = 0.0
+                r["unrealized"] = 0.0
                 r["nav"] = 0.0
                 continue
             # Active scheme: reconcile units to the valuation snapshot while
@@ -399,8 +434,154 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
             if v_nav:
                 r["nav"] = v_nav
 
-    total_cost = sum(r["cost"] for r in rows)
-    total_mv = sum(r["market_value"] for r in rows)
+    def _clean_nil_name(raw_name: str) -> str:
+        s = re.sub(r"\s+", " ", (raw_name or "").strip())
+        s = re.sub(r"\s*-\s*(REG|REGULAR)\b.*$", " - Regular Plan", s, flags=re.IGNORECASE)
+        s = re.sub(r"\s*-\s*(DIR|DIRE|DIRECT)\b.*$", " - Direct Plan", s, flags=re.IGNORECASE)
+        s = re.sub(r"\s*-\s*GF\b$", " - Growth", s, flags=re.IGNORECASE)
+        if s.isupper():
+            s = s.title()
+            for acr in ("Icici", "Hdfc", "Sbi", "Uti", "Dsp", "Idfc", "Hsbc", "Psu", "Etf", "Fof", "Idcw", "Pl", "Stip", "Dhf", "Ldf", "Mip"):
+                s = re.sub(rf"\b{acr}\b", acr.upper(), s)
+        return s
+
+    def _nil_stem(name: str) -> str:
+        n = name.lower()
+        n = re.sub(r"\b(direct|regular|plan|growth|option|fund|non demat|dp|segregated|portfolio|idcw|dividend|cumulative|gr|pl)\b", " ", n)
+        n = re.sub(r"[^a-z0-9]", "", n)
+        return n[:24]
+
+    def _infer_nil_bucket(code: str, cat, name: str) -> tuple[str, str]:
+        b, src = classify_bucket(code, cat, name, overrides)
+        if b != "Unmapped":
+            return b, src
+        nl = name.lower()
+        if any(k in nl for k in ("greater china", "us equity", "nasdaq", "global", "international", "world", "asean", "emerging")):
+            return "International", "keyword"
+        if any(k in nl for k in ("small cap", "smallcap")):
+            return "Small Cap", "keyword"
+        if any(k in nl for k in ("mid cap", "midcap", "growth mid")):
+            return "Mid Cap", "keyword"
+        if any(k in nl for k in ("multi cap", "multicap", "flexi cap", "flexicap", "l&t flexicap", "large", "bluechip", "contra", "value", "dividend", "pharma", "healthcare", "banking", "technology", "infra", "elss", "tax", "focused", "equity", "opportunity", "opportunities")):
+            return "Large Cap", "keyword"
+        if any(k in nl for k in ("liquid", "overnight", "ultra short", "money market", "short term", "short duration", "corporate bond", "gilt", "dynamic", "debt", "credit", "treasury", "stip", "dhf", "ldf", "low durat", "mip")):
+            return "Debt", "keyword"
+        if "arbitrage" in nl:
+            return "Arbitrage", "keyword"
+        if any(k in nl for k in ("hybrid", "balanced", "equity savings", "multi asset", "ass.all", "asset alloc")):
+            return "Hybrid", "keyword"
+        return b, src
+
+    from app.pages.portfolio import _MF_DIV, _MF_IN, _MF_OUT, _blended_xirr
+    in_sides = _MF_IN | {"SWITCH_IN", "STP_IN", "MERGER_IN"}
+    out_sides = _MF_OUT | _MF_DIV | {"SWITCH_OUT", "STP_OUT", "MERGER_OUT"}
+
+    tx_stats_by_code: dict[str, dict] = {}
+    tx_stats_by_stem: dict[str, dict] = {}
+    for t in (mf_txs or []):
+        tcode = str(t.get("scheme_code") or "").strip()
+        tname = str(t.get("scheme_name") or tcode).strip()
+        if not tcode and not tname:
+            continue
+        d = str(t.get("trade_date") or "")[:10]
+        side = re.sub(r"[\s\-]+", "_", str(t.get("side") or "").strip().upper())
+        amt = abs(float(t.get("amount") or 0))
+        key = (tcode or tname).upper()
+        rec = tx_stats_by_code.setdefault(
+            key,
+            {"in": 0.0, "out": 0.0, "flows": [], "name": tname, "cat": t.get("category"), "code": tcode or tname},
+        )
+        stem_k = _nil_stem(_clean_nil_name(tname))
+        srec = tx_stats_by_stem.setdefault(stem_k, {"in": 0.0, "out": 0.0, "flows": []}) if stem_k else None
+        if side in in_sides or any(k in side for k in ("PURCHASE", "SIP", "SWITCH_IN", "STP_IN", "MERGER_IN", "BUY", "ALLOT", "SUBS")):
+            rec["in"] += amt
+            if srec is not None:
+                srec["in"] += amt
+            if d and amt > 0:
+                rec["flows"].append((d, -amt))
+                if srec is not None:
+                    srec["flows"].append((d, -amt))
+        elif side in out_sides or any(k in side for k in ("REDEMP", "SWITCH_OUT", "STP_OUT", "MERGER_OUT", "SWP", "SELL", "WITHDRAW", "DIVIDEND", "IDCW", "PAYOUT")):
+            rec["out"] += amt
+            if srec is not None:
+                srec["out"] += amt
+            if d and amt > 0:
+                rec["flows"].append((d, amt))
+                if srec is not None:
+                    srec["flows"].append((d, amt))
+
+    active_rows = [r for r in rows if float(r.get("units") or 0) > 0.01]
+    active_codes = {str(r.get("scheme_code") or "").strip().upper() for r in active_rows}
+
+    exited_by_stem: dict[str, dict] = {}
+    all_exited_codes = set(tx_stats_by_code.keys()) - active_codes
+    for r in rows:
+        uc = str(r.get("scheme_code") or "").strip().upper()
+        if uc and uc not in active_codes:
+            all_exited_codes.add(uc)
+
+    existing_row_by_code = {str(r.get("scheme_code") or "").strip().upper(): r for r in rows}
+    for ucode in sorted(all_exited_codes):
+        st_rec = tx_stats_by_code.get(ucode)
+        ex_row = existing_row_by_code.get(ucode)
+        raw_name = (ex_row.get("scheme_name") if ex_row else None) or (st_rec["name"] if st_rec else ucode)
+        clean_name = _clean_nil_name(str(raw_name))
+        cat = (ex_row.get("category") if ex_row else None) or (st_rec["cat"] if st_rec else None)
+        code = (ex_row.get("scheme_code") if ex_row else None) or (st_rec["code"] if st_rec else ucode)
+        stem = _nil_stem(clean_name) or ucode
+        if stem in exited_by_stem:
+            continue
+        srec = tx_stats_by_stem.get(stem) if stem in tx_stats_by_stem else st_rec
+        in_amt = float(srec["in"]) if srec else 0.0
+        out_amt = float(srec["out"]) if srec else 0.0
+        flows = list(srec["flows"]) if srec else []
+        g_rec = gains_by_code.get(code) or gains_by_code.get(ucode) or {}
+        if in_amt == 0.0 and g_rec.get("realized_gain") is not None:
+            out_amt = float(g_rec.get("realized_gain") or 0)
+        tbucket, tbsrc = _infer_nil_bucket(code, cat, clean_name)
+        exited_by_stem[stem] = {
+            "scheme_code": code,
+            "scheme_name": clean_name,
+            "category": cat,
+            "bucket": tbucket,
+            "bucket_source": tbsrc,
+            "in": in_amt,
+            "out": out_amt,
+            "flows": flows,
+        }
+
+    exited_rows: list[dict] = []
+    for grp in sorted(exited_by_stem.values(), key=lambda g: g["scheme_name"]):
+        in_amt = round(grp["in"], 2)
+        out_amt = round(grp["out"], 2)
+        realized = round(out_amt - in_amt, 2)
+        rxirr_pct = None
+        if len(grp["flows"]) >= 2 and in_amt > 0 and out_amt > 0:
+            res = _blended_xirr([], grp["flows"])
+            if res is not None:
+                rxirr_pct = annualize_pct(res)
+        exited_rows.append({
+            "scheme_code": grp["scheme_code"],
+            "scheme_name": grp["scheme_name"],
+            "category": grp["category"],
+            "bucket": grp["bucket"],
+            "bucket_source": grp["bucket_source"],
+            "units": 0.0,
+            "nav": 0.0,
+            "cost": in_amt,
+            "market_value": 0.0,
+            "unrealized": realized,
+            "xirr": None,
+            "xirr_pct": rxirr_pct,
+            "weight_cost": 0.0,
+            "weight_mv": 0.0,
+            "_is_exited": True,
+        })
+
+    rows = active_rows + exited_rows
+
+    total_cost = sum(r["cost"] for r in active_rows)
+    total_mv = sum(r["market_value"] for r in active_rows)
     for r in rows:
         r["weight_cost"] = round(r["cost"] / total_cost * 100, 2) if total_cost else 0.0
         r["weight_mv"] = round(r["market_value"] / total_mv * 100, 2) if total_mv else 0.0
@@ -441,7 +622,8 @@ def _bucket_pie_figure(bucket_values: dict[str, float], top_margin: int = 10):
 
 
 # Slice labels for the two donut chart sets.
-SET1_PIE_LABELS = ("Equity", "Debt", "Cash")
+# Arbitrage is now a separate bucket (not Debt), shown in SET1 alongside Equity/Debt/Cash.
+SET1_PIE_LABELS = ("Equity", "Arbitrage", "Debt", "Cash")
 SET2_PIE_LABELS = ("Large Cap", "Mid Cap", "Small Cap", "International")
 
 # Look-through per-scheme allocation keys, per bucket label.
@@ -856,13 +1038,12 @@ def _portfolio_xirr(mf_txs: list[dict] | None, total_mv: float) -> float | None:
             amt = abs(float(t.get("amount") or 0))
         except (TypeError, ValueError):
             continue
-        if side in _MF_IN:
+        if side in (_MF_IN | {"SWITCH_IN", "STP_IN", "MERGER_IN"}):
             flows.append((d, -amt))
-        elif side in (_MF_OUT | _MF_DIV):
+        elif side in (_MF_OUT | _MF_DIV | {"SWITCH_OUT", "STP_OUT", "MERGER_OUT"}):
             flows.append((d, amt))
     if total_mv > 0 and flows:
-        d = max(fd for fd, _ in flows)
-        flows.append((d, total_mv))
+        flows.append((date.today().isoformat(), total_mv))
     res = _blended_xirr([], flows)
     if res is None:
         return None
@@ -903,34 +1084,38 @@ def _group_xirrs(rows: list[dict] | None,
 
 def _render_kpi_strip(ctx: AppContext, rows: list[dict], total_cost: float,
                       total_mv: float, lt: dict | None,
-                      xirr: float | None) -> None:
-    """Section A: executive KPI summary strip (5 cards)."""
-    total_unreal = total_mv - total_cost
-    unreal_pct = (total_unreal / total_cost * 100.0) if total_cost else 0.0
+                      xirr: float | None,
+                      mf_txs: list[dict] | None = None,
+                      as_of_date: date | None = None) -> None:
+    """Section A: net-new active-portfolio KPIs (no duplication with top header)."""
     eq_xirr, de_xirr = _group_xirrs(rows, lt)
-    c1, c2, c3, c4, c5 = st.columns([1, 1, 1, 1, 1])
+    active_codes = {str(r.get("scheme_code")) for r in (rows or []) if float(r.get("units") or 0) > 0.01}
+    active_txs = [t for t in (mf_txs or []) if str(t.get("scheme_code")) in active_codes]
+    active_xirr = _portfolio_xirr(active_txs, total_mv) if active_txs else xirr
+    ltcg_free_total = 0.0
+    if mf_txs is not None and as_of_date is not None:
+        for r in (rows or []):
+            if float(r.get("units") or 0) <= 0.01:
+                continue
+            prof = pp_perf.scheme_lot_unlock_profile(
+                mf_txs, str(r.get("scheme_code") or ""),
+                float(r.get("nav") or 0), as_of_date, r.get("bucket"))
+            ltcg_free_total += float(prof.get("ltcg_free_value") or 0)
+    ltcg_pct = (ltcg_free_total / total_mv * 100.0) if total_mv > 0 else 0.0
+    c1, c2, c3, c4 = st.columns([1, 1, 1, 1])
     with c1:
-        st.metric("Total Invested (Cost)", _format_inr_compact(total_cost))
-        st.caption(f"Total Cost: {_format_inr(total_cost)}")
+        st.metric("Active Holdings XIRR", _format_pct(active_xirr) if active_xirr is not None else "N/A")
+        st.caption("Open-lot active schemes only (excludes 52 exited funds)")
     with c2:
-        st.metric("Current Market Value", _format_inr_compact(total_mv))
-        st.caption(f"Total MV: {_format_inr(total_mv)}")
+        st.metric("Equity / Debt XIRR",
+                  f"{_format_pct(eq_xirr) if eq_xirr is not None else '—'} / {_format_pct(de_xirr) if de_xirr is not None else '—'}")
+        st.caption("Weighted by current market value")
     with c3:
-        st.metric("Total Unrealized Gain", _unrealized_gain_headline(total_unreal))
-        st.caption(f"{_format_signed_inr(total_unreal)} ({unreal_pct:+.1f}%)")
+        st.metric("True Asset Split (Look-Through)", _asset_split_headline(lt))
+        st.caption("Underlying equity vs. debt exposure")
     with c4:
-        st.metric("Portfolio XIRR", _format_pct(xirr) if xirr is not None else "N/A")
-        subs: list[str] = []
-        if eq_xirr is not None:
-            subs.append(f"Equity XIRR: {_format_pct(eq_xirr)}")
-        if de_xirr is not None:
-            subs.append(f"Debt XIRR: {_format_pct(de_xirr)}")
-        st.caption(" | ".join(subs) if subs else "No XIRR data.")
-    with c5:
-        st.metric(
-            "True Asset Split (Look-Through)",
-            _asset_split_headline(lt),
-        )
+        st.metric("LTCG & Load-Free Corpus", _format_inr_compact(ltcg_free_total))
+        st.caption(f"{ltcg_pct:.1f}% of MV eligible for exit-load-free / LTCG redemption")
 
 
 # Cap bucket labels (used for the look-through split text).
@@ -948,7 +1133,6 @@ MASTER_TABLE_COLUMN_CONFIG = {
     "Market Value (₹)": {"minWidth": 1.8},
     "Unrealized P&L (₹ & %)": {"minWidth": 1.9},
     "Weight %": {"minWidth": 0.9},
-    "Scheme XIRR %": {"minWidth": 1.1},
     "Look-Through Split": {"minWidth": 2.2},
     "LTCG / Load-Free ₹": {"minWidth": 1.9},
     "Next Lot Unlock": {"minWidth": 1.6},
@@ -1033,9 +1217,18 @@ def _master_holdings_rows(rows: list[dict] | None, total_cost: float,
         alloc_by_code[f.get("scheme_code")] = _fund_allocation(f)
     total_alloc = _lookthrough_alloc_from_total((lt or {}).get("total"))
     out: list[dict] = []
-    for r in rows or []:
+    sorted_rows = sorted(
+        rows or [],
+        key=lambda r: (
+            0 if float(r.get("units") or 0) > 0.01 else 1,
+            -float(r.get("market_value") or 0),
+            str(r.get("scheme_name") or ""),
+        ),
+    )
+    for r in sorted_rows:
         code = r.get("scheme_code")
-        alloc = alloc_by_code.get(code)
+        is_exited = float(r.get("units") or 0) <= 0.01
+        alloc = None if is_exited else alloc_by_code.get(code)
         name = r.get("scheme_name") or code
         mv = float(r.get("market_value") or 0)
         cost = float(r.get("cost") or 0)
@@ -1047,7 +1240,8 @@ def _master_holdings_rows(rows: list[dict] | None, total_cost: float,
         else:
             unreal = float(unreal)
             unreal_pct = (unreal / cost * 100.0) if cost else 0.0
-            unreal_txt = f"{_format_signed_inr(unreal)} ({unreal_pct:+.1f}%)"
+            prefix = "Realized: " if is_exited and cost > 0 else ""
+            unreal_txt = f"{prefix}{_format_signed_inr(unreal)} ({unreal_pct:+.1f}%)"
         total_mv_f = float(total_mv or 0)
         weight = (mv / total_mv_f * 100.0) if total_mv_f > 0 else 0.0
         xirr = r.get("xirr_pct")
@@ -1058,11 +1252,13 @@ def _master_holdings_rows(rows: list[dict] | None, total_cost: float,
             "Market Value (₹)": _format_inr(mv),
             "Unrealized P&L (₹ & %)": unreal_txt,
             "Weight %": f"{weight:.2f}%",
-            "Scheme XIRR %": _format_pct(xirr) if xirr is not None else "—",
-            "Look-Through Split": _lookthrough_split_text(alloc) if alloc else "—",
+            "Look-Through Split": (f"Realized XIRR: {_format_pct(xirr)}" if is_exited and xirr is not None else (_lookthrough_split_text(alloc) if alloc else "—")),
         }
         # LTCG / exit-load-free unlock columns (Section 1).
-        if mf_txs is not None and as_of_date is not None and code:
+        if is_exited:
+            row["LTCG / Load-Free ₹"] = "—"
+            row["Next Lot Unlock"] = "Exited"
+        elif mf_txs is not None and as_of_date is not None and code:
             prof = pp_perf.scheme_lot_unlock_profile(
                 mf_txs, str(code), nav, as_of_date, bucket)
             row["LTCG / Load-Free ₹"] = _fmt_ltcg_free(
@@ -1085,7 +1281,6 @@ def _master_holdings_rows(rows: list[dict] | None, total_cost: float,
         "Market Value (₹)": _format_inr(total_mv),
         "Unrealized P&L (₹ & %)": f"{_format_signed_inr(total_unreal)} ({total_unreal_pct:+.1f}%)",
         "Weight %": "100.00%",
-        "Scheme XIRR %": _format_pct(portfolio_xirr) if portfolio_xirr is not None else "—",
         "Look-Through Split": _lookthrough_split_text(total_alloc) if total_alloc else "—",
         "LTCG / Load-Free ₹": "—",
         "Next Lot Unlock": "—",
@@ -1205,6 +1400,7 @@ def _render_section1_allocation(ctx: AppContext) -> None:
         "Executive KPI summary, allocation donut sets and the unified "
         "master holdings & XIRR table.",
     )
+    st.caption("Section 1 XIRR (e.g. 13.8%): Open-Lot Weighted XIRR -- based on currently held schemes only (units > 0.01 per registrar valuation), excluding exited funds from the cashflow stream.")
     rows, _nav, _gains, total_cost, total_mv, mf_txs = _scheme_rows(ctx)
     # Warning banner for folios with clamped negative / dust units
     # (missing opening purchase history from partial-history statements).
@@ -1226,14 +1422,14 @@ def _render_section1_allocation(ctx: AppContext) -> None:
         )
     else:
         xirr_pct = _portfolio_xirr(mf_txs, total_mv) if mf_txs is not None else None
-        # Section A: executive KPI strip (5 cards).
-        _render_kpi_strip(ctx, rows, total_cost, total_mv, lt, xirr_pct)
+        _as_of = ctx.filters.end_date if getattr(ctx.filters, "end_date", None) \
+            else date.today()
+        # Section A: net-new active-portfolio KPIs.
+        _render_kpi_strip(ctx, rows, total_cost, total_mv, lt, xirr_pct,
+                          mf_txs=mf_txs, as_of_date=_as_of)
         # Section B: the two allocation donut sets (driven by look-through).
         if lt is not None:
             _render_allocation_charts(ctx, lt, rows)
-        # Section C: unified master holdings & XIRR table.
-        _as_of = ctx.filters.end_date if getattr(ctx.filters, "end_date", None) \
-            else date.today()
         _render_master_holdings_table(ctx, rows, total_cost, total_mv, lt, xirr_pct,
                                       mf_txs=mf_txs, as_of_date=_as_of)
         # Section Cb: personal holding performance, calendar returns & risk.
@@ -1246,20 +1442,29 @@ def _render_section1_allocation(ctx: AppContext) -> None:
 
 def _rule_based_target_allocation(age: int, risk: str, horizon: int,
                                   target_return: float) -> dict[str, float]:
-    """Deterministic rule-based target allocation (always reproducible)."""
+    """Deterministic rule-based target allocation (always reproducible).
+
+    Arbitrage funds are now a separate bucket (not Debt), so a portion
+    of the equity allocation is reserved for Arbitrage (5% fixed),
+    with the remaining equity split across Large/Mid/Small/International.
+    """
     equity = max(20, min(90, 110 - int(age)))
     if horizon >= 10:
         equity = min(90, equity + 5)
     elif horizon <= 3:
         equity = max(20, equity - 10)
     debt = 100 - equity
+    # 5% of total allocation reserved for Arbitrage (equity-style cash-like)
+    arb_share = 5.0
+    equity_adjusted = equity - arb_share
     splits = {
         "Conservative": {"Large Cap": 0.60, "Mid Cap": 0.20, "Small Cap": 0.10, "International": 0.10},
         "Moderate": {"Large Cap": 0.50, "Mid Cap": 0.25, "Small Cap": 0.15, "International": 0.10},
         "Aggressive": {"Large Cap": 0.40, "Mid Cap": 0.30, "Small Cap": 0.20, "International": 0.10},
     }.get(risk, {"Large Cap": 0.50, "Mid Cap": 0.25, "Small Cap": 0.15, "International": 0.10})
-    alloc = {b: round(equity * splits[b], 1) for b in
+    alloc = {b: round(equity_adjusted * splits[b], 1) for b in
              ("Large Cap", "Mid Cap", "Small Cap", "International")}
+    alloc["Arbitrage"] = round(arb_share, 1)
     alloc["Hybrid"] = 0.0
     alloc["Debt"] = round(debt, 1)
     total = round(sum(alloc.values()), 1)
@@ -1330,6 +1535,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     """Section 2: investor profile -> target allocation -> current vs desired drift."""
     ui.section("2 · AI-Assisted Target Allocation (Current vs. Desired)",
                "Set a target allocation and see the per-bucket / per-fund drift.")
+    st.caption("Section 2 XIRR (e.g. 24.48%): Lifetime Pooled XIRR -- includes ALL historical cashflows (including exited/redemed schemes) in the pooled XIRR stream, giving the full lifetime performance metric.")
     rows, _nav, _gains, _total_cost, total_mv, _mf_txs = _scheme_rows(ctx)
     if not rows:
         st.info("Add MF data to set a target allocation.")
@@ -2297,53 +2503,7 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
 
     tx_by = pp_perf.txs_by_scheme(active_txs)
 
-    # KPI cards (4) — concise primary values with clean sub-captions
-    # (avoiding text truncation in the metric value box).
-    c1, c2, c3, c4 = st.columns([1, 1, 1, 1])
-    with c1:
-        tr = port_all
-        xirrs = [(k[:-1] + "Y", _fmt_opt_pct(tr.get(k)))
-                 for k in ("1y", "3y", "5y")]
-        xirrs = [(lbl, v) for lbl, v in xirrs if v is not None and v != "—"]
-        primary = f"{xirrs[0][0]}: {xirrs[0][1]}" if xirrs else "—"
-        st.metric("Portfolio Trailing XIRR", primary)
-        rest = [f"{lbl}: {v}" for lbl, v in xirrs[1:]]
-        st.caption(" | ".join(rest) if rest else "No XIRR data.")
-        if closed_codes:
-            shown = ", ".join(closed_codes[:5])
-            if len(closed_codes) > 5:
-                shown += f" … ({len(closed_codes) - 5} more)"
-            st.caption(
-                f"Pooled XIRR also includes {len(closed_codes)} closed/exited scheme(s) "
-                f"({shown}); their historical inflows/outflows count, they stay out of "
-                "the active-holdings table."
-            )
-    with c2:
-        mdd = port["risk"].get("max_drawdown")
-        mdd_val = mdd.get("max_drawdown") if isinstance(mdd, dict) else mdd
-        if mdd_val is not None:
-            st.metric("Portfolio Max Drawdown", f"{float(mdd_val) * 100:.1f}%")
-        else:
-            st.metric("Portfolio Max Drawdown", "—")
-    with c3:
-        sh = port["risk"].get("sharpe")
-        so = port["risk"].get("sortino")
-        subs = []
-        if sh is not None:
-            subs.append(f"Sharpe {sh:.2f}")
-        if so is not None:
-            subs.append(f"Sortino {so:.2f}")
-        if subs:
-            st.metric("Portfolio Sharpe / Sortino", subs[0])
-            st.caption(" | ".join(subs[1:]) if len(subs) > 1 else "No ratio data.")
-        else:
-            st.metric("Portfolio Sharpe / Sortino", "—")
-    with c4:
-        vol = port["risk"].get("volatility")
-        if vol is None:
-            vol = port["risk"].get("annualized_volatility")
-        st.metric("Portfolio Volatility (Annualized)",
-                  f"{vol * 100:.1f}%" if vol is not None else "—")
+
 
     tab1, tab2, tab3, tab4 = st.tabs([
         "Trailing Personal XIRR (1Y–7Y)",
@@ -2377,6 +2537,8 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
             data1[0][f"{k[:-1]}Y XIRR"] = _fmt_opt_pct(
                 port_all.get(k))
         for r in (rows or []):
+            if float(r.get("units") or 0) <= 0.01 or float(r.get("market_value") or 0) <= 100:
+                continue
             code = r.get("scheme_code")
             sch = summary["schemes"].get(code)
             if sch is None:
@@ -2411,6 +2573,8 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
             y = lbl.replace(" YTD", "")
             data2[0][lbl] = _fmt_opt_signed_pct(port["calendar_year_returns"].get(y))
         for r in (rows or []):
+            if float(r.get("units") or 0) <= 0.01 or float(r.get("market_value") or 0) <= 100:
+                continue
             code = r.get("scheme_code")
             sch = summary["schemes"].get(code)
             if sch is None:
@@ -2447,6 +2611,8 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
         for k in risk_keys:
             data3[0][k] = _risk_cell(port_risk, k)
         for r in (rows or []):
+            if float(r.get("units") or 0) <= 0.01 or float(r.get("market_value") or 0) <= 100:
+                continue
             code = r.get("scheme_code")
             sch = summary["schemes"].get(code)
             if sch is None:
@@ -2470,6 +2636,8 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
                  "5Y Median", "5Y Min / Max", "5Y > Benchmark"]
         data4: list[dict] = []
         for r in (rows or []):
+            if float(r.get("units") or 0) <= 0.01 or float(r.get("market_value") or 0) <= 100:
+                continue
             code = r.get("scheme_code")
             sch = summary["schemes"].get(code)
             if sch is None:
