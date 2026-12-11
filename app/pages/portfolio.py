@@ -701,14 +701,26 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
         except Exception:  # noqa: BLE001, S110
             pass
 
-    # ---- Period-aware MF value & invested (cost basis of held units) at p_end ----
+    # ---- Shared canonical MF valuation & cashflows (same engine as Mutual Funds page) ----
     mf_flow_map: dict[str, float] = {}
     mf_inv_period = 0.0
     mf_val = 0.0
+    canon_mf_xirr = None
     if f.show_mf:
+        try:
+            from app.pages.holdings_research import _legacy_summary_values, _scheme_rows
+            _rows, _nav_hr, _gains_hr, _hr_cost, _hr_mv, canon_mf_txs = _scheme_rows(ctx)
+            if canon_mf_txs:
+                active_mf_txs = canon_mf_txs
+            if _nav_hr:
+                nav_by_scheme.update({str(k): float(v) for k, v in _nav_hr.items() if v})
+            canon_vals = _legacy_summary_values(ctx)
+        except Exception:  # noqa: BLE001
+            canon_vals = {"has_data": False}
+
         for t in active_mf_txs or []:
             d = str(t.get("trade_date") or "")[:10]
-            if not d or d > str(p_end)[:10]:
+            if not d or (valid and d > str(p_end)[:10]):
                 continue
             side = str(t.get("side") or "").upper()
             amt = abs(float(t.get("amount") or 0))
@@ -716,8 +728,15 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
                 mf_flow_map[d] = mf_flow_map.get(d, 0.0) - amt
             elif side in _MF_OUT or side in _MF_DIV:
                 mf_flow_map[d] = mf_flow_map.get(d, 0.0) + amt
-        mf_inv_period = _mf_cost_basis_upto(active_mf_txs, p_end) if valid else float(mf.get("total_invested") or 0)
-        mf_val = _mf_value_at(active_mf_txs, nav_by_scheme, p_end) if valid else float(mf.get("total_value") or 0)
+
+        if (sel == "Since inception" or not valid) and canon_vals.get("has_data"):
+            mf_inv_period = float(canon_vals["mf_inv"])
+            mf_val = float(canon_vals["mf_val"])
+            if canon_vals.get("xirr") is not None:
+                canon_mf_xirr = float(canon_vals["xirr"]) / 100.0
+        else:
+            mf_inv_period = _mf_cost_basis_upto(active_mf_txs, p_end) if valid else float(mf.get("total_invested") or 0)
+            mf_val = _mf_value_at(active_mf_txs, nav_by_scheme, p_end) if valid else float(mf.get("total_value") or 0)
         if valid:
             mf_flow_map[str(p_end)[:10]] = mf_flow_map.get(str(p_end)[:10], 0.0) + mf_val
     mf_flows = [(d, v) for d, v in sorted(mf_flow_map.items())]
@@ -735,7 +754,10 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
 
     total_val = eq_val + mf_val
     total_inv = eq_inv + mf_inv_period
-    cons_xirr = _blended_xirr(eflows, mf_flows)
+    if f.asset_type == "Mutual Funds" and canon_mf_xirr is not None:
+        cons_xirr = canon_mf_xirr
+    else:
+        cons_xirr = _blended_xirr(eflows, mf_flows)
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Total Portfolio Value", inr(total_val))
