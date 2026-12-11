@@ -552,7 +552,7 @@ def build_mf_advisor_context(ctx: AppContext) -> str:
         if not td or td < cutoff_dt:
             continue
         side = str(t.get("side") or "").upper().replace("-", " ").replace("_", " ")
-        amt = round(float(t.get("amount") or 0), 2)
+        amt = round(abs(float(t.get("amount") or 0)), 2)
         tcode = str(t.get("scheme_code") or "").strip()
         sname = code_to_name.get(tcode) or str(t.get("scheme_name") or "")
         bkt = code_to_bkt.get(tcode) or ""
@@ -563,10 +563,10 @@ def build_mf_advisor_context(ctx: AppContext) -> str:
         if "SIP" in side and bkt in ("Arbitrage", "Debt"):
             arb_sips.setdefault(sname, []).append((td.isoformat(), amt))
 
-        is_explicit_stp_out = any(k in side for k in ("SWITCH OUT", "STP OUT", "TRANSFER OUT"))
-        is_explicit_stp_in = any(k in side for k in ("SWITCH IN", "STP IN", "TRANSFER IN"))
-        is_kfintech_stp_out = ("REDEMPTION" in side and bkt in ("Arbitrage", "Debt"))
-        is_kfintech_stp_in = ("PURCHASE" in side and "SIP" not in side and bkt not in ("Arbitrage", "Debt", ""))
+        is_explicit_stp_out = any(k in side for k in ("SWITCH OUT", "STP OUT", "TRANSFER OUT", "SWO"))
+        is_explicit_stp_in = any(k in side for k in ("SWITCH IN", "STP IN", "TRANSFER IN", "SWI"))
+        is_kfintech_stp_out = (("REDEMPTION" in side or "SELL" in side) and bkt in ("Arbitrage", "Debt"))
+        is_kfintech_stp_in = (("PURCHASE" in side or "BUY" in side) and "SIP" not in side and bkt not in ("Arbitrage", "Debt", ""))
 
         if is_explicit_stp_out or is_kfintech_stp_out:
             recent_outs.append((root, td, sname, amt, is_explicit_stp_out))
