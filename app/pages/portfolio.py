@@ -846,13 +846,27 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
             b500 = get_index_tri("NIFTY500TRI", str(ye)[:10], db_path=ctx.market_db_path)
             if a500 and b500:
                 r500 = float(b500) / float(a500) - 1.0
-            rows.append({"period": str(y), "portfolio_value": ev + mv, "net_flow": eqflow + mfl,
+            rows.append({"period": str(y), "equity_value": ev, "mf_value": mv,
+                         "portfolio_value": ev + mv, "net_flow": eqflow + mfl,
                          "nifty50_tri_return": r50, "nifty500_tri_return": r500})
+
+        # Reconcile MF curve scale so final point matches canonical MF valuation (avoids duplicate CAS unit inflation)
+        if f.show_mf and rows and rows[-1]["mf_value"] > 0 and mf_val > 0 and str(p_end)[:10] == str(e)[:10]:
+            mf_scale = float(mf_val) / float(rows[-1]["mf_value"])
+            if abs(mf_scale - 1.0) > 0.01:
+                for r in rows:
+                    r["mf_value"] = round(r["mf_value"] * mf_scale, 2)
+                    r["portfolio_value"] = round(r["equity_value"] + r["mf_value"], 2)
+
         xs = [str(r.get("period")) for r in rows]
         pf_vals = []
+        eq_vals = []
+        mf_vals = []
         for r in rows:
             v = r.get("portfolio_value")
             pf_vals.append(float(v) if isinstance(v, (int, float)) else None)
+            eq_vals.append(float(r.get("equity_value") or 0.0))
+            mf_vals.append(float(r.get("mf_value") or 0.0))
 
         def _bench_series(key):
             out = []
@@ -880,19 +894,29 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
         has50 = any(v is not None for v in b50)
         has500 = any(v is not None for v in b500)
         fig = go.Figure()
+        main_label = "Consolidated (Equity + MF)" if (f.show_equity and f.show_mf) else "My portfolio"
         fig.add_trace(go.Scatter(
-            x=xs, y=pf_vals, mode="lines+markers", name="My portfolio",
-            line=dict(color="#38bdf8", width=2.8), marker=dict(size=6)
+            x=xs, y=pf_vals, mode="lines+markers", name=main_label,
+            line=dict(color="#38bdf8", width=3.0), marker=dict(size=6)
         ))
+        if f.show_equity and f.show_mf:
+            fig.add_trace(go.Scatter(
+                x=xs, y=mf_vals, mode="lines+markers", name="Mutual Funds",
+                line=dict(color="#a855f7", width=2.2), marker=dict(size=5)
+            ))
+            fig.add_trace(go.Scatter(
+                x=xs, y=eq_vals, mode="lines+markers", name="Direct Equity",
+                line=dict(color="#eab308", width=2.2), marker=dict(size=5)
+            ))
         if has500:
             fig.add_trace(go.Scatter(
                 x=xs, y=b500, mode="lines+markers", name="Nifty 500 TRI (same cashflows)",
-                line=dict(color="#f97316", width=2.4), marker=dict(size=5)
+                line=dict(color="#f97316", width=2.0), marker=dict(size=4)
             ))
         if has50:
             fig.add_trace(go.Scatter(
                 x=xs, y=b50, mode="lines+markers", name="Nifty 50 TRI (same cashflows)",
-                line=dict(color="#22c55e", width=2.2, dash="dash"), marker=dict(size=5)
+                line=dict(color="#22c55e", width=2.0, dash="dash"), marker=dict(size=4)
             ))
         fig.update_layout(hovermode="x unified")
         fig.update_layout(title="Portfolio value vs benchmarks (same cashflows invested)",
