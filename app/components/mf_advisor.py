@@ -521,17 +521,26 @@ def build_mf_advisor_context(ctx: AppContext) -> str:
         elif bkt in ("Large Cap", "Mid Cap", "Small Cap", "Flexi Cap", "Multi Cap", "Hybrid", "International", "Sectoral"):
             amc_eq.setdefault(amc_prefix, []).append(f"{sname} (Rs {mv_l:.2f} L)")
 
-    # Detect active running STPs from recent transaction history (last 120 days)
+    # Detect active running STPs (CAMS SWITCH_OUT/IN + KFintech REDEMPTION->PURCHASE pairs) in last 120 days
     from datetime import timedelta
     def _amc_root(name: str) -> str:
-        w = (name or "").strip().upper().split()
+        w = (name or "").strip().split()
+        return w[0].upper() if w else ""
+
+    def _amc_display(name: str) -> str:
+        w = (name or "").strip().split()
         return w[0] if w else ""
 
     cutoff_dt = as_of_date - timedelta(days=120)
-    recent_outs: list[tuple[str, date, str, float]] = []
-    recent_ins: list[tuple[str, date, str, float]] = []
+    recent_outs: list[tuple[str, date, str, float, bool]] = []
+    recent_ins: list[tuple[str, date, str, float, bool]] = []
+    arb_sips: dict[str, list[tuple[str, float]]] = {}
     code_to_name = {
         str(r.get("scheme_code") or "").strip(): str(r.get("scheme_name") or "")
+        for r in rows
+    }
+    code_to_bkt = {
+        str(r.get("scheme_code") or "").strip(): str(r.get("bucket") or "")
         for r in rows
     }
     for t in (mf_txs or []):
@@ -543,37 +552,39 @@ def build_mf_advisor_context(ctx: AppContext) -> str:
         if not td or td < cutoff_dt:
             continue
         side = str(t.get("side") or "").upper().replace("-", " ").replace("_", " ")
-        amt = round(abs(float(t.get("amount") or 0)), 0)
-        sname = code_to_name.get(str(t.get("scheme_code") or "").strip()) or str(t.get("scheme_name") or "")
+        amt = round(float(t.get("amount") or 0), 2)
+        tcode = str(t.get("scheme_code") or "").strip()
+        sname = code_to_name.get(tcode) or str(t.get("scheme_name") or "")
+        bkt = code_to_bkt.get(tcode) or ""
         root = _amc_root(sname)
         if amt <= 0 or not root:
             continue
-        if any(k in side for k in ("SWITCH OUT", "STP OUT", "TRANSFER OUT")):
-            recent_outs.append((root, td, sname, amt))
-        elif any(k in side for k in ("SWITCH IN", "STP IN", "TRANSFER IN")):
-            recent_ins.append((root, td, sname, amt))
+
+        if "SIP" in side and bkt in ("Arbitrage", "Debt"):
+            arb_sips.setdefault(sname, []).append((td.isoformat(), amt))
+
+        is_explicit_stp_out = any(k in side for k in ("SWITCH OUT", "STP OUT", "TRANSFER OUT"))
+        is_explicit_stp_in = any(k in side for k in ("SWITCH IN", "STP IN", "TRANSFER IN"))
+        is_kfintech_stp_out = ("REDEMPTION" in side and bkt in ("Arbitrage", "Debt"))
+        is_kfintech_stp_in = ("PURCHASE" in side and "SIP" not in side and bkt not in ("Arbitrage", "Debt", ""))
+
+        if is_explicit_stp_out or is_kfintech_stp_out:
+            recent_outs.append((root, td, sname, amt, is_explicit_stp_out))
+        elif is_explicit_stp_in or is_kfintech_stp_in:
+            recent_ins.append((root, td, sname, amt, is_explicit_stp_in))
 
     stp_pairs: dict[tuple[str, str], list[tuple[str, float]]] = {}
     used_ins: set[int] = set()
-    for root_o, td_o, src_name, out_amt in recent_outs:
-        for j, (root_i, td_i, dst_name, in_amt) in enumerate(recent_ins):
+    for root_o, td_o, src_name, out_amt, exp_o in recent_outs:
+        for j, (root_i, td_i, dst_name, in_amt, exp_i) in enumerate(recent_ins):
             if j in used_ins or root_o != root_i or src_name == dst_name:
                 continue
-            if abs((td_i - td_o).days) <= 3 and abs(out_amt - in_amt) <= max(100.0, 0.03 * out_amt):
+            day_diff = (td_i - td_o).days
+            # CAMS settles same day (+/- 1d); KFintech STP settles 0..4 days after source redemption
+            if -1 <= day_diff <= 4 and abs(out_amt - in_amt) <= max(100.0, 0.03 * out_amt):
                 used_ins.add(j)
                 stp_pairs.setdefault((src_name, dst_name), []).append((td_i.isoformat(), in_amt))
                 break
-
-    # Fallback: even if only one leg (e.g. SWITCH_IN from an arbitrage/liquid scheme) is visible in CAS,
-    # surface recurring same-amount SWITCH_IN / STP_IN tranches into equity schemes
-    if not stp_pairs:
-        in_buckets: dict[tuple[str, float], list[str]] = {}
-        for _, td_i, dst_name, in_amt in recent_ins:
-            in_buckets.setdefault((dst_name, round(in_amt, -2)), []).append(td_i.isoformat())
-        for (dst_name, approx_amt), dts in in_buckets.items():
-            if len(dts) >= 2:
-                dts.sort()
-                stp_pairs[(f"{_amc_root(dst_name)} Source Pool", dst_name)] = [(d, approx_amt) for d in dts]
 
     active_stp_lines: list[str] = []
     for (src_name, dst_name), legs in sorted(stp_pairs.items()):
@@ -583,15 +594,35 @@ def build_mf_advisor_context(ctx: AppContext) -> str:
             active_stp_lines.append(
                 f"  - ACTIVE STP: {src_name} -> {dst_name} | {len(legs)} tranches in last 120d | Latest: Rs {last_amt:,.0f} on {last_dt} (ALREADY RUNNING — do not ask to initiate)"
             )
+    for src_name, sips in sorted(arb_sips.items()):
+        sips.sort(key=lambda x: x[0])
+        if len(sips) >= 2:
+            last_dt, last_amt = sips[-1]
+            active_stp_lines.append(
+                f"  - ACTIVE STAGING SIP: Fresh inflows into {src_name} | {len(sips)} installments in last 120d | Latest: Rs {last_amt:,.0f} on {last_dt}"
+            )
 
     if active_stp_lines:
-        lines.append("\n=== ACTIVE RUNNING STPs (DETECTED FROM RECENT CAS TRANSACTIONS) ===")
+        lines.append("\n=== ACTIVE RUNNING STPs & STAGING SIPs (DETECTED FROM RECENT CAS TRANSACTIONS) ===")
         lines.extend(active_stp_lines)
 
-    if amc_arb:
+    # Rebuild normalized AMC staging map using canonical first-word AMC key
+    norm_arb: dict[str, list[str]] = {}
+    norm_eq: dict[str, list[str]] = {}
+    for r in active_rows:
+        sname = str(r.get("scheme_name") or "")
+        bkt = str(r.get("bucket") or "")
+        mv_l = float(r.get("market_value") or 0) / 1e5
+        amc_disp = _amc_display(sname)
+        if bkt in ("Arbitrage", "Debt"):
+            norm_arb.setdefault(amc_disp, []).append(f"{sname} (Rs {mv_l:.2f} L)")
+        elif bkt in ("Large Cap", "Mid Cap", "Small Cap", "Flexi Cap", "Multi Cap", "Hybrid", "International", "Sectoral"):
+            norm_eq.setdefault(amc_disp, []).append(f"{sname} (Rs {mv_l:.2f} L)")
+
+    if norm_arb:
         lines.append("\n=== INTRA-AMC STP STAGING MAP (ARBITRAGE/DEBT -> EQUITY BY FUND HOUSE) ===")
-        for amc_name, arb_list in sorted(amc_arb.items()):
-            eq_targets = amc_eq.get(amc_name)
+        for amc_name, arb_list in sorted(norm_arb.items()):
+            eq_targets = norm_eq.get(amc_name)
             if eq_targets:
                 lines.append(
                     f"- {amc_name}: Source [{', '.join(arb_list)}] -> Active Same-AMC Equity Targets [{', '.join(eq_targets)}] (Valid STP staging pool — do NOT consolidate across AMCs)"
