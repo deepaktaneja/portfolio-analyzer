@@ -667,9 +667,24 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
     from performance.xirr import calculate_portfolio_snapshot, calculate_portfolio_xirr
 
     f = ctx.filters
-    txs = ctx.txs
-    st.markdown("#### Consolidated Portfolio (Equity + Mutual Funds)")
-    opts = _year_options(txs, mf_txs, f)
+    txs = ctx.txs if f.show_equity else []
+    active_mf_txs = mf_txs if f.show_mf else []
+
+    if f.asset_type == "Direct Equity":
+        sec_title = "#### Direct Equity Portfolio"
+        xirr_label = "Equity XIRR"
+        scope_desc = "Direct Equity cash flows"
+    elif f.asset_type == "Mutual Funds":
+        sec_title = "#### Mutual Funds Portfolio"
+        xirr_label = "Mutual Fund XIRR"
+        scope_desc = "Mutual Fund cash flows (period-end NAV)"
+    else:
+        sec_title = "#### Consolidated Portfolio (Equity + Mutual Funds)"
+        xirr_label = "Consolidated XIRR"
+        scope_desc = "equity + MF cash flows. MF value uses period-end NAV"
+
+    st.markdown(sec_title)
+    opts = _year_options(txs, active_mf_txs, f)
     if st.session_state.get("cons_period") not in opts:
         st.session_state["cons_period"] = "Since inception"
     sel = st.selectbox("Period", opts, key="cons_period")
@@ -677,7 +692,7 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
     valid = p_start is not None and p_end is not None and p_start <= p_end
 
     eq_val = eq_inv = 0.0
-    if txs and valid:
+    if f.show_equity and txs and valid:
         try:
             snap = calculate_portfolio_snapshot(txs, price_lookup=ctx.pl, as_of_date=p_end,
                                                  opening_positions=ctx.opening_positions)
@@ -685,27 +700,31 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
             eq_inv = float(snap.get("invested_capital") or 0)
         except Exception:  # noqa: BLE001, S110
             pass
+
     # ---- Period-aware MF value & invested (cost basis of held units) at p_end ----
     mf_flow_map: dict[str, float] = {}
-    for t in mf_txs or []:
-        d = str(t.get("trade_date") or "")[:10]
-        if not d or d > str(p_end)[:10]:
-            continue
-        side = str(t.get("side") or "").upper()
-        amt = abs(float(t.get("amount") or 0))
-        if side in _MF_IN:
-            mf_flow_map[d] = mf_flow_map.get(d, 0.0) - amt
-        elif side in _MF_OUT or side in _MF_DIV:
-            mf_flow_map[d] = mf_flow_map.get(d, 0.0) + amt
-    mf_inv_period = _mf_cost_basis_upto(mf_txs, p_end) if valid else float(mf.get("total_invested") or 0)
-    mf_val = _mf_value_at(mf_txs, nav_by_scheme, p_end) if valid else float(mf.get("total_value") or 0)
-    if valid:
-        mf_flow_map[str(p_end)[:10]] = mf_flow_map.get(str(p_end)[:10], 0.0) + mf_val
+    mf_inv_period = 0.0
+    mf_val = 0.0
+    if f.show_mf:
+        for t in active_mf_txs or []:
+            d = str(t.get("trade_date") or "")[:10]
+            if not d or d > str(p_end)[:10]:
+                continue
+            side = str(t.get("side") or "").upper()
+            amt = abs(float(t.get("amount") or 0))
+            if side in _MF_IN:
+                mf_flow_map[d] = mf_flow_map.get(d, 0.0) - amt
+            elif side in _MF_OUT or side in _MF_DIV:
+                mf_flow_map[d] = mf_flow_map.get(d, 0.0) + amt
+        mf_inv_period = _mf_cost_basis_upto(active_mf_txs, p_end) if valid else float(mf.get("total_invested") or 0)
+        mf_val = _mf_value_at(active_mf_txs, nav_by_scheme, p_end) if valid else float(mf.get("total_value") or 0)
+        if valid:
+            mf_flow_map[str(p_end)[:10]] = mf_flow_map.get(str(p_end)[:10], 0.0) + mf_val
     mf_flows = [(d, v) for d, v in sorted(mf_flow_map.items())]
 
     # ---- Equity cash flows for the period ----
     eflows = []
-    if txs and valid:
+    if f.show_equity and txs and valid:
         try:
             eres = calculate_portfolio_xirr(txs, actions=ctx.corporate_actions, dividends=ctx.dividend_flows,
                                             start_date=p_start, end_date=p_end, price_lookup=ctx.pl,
@@ -722,41 +741,80 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
     c1.metric("Total Portfolio Value", inr(total_val))
     c2.metric("Invested Capital", inr(total_inv))
     c3.metric("Total Gains", inr(total_val - total_inv))
-    c4.metric("Consolidated XIRR", fmt_pct(cons_xirr) if cons_xirr is not None else "N/A")
+    c4.metric(xirr_label, fmt_pct(cons_xirr) if cons_xirr is not None else "N/A")
     if valid:
-        st.caption(f"Consolidated values as of {str(p_end)[:10]} \u00b7 blended cash-flow-matched XIRR across "
-                   "equity + MF cash flows. MF value uses period-end NAV.")
+        st.caption(f"Values as of {str(p_end)[:10]} \u00b7 cash-flow-matched XIRR across {scope_desc}.")
 
-    if valid and (txs or mf_txs):
+    if valid and (txs or active_mf_txs):
         from datetime import date as _d
 
         import plotly.graph_objects as go
         s = p_start if isinstance(p_start, _d) else _d.fromisoformat(str(p_start)[:10])
         e = p_end if isinstance(p_end, _d) else _d.fromisoformat(str(p_end)[:10])
+
+        # When viewing "Since inception", start the chart at the first actual date of the active asset scope
+        # (e.g., avoid 2004-2024 empty zero padding on Direct Equity when MF started in 2004)
+        if sel == "Since inception":
+            active_dates: list[_d] = []
+            if f.show_equity:
+                for t in (txs or []):
+                    ds = str(t.get("trade_date") or t.get("settlement_date") or "")[:10]
+                    if ds:
+                        try:
+                            active_dates.append(_d.fromisoformat(ds))
+                        except ValueError:
+                            pass
+                for op in (getattr(ctx, "opening_positions", None) or []):
+                    ds = str((op.get("as_of_date") if isinstance(op, dict) else getattr(op, "as_of_date", "")) or "")[:10]
+                    if ds:
+                        try:
+                            active_dates.append(_d.fromisoformat(ds))
+                        except ValueError:
+                            pass
+            if f.show_mf:
+                for t in (active_mf_txs or []):
+                    ds = str(t.get("trade_date") or "")[:10]
+                    if ds:
+                        try:
+                            active_dates.append(_d.fromisoformat(ds))
+                        except ValueError:
+                            pass
+            if active_dates:
+                first_active = min(active_dates)
+                if first_active > s:
+                    s = first_active
         rows = []
         for y in range(s.year, e.year + 1):
             ys, ye = max(_d(y, 1, 1), s), min(_d(y, 12, 31), e)
             ev = 0.0
-            if txs:
+            eqflow = 0.0
+            if f.show_equity and txs:
                 try:
                     es = calculate_portfolio_snapshot(txs, price_lookup=ctx.pl, as_of_date=ye,
                                                       opening_positions=ctx.opening_positions)
                     ev = float(es.get("portfolio_value") or 0)
+                    if ev <= 0:
+                        ev = float(es.get("invested_capital") or 0)
                 except Exception:  # noqa: BLE001
-                    ev = 0.0
-            eqflow = 0.0
-            for t in (txs or []):
-                td = str(t.get("trade_date") or t.get("settlement_date") or "")[:10]
-                if not td or not (str(ys)[:10] <= td <= str(ye)[:10]):
-                    continue
-                amt = float(t.get("net_amount") or 0)
-                side = str(t.get("buy_sell") or "").upper()
-                if side in ("BUY", "OPENING", "OPEN", "OPENING_POSITION"):
-                    eqflow += amt
-                elif side == "SELL":
-                    eqflow -= amt
-            mv = _mf_value_at(mf_txs, nav_by_scheme, ye)
-            mfl = _mf_netflow(mf_txs, str(ys)[:10], str(ye)[:10])
+                    try:
+                        # Fallback without thread-bound DB lookup if SQLite thread error occurs
+                        es = calculate_portfolio_snapshot(txs, price_lookup=None, as_of_date=ye,
+                                                          opening_positions=ctx.opening_positions)
+                        ev = float(es.get("portfolio_value") or es.get("invested_capital") or 0)
+                    except Exception:  # noqa: BLE001
+                        ev = 0.0
+                for t in txs:
+                    td = str(t.get("trade_date") or t.get("settlement_date") or "")[:10]
+                    if not td or not (str(ys)[:10] <= td <= str(ye)[:10]):
+                        continue
+                    amt = float(t.get("net_amount") or 0)
+                    side = str(t.get("buy_sell") or "").upper()
+                    if side in ("BUY", "OPENING", "OPEN", "OPENING_POSITION"):
+                        eqflow += amt
+                    elif side == "SELL":
+                        eqflow -= amt
+            mv = _mf_value_at(active_mf_txs, nav_by_scheme, ye) if f.show_mf else 0.0
+            mfl = _mf_netflow(active_mf_txs, str(ys)[:10], str(ye)[:10]) if f.show_mf else 0.0
             r50 = r500 = None
             a50 = get_index_tri("NIFTY50TRI", str(ys)[:10], db_path=ctx.market_db_path)
             b50 = get_index_tri("NIFTY50TRI", str(ye)[:10], db_path=ctx.market_db_path)
@@ -787,6 +845,8 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
                 if bench is None:
                     if isinstance(v, (int, float)) and float(v) > 0:
                         bench = float(v)
+                    elif f > 0:
+                        bench = (f * (1.0 + float(rt))) if rt is not None else f
                     out.append(None if bench is None else round(bench, 2))
                     continue
                 bench = (bench + f) * (1.0 + float(rt)) if rt is not None else bench + f
@@ -798,11 +858,21 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
         has50 = any(v is not None for v in b50)
         has500 = any(v is not None for v in b500)
         fig = go.Figure()
-        fig.add_trace(go.Scatter(x=xs, y=pf_vals, mode="lines+markers", name="My portfolio"))
-        if has50:
-            fig.add_trace(go.Scatter(x=xs, y=b50, mode="lines+markers", name="Nifty 50 TRI (same cashflows)"))
+        fig.add_trace(go.Scatter(
+            x=xs, y=pf_vals, mode="lines+markers", name="My portfolio",
+            line=dict(color="#38bdf8", width=2.8), marker=dict(size=6)
+        ))
         if has500:
-            fig.add_trace(go.Scatter(x=xs, y=b500, mode="lines+markers", name="Nifty 500 TRI (same cashflows)"))
+            fig.add_trace(go.Scatter(
+                x=xs, y=b500, mode="lines+markers", name="Nifty 500 TRI (same cashflows)",
+                line=dict(color="#f97316", width=2.4), marker=dict(size=5)
+            ))
+        if has50:
+            fig.add_trace(go.Scatter(
+                x=xs, y=b50, mode="lines+markers", name="Nifty 50 TRI (same cashflows)",
+                line=dict(color="#22c55e", width=2.2, dash="dash"), marker=dict(size=5)
+            ))
+        fig.update_layout(hovermode="x unified")
         fig.update_layout(title="Portfolio value vs benchmarks (same cashflows invested)",
                           yaxis={"title": "Value (INR)"},
                           height=400, legend={"orientation": "h"},
