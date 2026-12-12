@@ -1573,12 +1573,12 @@ def _llm_available() -> bool:
 def _actual_lookthrough_exposure(
     rows: list[dict] | None, total_mf: float, lt: dict | None = None
 ) -> tuple[dict[str, float], dict[str, float]]:
-    """Decompose MF holdings into true look-through EXPOSURE_BUCKETS.
+    """Compute actual look-through exposure matching Section 1's exact pie chart.
 
-    - Large Cap, Mid Cap, Small Cap, International: 100% to that bucket.
-    - Debt and Arbitrage: 100% to Debt & Arbitrage.
-    - Hybrid: split into Large Cap (equity %) and Debt & Arbitrage (debt %)
-      using Section 1 look-through data when cached (fallback 65% / 35%).
+    Uses the per-fund look-through fields returned by ``_compute_lookthrough(ctx)``
+    (``large_cap_pct``, ``mid_cap_pct``, ``small_cap_pct``, ``international_pct``,
+    ``debt_pct``, ``arbitrage_pct``) so Section 1's pie chart and Section 2's
+    actuals are 100% identical.
     """
     lt_by_code: dict[str, dict] = {}
     for f in (lt or {}).get("funds") or []:
@@ -1587,54 +1587,93 @@ def _actual_lookthrough_exposure(
 
     exp_mv = {b: 0.0 for b in EXPOSURE_BUCKETS}
     for r in rows or []:
-        b = r.get("bucket")
         mv = float(r.get("market_value") or 0.0)
         if mv <= 0:
             continue
-        if b in ("Large Cap", "Mid Cap", "Small Cap", "International"):
-            exp_mv[b] += mv
-        elif b in ("Debt", "Arbitrage"):
-            exp_mv["Debt & Arbitrage"] += mv
-        elif b == "Hybrid":
-            f_lt = lt_by_code.get(str(r.get("scheme_code") or ""))
-            eq_pct = 0.65
-            if f_lt and f_lt.get("equity_pct") is not None:
-                raw_eq = float(f_lt["equity_pct"])
-                eq_pct = raw_eq / 100.0 if raw_eq > 1.0 else raw_eq
-                eq_pct = max(0.0, min(1.0, eq_pct))
-            exp_mv["Large Cap"] += mv * eq_pct
-            exp_mv["Debt & Arbitrage"] += mv * (1.0 - eq_pct)
+        code = str(r.get("scheme_code") or "")
+        f_lt = lt_by_code.get(code)
+        if f_lt:
+            alloc = _fund_allocation(f_lt)
+            exp_mv["Large Cap"] += mv * (alloc["Large Cap"] / 100.0)
+            exp_mv["Mid Cap"] += mv * (alloc["Mid Cap"] / 100.0)
+            exp_mv["Small Cap"] += mv * (alloc["Small Cap"] / 100.0)
+            exp_mv["International"] += mv * (alloc["International"] / 100.0)
+            exp_mv["Debt & Arbitrage"] += mv * ((alloc["Debt"] + alloc["Arbitrage"]) / 100.0)
+        else:
+            b = r.get("bucket")
+            if b in ("Large Cap", "Mid Cap", "Small Cap", "International"):
+                exp_mv[b] += mv
+            elif b in ("Debt", "Arbitrage"):
+                exp_mv["Debt & Arbitrage"] += mv
+            elif b == "Hybrid":
+                exp_mv["Large Cap"] += mv * 0.65
+                exp_mv["Debt & Arbitrage"] += mv * 0.35
 
     denom = sum(exp_mv.values()) or float(total_mf or 0.0)
     if denom > 0:
-        exp_pct = {b: round(exp_mv[b] / denom * 100.0, 1) for b in EXPOSURE_BUCKETS}
-        diff = round(100.0 - sum(exp_pct.values()), 1)
+        exp_pct = {b: round(exp_mv[b] / denom * 100.0, 2) for b in EXPOSURE_BUCKETS}
+        diff = round(100.0 - sum(exp_pct.values()), 2)
         if diff != 0.0:
             top_b = max(EXPOSURE_BUCKETS, key=lambda k: exp_mv[k])
-            exp_pct[top_b] = round(exp_pct[top_b] + diff, 1)
+            exp_pct[top_b] = round(exp_pct[top_b] + diff, 2)
     else:
         exp_pct = {b: 0.0 for b in EXPOSURE_BUCKETS}
     return exp_mv, exp_pct
 
 
 def _migrate_to_exposure_buckets(weights: dict[str, float]) -> dict[str, float]:
-    """Convert any 7-bucket or 5-bucket weight dict into normalized EXPOSURE_BUCKETS."""
+    """Convert any 7-bucket or 5-bucket overall portfolio weight dict into EXPOSURE_BUCKETS."""
     out = {b: float(weights.get(b, 0.0) or 0.0) for b in EXPOSURE_BUCKETS}
     if "Hybrid" in weights and float(weights.get("Hybrid") or 0.0) > 0:
         hyb = float(weights["Hybrid"])
         out["Large Cap"] += hyb * 0.65
         out["Debt & Arbitrage"] += hyb * 0.35
-    if "Debt" in weights or "Arbitrage" in weights:
-        if "Debt & Arbitrage" not in weights:
-            out["Debt & Arbitrage"] += float(weights.get("Debt", 0.0) or 0.0) + float(weights.get("Arbitrage", 0.0) or 0.0)
+    if ("Debt" in weights or "Arbitrage" in weights) and "Debt & Arbitrage" not in weights:
+        out["Debt & Arbitrage"] += float(weights.get("Debt", 0.0) or 0.0) + float(weights.get("Arbitrage", 0.0) or 0.0)
     total = sum(out.values())
     if total > 0:
-        out = {b: round(out[b] / total * 100.0, 1) for b in EXPOSURE_BUCKETS}
-        diff = round(100.0 - sum(out.values()), 1)
+        out = {b: round(out[b] / total * 100.0, 2) for b in EXPOSURE_BUCKETS}
+        diff = round(100.0 - sum(out.values()), 2)
         if diff != 0.0:
             top_b = max(EXPOSURE_BUCKETS, key=lambda k: out[k])
-            out[top_b] = round(out[top_b] + diff, 1)
+            out[top_b] = round(out[top_b] + diff, 2)
     return out
+
+
+def _overall_to_two_tier(overall_weights: dict[str, float]) -> tuple[float, dict[str, float]]:
+    """Decompose overall EXPOSURE_BUCKETS weights into (target_equity_pct, within_equity_100_pct)."""
+    eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
+    eq_total = sum(float(overall_weights.get(b, 0.0) or 0.0) for b in eq_buckets)
+    eq_total = round(max(0.0, min(100.0, eq_total)), 1)
+    if eq_total > 0:
+        within_eq = {
+            b: round(float(overall_weights.get(b, 0.0) or 0.0) / eq_total * 100.0, 1)
+            for b in eq_buckets
+        }
+        diff = round(100.0 - sum(within_eq.values()), 1)
+        if diff != 0.0:
+            top_b = max(eq_buckets, key=lambda k: within_eq[k])
+            within_eq[top_b] = round(within_eq[top_b] + diff, 1)
+    else:
+        within_eq = {"Large Cap": 50.0, "Mid Cap": 25.0, "Small Cap": 15.0, "International": 10.0}
+    return eq_total, within_eq
+
+
+def _two_tier_to_overall(target_eq_pct: float, within_eq_pct: dict[str, float]) -> dict[str, float]:
+    """Combine (target_equity_pct, within_equity_100_pct) into overall portfolio EXPOSURE_BUCKETS."""
+    eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
+    eq_f = max(0.0, min(100.0, float(target_eq_pct)))
+    debt_f = round(100.0 - eq_f, 2)
+    overall = {
+        b: round(eq_f * (float(within_eq_pct.get(b, 0.0) or 0.0) / 100.0), 2)
+        for b in eq_buckets
+    }
+    overall["Debt & Arbitrage"] = debt_f
+    diff = round(100.0 - sum(overall.values()), 2)
+    if diff != 0.0:
+        top_b = max(EXPOSURE_BUCKETS, key=lambda k: overall[k])
+        overall[top_b] = round(overall[top_b] + diff, 2)
+    return overall
 
 
 def _exposure_to_fund_buckets(
@@ -1643,21 +1682,18 @@ def _exposure_to_fund_buckets(
     """Map 5 exposure targets back into the 7 BUCKETS expected by Tab 4 rebalancing."""
     fund_w = {b: 0.0 for b in BUCKETS}
     for b in ("Large Cap", "Mid Cap", "Small Cap", "International"):
-        fund_w[b] = round(float(exp_weights.get(b, 0.0) or 0.0), 1)
+        fund_w[b] = round(float(exp_weights.get(b, 0.0) or 0.0), 2)
     da_target = float(exp_weights.get("Debt & Arbitrage", 0.0) or 0.0)
     cur_debt = float(cur_fund_bucket_mv.get("Debt", 0.0) or 0.0)
     cur_arb = float(cur_fund_bucket_mv.get("Arbitrage", 0.0) or 0.0)
-    if cur_debt + cur_arb > 0:
-        debt_share = cur_debt / (cur_debt + cur_arb)
-    else:
-        debt_share = 0.5
-    fund_w["Debt"] = round(da_target * debt_share, 1)
-    fund_w["Arbitrage"] = round(da_target * (1.0 - debt_share), 1)
+    debt_share = (cur_debt / (cur_debt + cur_arb)) if (cur_debt + cur_arb) > 0 else 0.5
+    fund_w["Debt"] = round(da_target * debt_share, 2)
+    fund_w["Arbitrage"] = round(da_target * (1.0 - debt_share), 2)
     fund_w["Hybrid"] = 0.0
-    diff = round(100.0 - sum(fund_w.values()), 1)
+    diff = round(100.0 - sum(fund_w.values()), 2)
     if diff != 0.0:
         top_b = max(BUCKETS, key=lambda k: fund_w[k])
-        fund_w[top_b] = round(fund_w[top_b] + diff, 1)
+        fund_w[top_b] = round(fund_w[top_b] + diff, 2)
     return fund_w
 
 
@@ -1682,11 +1718,11 @@ def _rule_based_target_allocation_with_liquidity(
         shift = min(liq_pct, max(0.0, eq_sum - 10.0))
         if shift > 0 and eq_sum > 0:
             for b in eq_buckets:
-                out[b] = round(out[b] - shift * (out[b] / eq_sum), 1)
-            out["Debt & Arbitrage"] = round(out["Debt & Arbitrage"] + shift, 1)
-            diff = round(100.0 - sum(out.values()), 1)
+                out[b] = round(out[b] - shift * (out[b] / eq_sum), 2)
+            out["Debt & Arbitrage"] = round(out["Debt & Arbitrage"] + shift, 2)
+            diff = round(100.0 - sum(out.values()), 2)
             if diff != 0.0:
-                out["Debt & Arbitrage"] = round(out["Debt & Arbitrage"] + diff, 1)
+                out["Debt & Arbitrage"] = round(out["Debt & Arbitrage"] + diff, 2)
     return out
 
 
@@ -1704,42 +1740,48 @@ def _ai_recommend_allocation(
     total_mf: float = 0.0,
     family_plan: dict[str, float] | None = None,
 ) -> tuple[dict[str, float], str, dict[str, str], bool]:
-    """Review Existing MF Allocation Plan vs. Actual Look-Through Exposure and suggest updates."""
+    """Review Existing Two-Tier MF Allocation Plan vs. Actual Look-Through Exposure."""
     alloc = _rule_based_target_allocation_with_liquidity(
         age, risk, horizon, target_return, liquidity_buffer_lakh=liquidity_buffer_lakh, total_mf=total_mf
     )
-    eq_sug = round(sum(alloc[b] for b in ("Large Cap", "Mid Cap", "Small Cap", "International")), 1)
-    debt_sug = round(alloc["Debt & Arbitrage"], 1)
+    eq_sug, within_eq_sug = _overall_to_two_tier(alloc)
+    debt_sug = round(100.0 - eq_sug, 1)
     rationale = (
         f"For a {age}-year-old {risk.lower()} investor over a {horizon}-year horizon "
         f"(liquidity buffer ₹{liquidity_buffer_lakh:.1f}L), the rule-based glide path sets "
-        f"{eq_sug:.1f}% Equity ({alloc['Large Cap']}% Large, {alloc['Mid Cap']}% Mid, "
-        f"{alloc['Small Cap']}% Small, {alloc['International']}% International) and "
-        f"{debt_sug:.1f}% Debt & Arbitrage."
+        f"{eq_sug:.1f}% Equity : {debt_sug:.1f}% Debt & Arbitrage, with the Equity sleeve split "
+        f"{within_eq_sug['Large Cap']:.1f}% Large, {within_eq_sug['Mid Cap']:.1f}% Mid, "
+        f"{within_eq_sug['Small Cap']:.1f}% Small, and {within_eq_sug['International']:.1f}% International."
     )
     critique = ""
     if existing_plan:
-        eq_plan = round(sum(existing_plan.get(b, 0.0) for b in ("Large Cap", "Mid Cap", "Small Cap", "International")), 1)
-        debt_plan = round(existing_plan.get("Debt & Arbitrage", 0.0), 1)
+        eq_plan, within_eq_plan = _overall_to_two_tier(existing_plan)
+        debt_plan = round(100.0 - eq_plan, 1)
         critique = (
-            f"Your existing MF policy targets {eq_plan:.1f}% Equity : {debt_plan:.1f}% Debt & Arbitrage, "
-            f"compared to the rule-based benchmark of {eq_sug:.1f}% : {debt_sug:.1f}% for your profile."
+            f"Your existing MF policy targets {eq_plan:.1f}% Equity : {debt_plan:.1f}% Debt & Arbitrage "
+            f"(Within-Equity: {within_eq_plan['Large Cap']:.1f}% Large / {within_eq_plan['Mid Cap']:.1f}% Mid / "
+            f"{within_eq_plan['Small Cap']:.1f}% Small / {within_eq_plan['International']:.1f}% Intl), "
+            f"compared to the rule-based benchmark of {eq_sug:.1f}% : {debt_sug:.1f}%."
         )
     used_llm = False
     if _llm_available():
         try:
             person_label = getattr(ctx.filters, "person_name", None) or "All people (Family)"
             family_ctx = f" Overall Family Policy: {family_plan}." if family_plan else ""
+            eq_plan_v, within_eq_plan_v = _overall_to_two_tier(existing_plan) if existing_plan else (0.0, {})
+            eq_act_v, within_eq_act_v = _overall_to_two_tier(actual_pct) if actual_pct else (0.0, {})
             question = (
-                f"You are reviewing a Mutual Fund allocation policy for {person_label} "
-                f"(MF corpus ₹{total_mf:,.0f}; direct equity excluded and managed separately). "
+                f"You are reviewing a two-tier Mutual Fund allocation policy for {person_label} "
+                f"(MF corpus ₹{total_mf:,.0f}; direct equity excluded). "
                 f"Investor profile: Age {age}, Risk {risk}, Horizon {horizon}y, Target Return {target_return}% p.a., "
                 f"Liquidity buffer ₹{liquidity_buffer_lakh:.1f}L. Notes: {goals_notes or 'None'}. "
-                f"Actual Look-Through Exposure (%): {actual_pct}. "
-                f"Existing Allocation Plan (%): {existing_plan}. Drift (Plan - Actual pp): {drift_pct}.{family_ctx} "
-                f"Baseline glide-path benchmark (%): {alloc}. "
-                "Provide a concise 3-4 sentence critique evaluating the Existing Plan's Equity:Debt ratio and "
-                "market-cap/international split, and explain what adjustments (if any) are warranted."
+                f"Actual Look-Through: {eq_act_v:.1f}% Equity : {100.0 - eq_act_v:.1f}% Debt, "
+                f"Within-Equity (100%): {within_eq_act_v}. "
+                f"Existing Plan: {eq_plan_v:.1f}% Equity : {100.0 - eq_plan_v:.1f}% Debt, "
+                f"Within-Equity (100%): {within_eq_plan_v}. Overall Drift (Plan - Actual pp): {drift_pct}.{family_ctx} "
+                f"Baseline glide-path benchmark (overall %): {alloc}. "
+                "Provide a concise 3-4 sentence critique evaluating both the Equity:Debt ratio and the "
+                "Within-Equity cap/international split (out of 100% equity), and note any warranted adjustments."
             )
             resp = copilot_answer(question, app_ctx=ctx)
             md = getattr(resp, "answer_markdown", None) or ""
@@ -1752,10 +1794,10 @@ def _ai_recommend_allocation(
 
 
 def _render_section2_ai_target(ctx: AppContext) -> None:
-    """Section 2: 3-stage Mutual Fund look-through target allocation advisory workflow."""
+    """Section 2: Two-Tier Mutual Fund Look-Through Target Allocation & AI Review."""
     ui.section(
         "2 · 3-Stage Advisory Target Allocation (Mutual Funds)",
-        "Plan true Equity : Debt & Market-Cap exposure across Family or Individual PANs (Direct Equity excluded).",
+        "Step A: Set Equity vs. Debt & Arbitrage (100%). Step B: Split Equity across Caps & International (100%).",
     )
 
     rows, _nav, _gains, _total_cost, total_mf, _mf_txs = _scheme_rows(ctx)
@@ -1766,6 +1808,8 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     person_scope = getattr(ctx.filters, "person_name", None) or "All people"
     lt = _compute_lookthrough(ctx)
     actual_exp_mv, actual_exp_pct = _actual_lookthrough_exposure(rows, total_mf, lt)
+    actual_eq_pct, actual_within_eq = _overall_to_two_tier(actual_exp_pct)
+    actual_debt_pct = round(100.0 - actual_eq_pct, 1)
 
     cur_fund_bucket_mv = {b: 0.0 for b in BUCKETS}
     for r in rows:
@@ -1791,99 +1835,133 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         family_weights, _ = _parse_saved(load_allocation_plan("All people"))
 
     # ===================================================================
-    # STAGE 1: Existing Allocation Plan (True Equity : Debt & Cap Split)
+    # STAGE 1: Two-Tier Existing Allocation Plan
     # ===================================================================
-    st.markdown("##### Stage 1: Existing Allocation Plan (Equity : Debt & Cap Split)")
+    st.markdown("##### Stage 1: Existing Allocation Plan (Two-Tier: Equity:Debt + Within-Equity = 100%)")
     if saved_weights:
         suffix = f" (updated {saved_updated_at})" if saved_updated_at else ""
         st.success(f"Loaded saved MF exposure plan for **{person_scope}**{suffix}.")
-        base_plan = {b: float(saved_weights.get(b, 0.0)) for b in EXPOSURE_BUCKETS}
+        base_overall = {b: float(saved_weights.get(b, 0.0)) for b in EXPOSURE_BUCKETS}
     else:
-        st.info(f"No saved MF exposure plan for **{person_scope}** — pre-populated from look-through actuals.")
-        base_plan = {b: float(actual_exp_pct.get(b, 0.0)) for b in EXPOSURE_BUCKETS}
+        st.info(f"No saved MF exposure plan for **{person_scope}** — pre-populated from Section 1 look-through actuals.")
+        base_overall = {b: float(actual_exp_pct.get(b, 0.0)) for b in EXPOSURE_BUCKETS}
 
     if person_scope != "All people" and family_weights:
-        fam_eq = round(sum(family_weights.get(b, 0.0) for b in ("Large Cap", "Mid Cap", "Small Cap", "International")), 1)
-        fam_debt = round(family_weights.get("Debt & Arbitrage", 0.0), 1)
+        fam_eq, fam_within = _overall_to_two_tier(family_weights)
+        fam_debt = round(100.0 - fam_eq, 1)
         st.caption(
-            f"Overall Family (`All people`) saved policy: **{fam_eq:.1f}% Equity : {fam_debt:.1f}% Debt & Arbitrage** "
-            f"(Large {family_weights.get('Large Cap', 0):.0f}%, Mid {family_weights.get('Mid Cap', 0):.0f}%, "
-            f"Small {family_weights.get('Small Cap', 0):.0f}%, Intl {family_weights.get('International', 0):.0f}%)."
+            f"Overall Family (`All people`) policy: **{fam_eq:.1f}% Equity : {fam_debt:.1f}% Debt & Arbitrage** "
+            f"| Within-Equity (100%): Large {fam_within['Large Cap']:.0f}%, Mid {fam_within['Mid Cap']:.0f}%, "
+            f"Small {fam_within['Small Cap']:.0f}%, Intl {fam_within['International']:.0f}%."
         )
 
+    base_eq_pct, base_within_eq = _overall_to_two_tier(base_overall)
     slug = re.sub(r"[^a-z0-9]+", "_", person_scope.lower()).strip("_") or "all"
-    cols_p = st.columns(len(EXPOSURE_BUCKETS))
-    existing_plan_pct: dict[str, float] = {}
-    for idx, b in enumerate(EXPOSURE_BUCKETS):
-        with cols_p[idx]:
-            existing_plan_pct[b] = float(
+
+    # Tier 1: Equity vs Debt & Arbitrage (Total = 100%)
+    st.markdown("**Step A — Asset Class Split (Total = 100.0%)**")
+    t1_c1, t1_c2, t1_c3, t1_c4 = st.columns(4)
+    with t1_c1:
+        planned_eq_pct = float(
+            st.number_input(
+                "Target Equity (%)",
+                min_value=0.0,
+                max_value=100.0,
+                value=float(base_eq_pct),
+                step=1.0,
+                key=f"mf_tier1_eq_{slug}",
+            )
+        )
+    planned_debt_pct = round(100.0 - planned_eq_pct, 1)
+    with t1_c2:
+        st.metric("Target Debt & Arbitrage (%)", f"{planned_debt_pct:.1f}%")
+    with t1_c3:
+        st.metric("Actual Look-Through Eq : Debt", f"{actual_eq_pct:.1f}% : {actual_debt_pct:.1f}%")
+    with t1_c4:
+        st.metric("MF Corpus (Scope)", _fmt_inr_l_cr(total_mf))
+
+    # Tier 2: Within-Equity Cap & International Split (Equity Sleeve = 100%)
+    st.markdown("**Step B — Within-Equity Allocation (Equity Sleeve = 100.0%)**")
+    eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
+    cols_eq = st.columns(4)
+    planned_within_eq: dict[str, float] = {}
+    for idx, b in enumerate(eq_buckets):
+        with cols_eq[idx]:
+            planned_within_eq[b] = float(
                 st.number_input(
-                    f"{b} (%)",
+                    f"{b} (% of Equity)",
                     min_value=0.0,
                     max_value=100.0,
-                    value=float(base_plan.get(b, 0.0)),
+                    value=float(base_within_eq.get(b, 0.0)),
                     step=1.0,
-                    key=f"mf_exp_plan_{slug}_{b}",
+                    key=f"mf_tier2_eq_{slug}_{b}",
                 )
             )
+            eff_pct = round(planned_eq_pct * planned_within_eq[b] / 100.0, 2)
+            st.caption(f"Overall portfolio: **{eff_pct:.2f}%** (Actual within-Eq: {actual_within_eq[b]:.1f}%)")
 
-    plan_pct_sum = round(sum(existing_plan_pct.values()), 1)
-    planned_eq = round(sum(existing_plan_pct[b] for b in ("Large Cap", "Mid Cap", "Small Cap", "International")), 1)
-    planned_debt = round(existing_plan_pct["Debt & Arbitrage"], 1)
-    actual_eq = round(sum(actual_exp_pct[b] for b in ("Large Cap", "Mid Cap", "Small Cap", "International")), 1)
-    actual_debt = round(actual_exp_pct["Debt & Arbitrage"], 1)
+    within_eq_sum = round(sum(planned_within_eq.values()), 1)
+    is_valid_plan = (within_eq_sum == 100.0)
+    existing_plan_pct = _two_tier_to_overall(planned_eq_pct, planned_within_eq)
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Planned Equity : Debt", f"{planned_eq:.1f}% : {planned_debt:.1f}%")
-    m2.metric("Actual Look-Through Eq : Debt", f"{actual_eq:.1f}% : {actual_debt:.1f}%")
-    m3.metric("MF Corpus (Scope)", _fmt_inr_l_cr(total_mf))
-    m4.metric("Plan Total %", f"{plan_pct_sum:.1f}%", delta="Valid" if plan_pct_sum == 100.0 else f"{plan_pct_sum - 100.0:+.1f}%")
-
-    c_save, c_use, c_note = st.columns([0.3, 0.35, 0.35])
+    c_val, c_save, c_use = st.columns([0.34, 0.33, 0.33])
+    with c_val:
+        st.metric(
+            "Within-Equity Total %",
+            f"{within_eq_sum:.1f}%",
+            delta="Valid (100% of Equity)" if is_valid_plan else f"{within_eq_sum - 100.0:+.1f}% vs 100%",
+        )
     with c_save:
+        st.markdown("")
         if st.button("Save Existing Plan", key="save_existing_plan_btn", use_container_width=True):
-            if plan_pct_sum != 100.0:
-                st.warning(f"Plan weights sum to {plan_pct_sum}%. Adjust them to 100.0% before saving.")
+            if not is_valid_plan:
+                st.warning(f"Within-Equity splits sum to {within_eq_sum}%. Adjust them to 100.0% before saving.")
             else:
                 try:
                     save_allocation_plan(person_scope, existing_plan_pct, datetime.now(UTC).isoformat())
                 except TypeError:
                     save_allocation_plan(person_scope, existing_plan_pct)
-                st.success(f"Saved MF exposure plan for {person_scope}!")
+                st.success(f"Saved MF two-tier exposure plan for {person_scope}!")
                 st.rerun()
     with c_use:
+        st.markdown("")
         if st.button(
             "Use Existing Plan for Rebalancing",
             key="use_existing_plan_btn",
             use_container_width=True,
-            help="Maps your 5 exposure targets into Tab 4 Tax-Aware Rebalancing.",
+            help="Maps your two-tier exposure targets into Tab 4 Tax-Aware Rebalancing.",
         ):
-            if plan_pct_sum != 100.0:
-                st.warning(f"Plan weights sum to {plan_pct_sum}%. Adjust them to 100.0% first.")
+            if not is_valid_plan:
+                st.warning(f"Within-Equity splits sum to {within_eq_sum}%. Adjust them to 100.0% first.")
             else:
                 st.session_state["mf_target_allocation"] = _exposure_to_fund_buckets(
                     existing_plan_pct, cur_fund_bucket_mv
                 )
                 st.session_state["mf_target_exposure_plan"] = dict(existing_plan_pct)
                 st.success("Existing plan mapped and set as active target for Tab 4 Rebalancing!")
-    with c_note:
-        st.caption("Hybrid MFs are decomposed via Section 1 look-through (default 65% Large Cap / 35% Debt & Arbitrage).")
 
+    # Drift Table (showing both Overall % and Within-Equity % for clarity)
     drift_rows = []
     for b in EXPOSURE_BUCKETS:
         actual_amt = actual_exp_mv[b]
+        act_p = actual_exp_pct[b]
         plan_p = existing_plan_pct.get(b, 0.0)
         plan_amt = total_mf * plan_p / 100.0 if total_mf else 0.0
+        if b in eq_buckets:
+            within_str = f"{actual_within_eq[b]:.1f}% → {planned_within_eq[b]:.1f}%"
+        else:
+            within_str = "— (Debt Sleeve)"
         drift_rows.append({
             "Exposure Bucket": b,
+            "Within-Equity (Act → Plan)": within_str,
             "Actual ₹": round(actual_amt, 0),
-            "Actual %": actual_exp_pct[b],
-            "Existing Plan %": plan_p,
+            "Actual Overall %": round(act_p, 1),
+            "Plan Overall %": round(plan_p, 1),
             "Plan Target ₹": round(plan_amt, 0),
-            "Drift %": round(plan_p - actual_exp_pct[b], 1),
+            "Drift %": round(plan_p - act_p, 1),
             "Drift ₹": round(plan_amt - actual_amt, 0),
         })
-    st.markdown("###### Current Look-Through Actual vs. Existing Plan Drift")
+    st.markdown("###### Current Look-Through Actual (Matches Section 1 Pie) vs. Existing Plan Drift")
     ui.safe_dataframe(pd.DataFrame(drift_rows), empty_message="No exposure data.")
 
     # ===================================================================
@@ -1936,7 +2014,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     st.markdown("##### Stage 3: AI Review of Existing Plan vs. Actual Exposure")
     if st.button("Ask AI to Review Existing Plan & Suggest Updates", key="get_ai_rec_btn",
                  type="primary", use_container_width=True):
-        existing_plan_weights = dict(existing_plan_pct) if plan_pct_sum == 100.0 else None
+        existing_plan_weights = dict(existing_plan_pct) if is_valid_plan else None
         suggested_exp, rationale, critique_dict, used_llm = _ai_recommend_allocation(
             int(age),
             risk,
@@ -1980,22 +2058,31 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         f"Method: {'LLM (copilot backend)' if st.session_state.get('mf_target_used_llm') else 'Deterministic rule-based glide path'}"
     )
 
+    sug_eq, sug_within_eq = _overall_to_two_tier(suggested_exp)
+    plan_eq, plan_within_eq = _overall_to_two_tier(plan_pct)
+    act_eq, act_within_eq = _overall_to_two_tier(actual_pct)
+
     comparison_rows = []
     for b in EXPOSURE_BUCKETS:
         actual_p = float(actual_pct.get(b, 0.0))
         plan_p = float(plan_pct.get(b, 0.0))
         suggested_p = float(suggested_exp.get(b, 0.0))
         suggested_amt = total_mf * suggested_p / 100.0 if total_mf else 0.0
+        if b in eq_buckets:
+            within_cmp = f"{act_within_eq[b]:.1f}% / {plan_within_eq[b]:.1f}% / {sug_within_eq[b]:.1f}%"
+        else:
+            within_cmp = "— (Debt Sleeve)"
         comparison_rows.append({
             "Exposure Bucket": b,
-            "Actual %": round(actual_p, 1),
-            "Existing Plan %": round(plan_p, 1),
-            "AI Suggested %": round(suggested_p, 1),
+            "Within-Eq (Act/Plan/AI)": within_cmp,
+            "Actual Overall %": round(actual_p, 1),
+            "Plan Overall %": round(plan_p, 1),
+            "AI Overall %": round(suggested_p, 1),
             "AI Suggested ₹": round(suggested_amt, 0),
             "Change vs. Plan %": round(suggested_p - plan_p, 1),
             "Drift vs. Actual %": round(suggested_p - actual_p, 1),
         })
-    st.markdown("###### 3-Way Comparison: Actual % vs. Existing Plan % vs. AI Suggested %")
+    st.markdown("###### 3-Way Comparison: Actual vs. Existing Plan vs. AI Suggested")
     ui.safe_dataframe(pd.DataFrame(comparison_rows), empty_message="No exposure data.")
 
     b1, b2 = st.columns(2)
