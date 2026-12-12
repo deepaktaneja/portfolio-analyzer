@@ -1575,11 +1575,37 @@ def _actual_lookthrough_exposure(
 ) -> tuple[dict[str, float], dict[str, float]]:
     """Compute actual look-through exposure matching Section 1's exact pie chart.
 
-    Uses the per-fund look-through fields returned by ``_compute_lookthrough(ctx)``
-    (``large_cap_pct``, ``mid_cap_pct``, ``small_cap_pct``, ``international_pct``,
-    ``debt_pct``, ``arbitrage_pct``) so Section 1's pie chart and Section 2's
-    actuals are 100% identical.
+    Reads ``lt["total"]`` via ``_lookthrough_alloc_from_total`` (the exact dict used
+    by Section 1's look-through pie chart), falling back to per-fund ``_fund_allocation``
+    or bucket rules when ``lt`` is absent.
     """
+    denom = float(total_mf or 0.0) or sum(float(r.get("market_value") or 0.0) for r in (rows or []))
+    tot_alloc = _lookthrough_alloc_from_total((lt or {}).get("total"))
+    if tot_alloc and denom > 0:
+        lc_p = float(tot_alloc.get("large_cap", tot_alloc.get("Large Cap", 0.0)) or 0.0)
+        mc_p = float(tot_alloc.get("mid_cap", tot_alloc.get("Mid Cap", 0.0)) or 0.0)
+        sc_p = float(tot_alloc.get("small_cap", tot_alloc.get("Small Cap", 0.0)) or 0.0)
+        intl_p = float(tot_alloc.get("international", tot_alloc.get("International", 0.0)) or 0.0)
+        da_p = float(tot_alloc.get("debt", tot_alloc.get("Debt", 0.0)) or 0.0) + float(
+            tot_alloc.get("arbitrage", tot_alloc.get("Arbitrage", 0.0)) or 0.0
+        )
+        raw_pct = {
+            "Large Cap": lc_p,
+            "Mid Cap": mc_p,
+            "Small Cap": sc_p,
+            "International": intl_p,
+            "Debt & Arbitrage": da_p,
+        }
+        s = sum(raw_pct.values())
+        if s > 0:
+            exp_pct = {b: round(raw_pct[b] / s * 100.0, 2) for b in EXPOSURE_BUCKETS}
+            diff = round(100.0 - sum(exp_pct.values()), 2)
+            if diff != 0.0:
+                top_b = max(EXPOSURE_BUCKETS, key=lambda k: exp_pct[k])
+                exp_pct[top_b] = round(exp_pct[top_b] + diff, 2)
+            exp_mv = {b: round(denom * exp_pct[b] / 100.0, 2) for b in EXPOSURE_BUCKETS}
+            return exp_mv, exp_pct
+
     lt_by_code: dict[str, dict] = {}
     for f in (lt or {}).get("funds") or []:
         if f.get("scheme_code"):
@@ -1594,11 +1620,17 @@ def _actual_lookthrough_exposure(
         f_lt = lt_by_code.get(code)
         if f_lt:
             alloc = _fund_allocation(f_lt)
-            exp_mv["Large Cap"] += mv * (alloc["Large Cap"] / 100.0)
-            exp_mv["Mid Cap"] += mv * (alloc["Mid Cap"] / 100.0)
-            exp_mv["Small Cap"] += mv * (alloc["Small Cap"] / 100.0)
-            exp_mv["International"] += mv * (alloc["International"] / 100.0)
-            exp_mv["Debt & Arbitrage"] += mv * ((alloc["Debt"] + alloc["Arbitrage"]) / 100.0)
+            lc = float(alloc.get("large_cap", alloc.get("Large Cap", 0.0)) or 0.0)
+            mc = float(alloc.get("mid_cap", alloc.get("Mid Cap", 0.0)) or 0.0)
+            sc = float(alloc.get("small_cap", alloc.get("Small Cap", 0.0)) or 0.0)
+            intl = float(alloc.get("international", alloc.get("International", 0.0)) or 0.0)
+            dbt = float(alloc.get("debt", alloc.get("Debt", 0.0)) or 0.0)
+            arb = float(alloc.get("arbitrage", alloc.get("Arbitrage", 0.0)) or 0.0)
+            exp_mv["Large Cap"] += mv * (lc / 100.0)
+            exp_mv["Mid Cap"] += mv * (mc / 100.0)
+            exp_mv["Small Cap"] += mv * (sc / 100.0)
+            exp_mv["International"] += mv * (intl / 100.0)
+            exp_mv["Debt & Arbitrage"] += mv * ((dbt + arb) / 100.0)
         else:
             b = r.get("bucket")
             if b in ("Large Cap", "Mid Cap", "Small Cap", "International"):
@@ -1609,9 +1641,9 @@ def _actual_lookthrough_exposure(
                 exp_mv["Large Cap"] += mv * 0.65
                 exp_mv["Debt & Arbitrage"] += mv * 0.35
 
-    denom = sum(exp_mv.values()) or float(total_mf or 0.0)
-    if denom > 0:
-        exp_pct = {b: round(exp_mv[b] / denom * 100.0, 2) for b in EXPOSURE_BUCKETS}
+    total_mv = sum(exp_mv.values()) or denom
+    if total_mv > 0:
+        exp_pct = {b: round(exp_mv[b] / total_mv * 100.0, 2) for b in EXPOSURE_BUCKETS}
         diff = round(100.0 - sum(exp_pct.values()), 2)
         if diff != 0.0:
             top_b = max(EXPOSURE_BUCKETS, key=lambda k: exp_mv[k])
