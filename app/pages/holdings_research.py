@@ -147,6 +147,80 @@ def save_bucket_override(scheme_code: str, bucket: str, source: str = "manual") 
         pass
 
 
+
+def _allocation_plan_table(conn) -> None:
+    conn.execute(
+        sql_text(
+            """
+            CREATE TABLE IF NOT EXISTS mf_allocation_plan (
+                person_scope TEXT PRIMARY KEY,
+                weights_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+    )
+
+
+def load_allocation_plan(person_scope: str) -> dict | None:
+    """Return saved allocation plan metadata/weights for ``person_scope``, or None."""
+    try:
+        engine = get_mf_analytics_engine()
+        with engine.begin() as conn:
+            _allocation_plan_table(conn)
+            row = conn.execute(
+                sql_text(
+                    "SELECT weights_json, updated_at FROM mf_allocation_plan "
+                    "WHERE person_scope = :scope"
+                ),
+                {"scope": str(person_scope or "All people")},
+            ).fetchone()
+        if not row:
+            return None
+        return {"weights_json": row[0], "updated_at": row[1]}
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def save_allocation_plan(
+    person_scope: str, weights: dict[str, float], updated_at: str | None = None
+) -> None:
+    """Persist (upsert) target allocation plan weights for ``person_scope``."""
+    try:
+        engine = get_mf_analytics_engine()
+        ts = updated_at or datetime.now(UTC).isoformat()
+        with engine.begin() as conn:
+            _allocation_plan_table(conn)
+            conn.execute(
+                sql_text(
+                    "INSERT INTO mf_allocation_plan (person_scope, weights_json, updated_at) "
+                    "VALUES (:scope, :weights, :updated_at) "
+                    "ON CONFLICT(person_scope) DO UPDATE SET "
+                    "weights_json=excluded.weights_json, updated_at=excluded.updated_at"
+                ),
+                {
+                    "scope": str(person_scope or "All people"),
+                    "weights": json.dumps({str(k): float(v) for k, v in weights.items()}),
+                    "updated_at": ts,
+                },
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def delete_allocation_plan(person_scope: str) -> None:
+    """Remove saved allocation plan for ``person_scope``."""
+    try:
+        engine = get_mf_analytics_engine()
+        with engine.begin() as conn:
+            _allocation_plan_table(conn)
+            conn.execute(
+                sql_text("DELETE FROM mf_allocation_plan WHERE person_scope = :scope"),
+                {"scope": str(person_scope or "All people")},
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
 def delete_bucket_override(scheme_code: str) -> None:
     try:
         engine = get_mf_analytics_engine()
