@@ -359,14 +359,13 @@ def load_valuation_holdings(folder: str = "data/mf",
     from mf.importers import parse_current_valuation, resolve_kfintech_amfi
 
     p = Path(folder)
-    val_dir = p / "valuation"
-    if not val_dir.exists():
+    if not p.exists():
         return {}
 
     candidates = []
     for pat in ("CurrentValuation*.xls", "CurrentValuation*.xlsx",
                 "CurrentValuation*.csv"):
-        candidates.extend(sorted(val_dir.glob(pat)))
+        candidates.extend(sorted(p.rglob(pat)))
     if not candidates:
         return {}
     val_path = str(candidates[0])
@@ -421,17 +420,22 @@ def load_valuation_holdings(folder: str = "data/mf",
         cost = float(r.get("cost_value") or 0)
         if mv <= 0 and nav and units > 0:
             mv = units * nav
-        out[code] = {
-            "scheme_code": code,
-            "scheme_name": r.get("scheme_name") or "",
-            "folio": r.get("folio") or "",
-            "amc": r.get("amc") or "",
-            "units": units,
-            "nav": nav,
-            "market_value": mv,
-            "cost_value": cost,
-            "nav_date": r.get("nav_date") or "",
-        }
+        if code in out and out[code]["scheme_name"] == (r.get("scheme_name") or ""):
+            out[code]["units"] += units
+            out[code]["market_value"] += mv
+            out[code]["cost_value"] += cost
+        elif code not in out or units > out[code]["units"]:
+            out[code] = {
+                "scheme_code": code,
+                "scheme_name": r.get("scheme_name") or "",
+                "folio": r.get("folio") or "",
+                "amc": r.get("amc") or "",
+                "units": units,
+                "nav": nav,
+                "market_value": mv,
+                "cost_value": cost,
+                "nav_date": r.get("nav_date") or "",
+            }
     return out
 
 

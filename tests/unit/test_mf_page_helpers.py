@@ -50,7 +50,7 @@ def test_classify_bucket_metadata_keywords():
 def test_classify_bucket_hybrid_keywords_map_to_hybrid_bucket():
     assert classify_bucket(None, None, "HDFC Balanced Advantage Fund", {}) == ("Hybrid", "metadata")
     assert classify_bucket(None, None, "Multi Asset Fund", {}) == ("Hybrid", "metadata")
-    assert classify_bucket(None, None, "Arbitrage Fund", {}) == ("Debt", "metadata")
+    assert classify_bucket(None, None, "Arbitrage Fund", {}) == ("Arbitrage", "metadata")
     assert classify_bucket(None, None, "Equity Savings Fund", {}) == ("Hybrid", "metadata")
 
 

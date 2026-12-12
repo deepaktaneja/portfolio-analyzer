@@ -1222,7 +1222,7 @@ def _master_holdings_rows(rows: list[dict] | None, total_cost: float,
     )
     for r in sorted_rows:
         code = r.get("scheme_code")
-        is_exited = float(r.get("units") or 0) <= 0.01
+        is_exited = (r.get("units") is not None) and (float(r.get("units") or 0) <= 0.01)
         alloc = None if is_exited else alloc_by_code.get(code)
         name = r.get("scheme_name") or code
         mv = float(r.get("market_value") or 0)
@@ -1527,16 +1527,126 @@ def _ai_recommend_allocation(age: int, risk: str, horizon: int, target_return: f
 
 
 def _render_section2_ai_target(ctx: AppContext) -> None:
-    """Section 2: investor profile -> target allocation -> current vs desired drift."""
-    ui.section("2 · AI-Assisted Target Allocation (Current vs. Desired)",
-               "Set a target allocation and see the per-bucket / per-fund drift.")
-    st.caption("Section 2 XIRR (e.g. 24.48%): Lifetime Pooled XIRR -- includes ALL historical cashflows (including exited/redemed schemes) in the pooled XIRR stream, giving the full lifetime performance metric.")
-    rows, _nav, _gains, _total_cost, total_mv, _mf_txs = _scheme_rows(ctx)
+    """Section 2: 3-stage advisory workflow for target allocation.
+
+    Stage 1: Existing Allocation Plan (IPS Policy) - editable & saved in SQLite
+    Stage 2: Investor Profile & Full Context Inputs (including Direct Equity & liquidity)
+    Stage 3: AI Review of Existing Plan vs. Actual Allocation
+    """
+    ui.section("2 · 3-Stage Advisory Target Allocation",
+               "Compare actual allocation vs. existing plan, then get AI review with rule-based fallback.")
+
+    rows, _nav, _gains, _total_cost, total_mf, _mf_txs = _scheme_rows(ctx)
     if not rows:
         st.info("Add MF data to set a target allocation.")
         return
 
-    st.markdown("##### Investor profile")
+    person_scope = getattr(ctx.filters, "person_name", None) or "All people"
+    saved_plan = load_allocation_plan(person_scope)
+
+    # Compute current actual bucket values & percentages
+    cur_bucket_mv = {b: 0.0 for b in BUCKETS}
+    for r in rows:
+        b = r.get("bucket")
+        if b in cur_bucket_mv:
+            cur_bucket_mv[b] += float(r.get("market_value") or 0.0)
+    cur_bucket_pct = {
+        b: round((cur_bucket_mv[b] / total_mf * 100.0) if total_mf > 0 else 0.0, 1)
+        for b in BUCKETS
+    }
+    if total_mf > 0:
+        diff_100 = round(100.0 - sum(cur_bucket_pct.values()), 1)
+        if diff_100 != 0.0:
+            top_b = max(BUCKETS, key=lambda k: cur_bucket_mv[k])
+            cur_bucket_pct[top_b] = round(cur_bucket_pct[top_b] + diff_100, 1)
+
+    # Parse saved plan regardless of whether load_allocation_plan returns {bucket: pct} or metadata dict
+    saved_weights: dict[str, float] | None = None
+    saved_updated_at: str = ""
+    if isinstance(saved_plan, dict):
+        if "weights_json" in saved_plan:
+            raw_w = saved_plan.get("weights_json")
+            saved_weights = json.loads(raw_w) if isinstance(raw_w, str) else (raw_w or {})
+            saved_updated_at = str(saved_plan.get("updated_at") or "")[:10]
+        elif any(b in saved_plan for b in BUCKETS):
+            saved_weights = {b: float(saved_plan.get(b, 0.0)) for b in BUCKETS}
+
+    # ===================================================================
+    # STAGE 1: Existing Allocation Plan (IPS Policy)
+    # ===================================================================
+    st.markdown("##### Stage 1: Existing Allocation Plan (IPS Policy)")
+    if saved_weights:
+        suffix = f" (updated {saved_updated_at})" if saved_updated_at else ""
+        st.success(f"Loaded saved allocation plan for **{person_scope}**{suffix}.")
+        base_plan = {b: float(saved_weights.get(b, 0.0)) for b in BUCKETS}
+    else:
+        st.info(f"No saved allocation plan for **{person_scope}** — pre-populated with your current actual weights.")
+        base_plan = {b: float(cur_bucket_pct.get(b, 0.0)) for b in BUCKETS}
+
+    slug = re.sub(r"[^a-z0-9]+", "_", person_scope.lower()).strip("_") or "all"
+    cols_p = st.columns(len(BUCKETS))
+    existing_plan_pct: dict[str, float] = {}
+    for idx, b in enumerate(BUCKETS):
+        with cols_p[idx]:
+            existing_plan_pct[b] = float(
+                st.number_input(
+                    f"{b} (%)",
+                    min_value=0.0,
+                    max_value=100.0,
+                    value=float(base_plan.get(b, 0.0)),
+                    step=1.0,
+                    key=f"mf_existing_plan_{slug}_{b}",
+                )
+            )
+
+    plan_pct_sum = round(sum(existing_plan_pct.values()), 1)
+    c_save, c_use, c_status = st.columns([0.3, 0.35, 0.35])
+    with c_save:
+        if st.button("Save Existing Plan", key="save_existing_plan_btn", use_container_width=True):
+            if plan_pct_sum != 100.0:
+                st.warning(f"Plan weights sum to {plan_pct_sum}%. Adjust them to 100.0% before saving.")
+            else:
+                try:
+                    save_allocation_plan(person_scope, existing_plan_pct, datetime.now(UTC).isoformat())
+                except TypeError:
+                    save_allocation_plan(person_scope, existing_plan_pct)
+                st.success(f"Saved existing allocation plan for {person_scope}!")
+                st.rerun()
+    with c_use:
+        if st.button("Use Existing Plan for Rebalancing", key="use_existing_plan_btn", use_container_width=True,
+                     help="Sets active target allocation from Stage 1 for Tab 4 Tax-Aware Rebalancing."):
+            if plan_pct_sum != 100.0:
+                st.warning(f"Plan weights sum to {plan_pct_sum}%. Adjust them to 100.0% first.")
+            else:
+                st.session_state["mf_target_allocation"] = dict(existing_plan_pct)
+                st.success("Existing plan set as active target for Tab 4 Rebalancing!")
+    with c_status:
+        if plan_pct_sum == 100.0:
+            st.caption(f"Plan total: **{plan_pct_sum:.1f}%** (Valid)")
+        else:
+            st.warning(f"Plan total: **{plan_pct_sum:.1f}%** (Must equal 100.0%)")
+
+    drift_rows = []
+    for b in BUCKETS:
+        actual_amt = cur_bucket_mv[b]
+        plan_p = existing_plan_pct.get(b, 0.0)
+        plan_amt = total_mf * plan_p / 100.0 if total_mf else 0.0
+        drift_rows.append({
+            "Bucket": b,
+            "Actual ₹": round(actual_amt, 0),
+            "Actual %": cur_bucket_pct[b],
+            "Existing Plan %": plan_p,
+            "Plan Target ₹": round(plan_amt, 0),
+            "Drift %": round(plan_p - cur_bucket_pct[b], 1),
+            "Drift ₹": round(plan_amt - actual_amt, 0),
+        })
+    st.markdown("###### Current Actual vs. Existing Plan Drift")
+    ui.safe_dataframe(pd.DataFrame(drift_rows), empty_message="No bucket data for drift table.")
+
+    # ===================================================================
+    # STAGE 2: Investor Profile & Full Context Inputs
+    # ===================================================================
+    st.markdown("##### Stage 2: Investor Profile & Full Context")
     c1, c2, c3, c4 = st.columns(4)
     with c1:
         age = st.number_input("Age", min_value=18, max_value=100,
@@ -1557,82 +1667,155 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                                         value=float(st.session_state.get("mf_target_return", 12.0)),
                                         step=0.5, key="mf_target_return")
 
-    col_btn, col_info = st.columns([0.4, 0.6])
-    with col_btn:
-        ask_ai = st.button("Ask AI for Recommended Allocation", key="mf_ask_ai",
-                           type="primary", use_container_width=True)
-    with col_info:
-        st.caption("Calls the copilot LLM backend for the rationale when an API key is "
-                   "configured; otherwise uses a deterministic rule-based glide path.")
+    c_liq, c_goal = st.columns([0.35, 0.65])
+    with c_liq:
+        liquidity_buffer = st.number_input(
+            "Liquidity / emergency buffer needed (₹ Lakh)",
+            min_value=0.0,
+            value=float(st.session_state.get("mf_liquidity_buffer", 0.0)),
+            step=1.0,
+            key="mf_liquidity_buffer",
+        )
+    with c_goal:
+        goals_constraints = st.text_area(
+            "Goals, constraints & notes",
+            value=st.session_state.get("mf_goals_constraints", ""),
+            height=68,
+            placeholder="e.g. Retirement at 55, house purchase in 3 yrs, prefer tax-efficient arbitrage over debt...",
+            key="mf_goals_constraints",
+        )
 
-    if ask_ai:
-        alloc, rationale, used_llm = _ai_recommend_allocation(int(age), risk, int(horizon),
-                                                              float(target_return), ctx)
-        st.session_state["mf_target_allocation"] = alloc
+    # Direct Equity context from ctx.holdings DataFrame
+    total_direct_equity_mv = 0.0
+    if getattr(ctx, "holdings", None) is not None and not getattr(ctx.holdings, "empty", True):
+        if "current_value" in ctx.holdings.columns:
+            total_direct_equity_mv = float(pd.to_numeric(ctx.holdings["current_value"], errors="coerce").fillna(0.0).sum())
+    combined_mv = total_mf + total_direct_equity_mv
+    direct_equity_share = (total_direct_equity_mv / combined_mv * 100.0) if combined_mv > 0 else 0.0
+    st.caption(
+        f"Portfolio context sent to AI: MF Corpus **{_fmt_inr_l_cr(total_mf)}** + "
+        f"Direct Equity **{_fmt_inr_l_cr(total_direct_equity_mv)}** ({direct_equity_share:.1f}% of combined portfolio)."
+    )
+
+    drift_pct = {b: round(existing_plan_pct.get(b, 0.0) - cur_bucket_pct[b], 1) for b in BUCKETS}
+
+    # ===================================================================
+    # STAGE 3: AI Review of Existing Plan vs. Actual Allocation
+    # ===================================================================
+    st.markdown("##### Stage 3: AI Review of Existing Plan vs. Actual Allocation")
+    if st.button("Ask AI to Review Existing Plan & Suggest Updates", key="get_ai_rec_btn",
+                 type="primary", use_container_width=True):
+        existing_plan_weights = dict(existing_plan_pct) if plan_pct_sum == 100.0 else None
+        res = _ai_recommend_allocation(
+            int(age), risk, int(horizon), float(target_return), ctx,
+            existing_plan=existing_plan_weights,
+            actual_pct=cur_bucket_pct,
+            drift_pct=drift_pct,
+        )
+        if len(res) == 4:
+            suggested_alloc, rationale, critique_dict, used_llm = res
+        else:
+            suggested_alloc, rationale, used_llm = res
+            critique_dict = {}
+
+        st.session_state["mf_target_allocation"] = suggested_alloc
         st.session_state["mf_target_rationale"] = rationale
+        st.session_state["mf_target_critique"] = (
+            critique_dict.get("critique", "") if isinstance(critique_dict, dict) else str(critique_dict or "")
+        )
+        st.session_state["mf_target_suggested_alloc"] = suggested_alloc
         st.session_state["mf_target_used_llm"] = used_llm
-        st.success(("LLM-based" if used_llm else "Rule-based") + " recommendation generated.")
+        st.session_state["mf_target_existing_plan"] = existing_plan_weights or dict(existing_plan_pct)
+        st.session_state["mf_target_actual_pct"] = cur_bucket_pct
+        st.success(("LLM-based" if used_llm else "Rule-based") + " plan review & recommendation generated.")
 
-    alloc = st.session_state.get("mf_target_allocation")
-    rationale = st.session_state.get("mf_target_rationale")
-    if not alloc:
+    suggested_alloc = st.session_state.get("mf_target_suggested_alloc") or st.session_state.get("mf_target_allocation")
+    if not suggested_alloc:
         return
 
-    st.markdown("##### Recommended target allocation")
+    rationale = st.session_state.get("mf_target_rationale", "")
+    critique = st.session_state.get("mf_target_critique", "")
+    plan_pct = st.session_state.get("mf_target_existing_plan") or existing_plan_pct
+    actual_pct = st.session_state.get("mf_target_actual_pct") or cur_bucket_pct
+
+    if critique:
+        st.markdown("###### AI Review of Your Existing Allocation Plan")
+        st.info(critique)
     if rationale:
+        st.markdown("###### Recommended Updates & Rationale")
         st.write(rationale)
-    st.caption(f"Method: {'LLM (copilot backend)' if st.session_state.get('mf_target_used_llm') else 'Deterministic rule-based'}; "
-               "percentages are rule-based and reproducible.")
+    st.caption(
+        f"Method: {'LLM (copilot backend)' if st.session_state.get('mf_target_used_llm') else 'Deterministic rule-based glide path'}"
+    )
 
-    cur_bucket_mv = {b: 0.0 for b in BUCKETS}
-    for r in rows:
-        if not r.get("bucket"):
-            continue
-        cur_bucket_mv[r["bucket"]] += r["market_value"]
-    cur_bucket_pct = {b: (cur_bucket_mv[b] / total_mv * 100) if total_mv else 0.0 for b in BUCKETS}
-
-    st.markdown("###### Current vs. desired — by bucket")
-    bucket_cmp = []
+    comparison_rows = []
     for b in BUCKETS:
-        target_pct = float(alloc.get(b, 0))
-        target_amt = total_mv * target_pct / 100.0
-        cur_amt = cur_bucket_mv[b]
-        bucket_cmp.append({
+        actual_p = float(actual_pct.get(b, 0.0))
+        plan_p = float(plan_pct.get(b, 0.0))
+        suggested_p = float(suggested_alloc.get(b, 0.0))
+        suggested_amt = total_mf * suggested_p / 100.0 if total_mf else 0.0
+        comparison_rows.append({
             "Bucket": b,
-            "Current ₹": round(cur_amt, 0),
-            "Current %": round(cur_bucket_pct[b], 1),
-            "Target %": target_pct,
-            "Target ₹": round(target_amt, 0),
-            "Drift ₹": round(target_amt - cur_amt, 0),
-            "Drift %": round(target_pct - cur_bucket_pct[b], 1),
+            "Actual %": round(actual_p, 1),
+            "Existing Plan %": round(plan_p, 1),
+            "AI Suggested %": round(suggested_p, 1),
+            "AI Suggested ₹": round(suggested_amt, 0),
+            "Change vs. Plan %": round(suggested_p - plan_p, 1),
+            "Drift vs. Actual %": round(suggested_p - actual_p, 1),
         })
-    ui.safe_dataframe(pd.DataFrame(bucket_cmp), empty_message="No bucket data.")
 
-    st.markdown("###### Current vs. desired — mapped to your funds")
+    st.markdown("###### 3-Way Comparison: Actual % vs. Existing Plan % vs. AI Suggested %")
+    ui.safe_dataframe(pd.DataFrame(comparison_rows), empty_message="No bucket data.")
+
     fund_rows = []
     for b in BUCKETS:
-        bucket_funds = [r for r in rows if r["bucket"] == b]
-        bucket_mv = sum(r["market_value"] for r in bucket_funds)
-        target_pct = float(alloc.get(b, 0))
-        target_amt = total_mv * target_pct / 100.0
+        bucket_funds = [r for r in rows if r.get("bucket") == b]
+        bucket_mv = sum(float(r.get("market_value") or 0.0) for r in bucket_funds)
+        plan_p = float(plan_pct.get(b, 0.0))
+        suggested_p = float(suggested_alloc.get(b, 0.0))
+        plan_target_amt = total_mf * plan_p / 100.0 if total_mf else 0.0
+        suggested_target_amt = total_mf * suggested_p / 100.0 if total_mf else 0.0
+
         if bucket_funds:
             for r in bucket_funds:
-                share = (r["market_value"] / bucket_mv) if bucket_mv > 0 else (1.0 / len(bucket_funds))
-                fund_target = target_amt * share
+                mv_r = float(r.get("market_value") or 0.0)
+                share = (mv_r / bucket_mv) if bucket_mv > 0 else (1.0 / len(bucket_funds))
+                f_plan = plan_target_amt * share
+                f_sug = suggested_target_amt * share
                 fund_rows.append({
                     "Bucket": b,
                     "Scheme": r["scheme_name"],
-                    "Current ₹": round(r["market_value"], 0),
-                    "Target ₹": round(fund_target, 0),
-                    "Drift ₹": round(fund_target - r["market_value"], 0),
+                    "Current ₹": round(mv_r, 0),
+                    "Plan Target ₹": round(f_plan, 0),
+                    "AI Suggested ₹": round(f_sug, 0),
+                    "Drift vs. Actual ₹": round(f_sug - mv_r, 0),
                 })
         fund_rows.append({
-            "Bucket": b, "Scheme": "── bucket subtotal ──",
+            "Bucket": b,
+            "Scheme": "── bucket subtotal ──",
             "Current ₹": round(bucket_mv, 0),
-            "Target ₹": round(target_amt, 0),
-            "Drift ₹": round(target_amt - bucket_mv, 0),
+            "Plan Target ₹": round(plan_target_amt, 0),
+            "AI Suggested ₹": round(suggested_target_amt, 0),
+            "Drift vs. Actual ₹": round(suggested_target_amt - bucket_mv, 0),
         })
+
+    st.markdown("###### Fund-Level Drift (Mapped to Your Schemes)")
     ui.safe_dataframe(pd.DataFrame(fund_rows), empty_message="No funds to display.")
+
+    b1, b2 = st.columns(2)
+    with b1:
+        if st.button("Adopt AI Suggested Plan for Rebalancing", key="adopt_ai_plan_btn", use_container_width=True):
+            st.session_state["mf_target_allocation"] = dict(suggested_alloc)
+            st.success("AI suggested plan adopted for Tab 4 Tax-Aware Rebalancing!")
+    with b2:
+        if st.button("Overwrite Saved Existing Plan with AI Suggestion", key="overwrite_plan_btn", use_container_width=True):
+            try:
+                save_allocation_plan(person_scope, suggested_alloc, datetime.now(UTC).isoformat())
+            except TypeError:
+                save_allocation_plan(person_scope, suggested_alloc)
+            st.session_state["mf_target_allocation"] = dict(suggested_alloc)
+            st.success(f"Saved existing allocation plan updated for {person_scope}!")
+            st.rerun()
 
 
 BUCKET_INDEX_PROXY = {
