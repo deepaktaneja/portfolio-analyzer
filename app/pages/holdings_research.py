@@ -1764,7 +1764,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         return
 
     person_scope = getattr(ctx.filters, "person_name", None) or "All people"
-    lt = _cached_lookthrough(ctx)
+    lt = _compute_lookthrough(ctx)
     actual_exp_mv, actual_exp_pct = _actual_lookthrough_exposure(rows, total_mf, lt)
 
     cur_fund_bucket_mv = {b: 0.0 for b in BUCKETS}
