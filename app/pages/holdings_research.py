@@ -1575,30 +1575,25 @@ def _actual_lookthrough_exposure(
 ) -> tuple[dict[str, float], dict[str, float]]:
     """Compute actual look-through exposure matching Section 1's exact pie chart.
 
-    Reads ``lt["total"]`` via ``_lookthrough_alloc_from_total`` (the exact dict used
-    by Section 1's look-through pie chart), falling back to per-fund ``_fund_allocation``
-    or bucket rules when ``lt`` is absent.
+    Reads ``_lookthrough_alloc_from_total((lt or {}).get("total"))``, which stores
+    cap percentages inside ``tot_alloc["market_cap"]`` and debt/arbitrage/cash in
+    ``debt_pct`` + ``cash_other_pct``.
     """
     denom = float(total_mf or 0.0) or sum(float(r.get("market_value") or 0.0) for r in (rows or []))
     tot_alloc = _lookthrough_alloc_from_total((lt or {}).get("total"))
-    if tot_alloc and denom > 0:
-        lc_p = float(tot_alloc.get("large_cap", tot_alloc.get("Large Cap", 0.0)) or 0.0)
-        mc_p = float(tot_alloc.get("mid_cap", tot_alloc.get("Mid Cap", 0.0)) or 0.0)
-        sc_p = float(tot_alloc.get("small_cap", tot_alloc.get("Small Cap", 0.0)) or 0.0)
-        intl_p = float(tot_alloc.get("international", tot_alloc.get("International", 0.0)) or 0.0)
-        da_p = float(tot_alloc.get("debt", tot_alloc.get("Debt", 0.0)) or 0.0) + float(
-            tot_alloc.get("arbitrage", tot_alloc.get("Arbitrage", 0.0)) or 0.0
-        )
-        raw_pct = {
-            "Large Cap": lc_p,
-            "Mid Cap": mc_p,
-            "Small Cap": sc_p,
-            "International": intl_p,
-            "Debt & Arbitrage": da_p,
+    if isinstance(tot_alloc, dict) and tot_alloc and denom > 0:
+        mc = tot_alloc.get("market_cap") or {}
+        raw_vals = {
+            "Large Cap": float(mc.get("Large Cap") or 0.0),
+            "Mid Cap": float(mc.get("Mid Cap") or 0.0),
+            "Small Cap": float(mc.get("Small Cap") or 0.0),
+            "International": float(mc.get("International") or 0.0),
+            "Debt & Arbitrage": float(tot_alloc.get("debt_pct") or 0.0)
+            + float(tot_alloc.get("cash_other_pct") or 0.0),
         }
-        s = sum(raw_pct.values())
+        s = sum(raw_vals.values())
         if s > 0:
-            exp_pct = {b: round(raw_pct[b] / s * 100.0, 2) for b in EXPOSURE_BUCKETS}
+            exp_pct = {b: round(raw_vals[b] / s * 100.0, 2) for b in EXPOSURE_BUCKETS}
             diff = round(100.0 - sum(exp_pct.values()), 2)
             if diff != 0.0:
                 top_b = max(EXPOSURE_BUCKETS, key=lambda k: exp_pct[k])
@@ -1620,26 +1615,28 @@ def _actual_lookthrough_exposure(
         f_lt = lt_by_code.get(code)
         if f_lt:
             alloc = _fund_allocation(f_lt)
-            lc = float(alloc.get("large_cap", alloc.get("Large Cap", 0.0)) or 0.0)
-            mc = float(alloc.get("mid_cap", alloc.get("Mid Cap", 0.0)) or 0.0)
-            sc = float(alloc.get("small_cap", alloc.get("Small Cap", 0.0)) or 0.0)
-            intl = float(alloc.get("international", alloc.get("International", 0.0)) or 0.0)
-            dbt = float(alloc.get("debt", alloc.get("Debt", 0.0)) or 0.0)
-            arb = float(alloc.get("arbitrage", alloc.get("Arbitrage", 0.0)) or 0.0)
-            exp_mv["Large Cap"] += mv * (lc / 100.0)
-            exp_mv["Mid Cap"] += mv * (mc / 100.0)
-            exp_mv["Small Cap"] += mv * (sc / 100.0)
-            exp_mv["International"] += mv * (intl / 100.0)
-            exp_mv["Debt & Arbitrage"] += mv * ((dbt + arb) / 100.0)
-        else:
-            b = r.get("bucket")
-            if b in ("Large Cap", "Mid Cap", "Small Cap", "International"):
-                exp_mv[b] += mv
-            elif b in ("Debt", "Arbitrage"):
-                exp_mv["Debt & Arbitrage"] += mv
-            elif b == "Hybrid":
-                exp_mv["Large Cap"] += mv * 0.65
-                exp_mv["Debt & Arbitrage"] += mv * 0.35
+            mc = alloc.get("market_cap") or {}
+            lc = float(mc.get("Large Cap") or 0.0)
+            mid = float(mc.get("Mid Cap") or 0.0)
+            sc = float(mc.get("Small Cap") or 0.0)
+            intl = float(mc.get("International") or 0.0)
+            da = float(alloc.get("debt_pct") or 0.0) + float(alloc.get("cash_other_pct") or 0.0)
+            tot_a = lc + mid + sc + intl + da
+            if tot_a > 0:
+                exp_mv["Large Cap"] += mv * (lc / tot_a)
+                exp_mv["Mid Cap"] += mv * (mid / tot_a)
+                exp_mv["Small Cap"] += mv * (sc / tot_a)
+                exp_mv["International"] += mv * (intl / tot_a)
+                exp_mv["Debt & Arbitrage"] += mv * (da / tot_a)
+                continue
+        b = r.get("bucket")
+        if b in ("Large Cap", "Mid Cap", "Small Cap", "International"):
+            exp_mv[b] += mv
+        elif b in ("Debt", "Arbitrage"):
+            exp_mv["Debt & Arbitrage"] += mv
+        elif b == "Hybrid":
+            exp_mv["Large Cap"] += mv * 0.65
+            exp_mv["Debt & Arbitrage"] += mv * 0.35
 
     total_mv = sum(exp_mv.values()) or denom
     if total_mv > 0:
