@@ -57,6 +57,7 @@ from src.xirr import annualize_pct
 UTC = ZoneInfo("UTC")
 
 BUCKETS: list[str] = ["Large Cap", "Mid Cap", "Small Cap", "Hybrid", "International", "Debt", "Arbitrage"]
+EXPOSURE_BUCKETS: list[str] = ["Large Cap", "Mid Cap", "Small Cap", "International", "Debt & Arbitrage"]
 BUCKET_COLORS = {
     "Large Cap": "#1f77b4",
     "Mid Cap": "#ff7f0e",
@@ -1569,46 +1570,193 @@ def _llm_available() -> bool:
         return False
 
 
-def _ai_recommend_allocation(age: int, risk: str, horizon: int, target_return: float,
-                             ctx: AppContext) -> tuple[dict[str, float], str, bool]:
-    """Return (allocation, rationale, used_llm). Numbers are always rule-based.
+def _actual_lookthrough_exposure(
+    rows: list[dict] | None, total_mf: float, lt: dict | None = None
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Decompose MF holdings into true look-through EXPOSURE_BUCKETS.
 
-    The copilot LLM backend is asked for the rationale only when an API key is
-    configured; this mirrors the copilot design (figures come from deterministic
-    code, the LLM only phrases the explanation). Falls back to a deterministic
-    rationale when no key is configured.
+    - Large Cap, Mid Cap, Small Cap, International: 100% to that bucket.
+    - Debt and Arbitrage: 100% to Debt & Arbitrage.
+    - Hybrid: split into Large Cap (equity %) and Debt & Arbitrage (debt %)
+      using Section 1 look-through data when cached (fallback 65% / 35%).
     """
-    alloc = _rule_based_target_allocation(age, risk, horizon, target_return)
-    rationale = _deterministic_rationale(age, risk, horizon, target_return, alloc)
+    lt_by_code: dict[str, dict] = {}
+    for f in (lt or {}).get("funds") or []:
+        if f.get("scheme_code"):
+            lt_by_code[str(f["scheme_code"])] = f
+
+    exp_mv = {b: 0.0 for b in EXPOSURE_BUCKETS}
+    for r in rows or []:
+        b = r.get("bucket")
+        mv = float(r.get("market_value") or 0.0)
+        if mv <= 0:
+            continue
+        if b in ("Large Cap", "Mid Cap", "Small Cap", "International"):
+            exp_mv[b] += mv
+        elif b in ("Debt", "Arbitrage"):
+            exp_mv["Debt & Arbitrage"] += mv
+        elif b == "Hybrid":
+            f_lt = lt_by_code.get(str(r.get("scheme_code") or ""))
+            eq_pct = 0.65
+            if f_lt and f_lt.get("equity_pct") is not None:
+                raw_eq = float(f_lt["equity_pct"])
+                eq_pct = raw_eq / 100.0 if raw_eq > 1.0 else raw_eq
+                eq_pct = max(0.0, min(1.0, eq_pct))
+            exp_mv["Large Cap"] += mv * eq_pct
+            exp_mv["Debt & Arbitrage"] += mv * (1.0 - eq_pct)
+
+    denom = sum(exp_mv.values()) or float(total_mf or 0.0)
+    if denom > 0:
+        exp_pct = {b: round(exp_mv[b] / denom * 100.0, 1) for b in EXPOSURE_BUCKETS}
+        diff = round(100.0 - sum(exp_pct.values()), 1)
+        if diff != 0.0:
+            top_b = max(EXPOSURE_BUCKETS, key=lambda k: exp_mv[k])
+            exp_pct[top_b] = round(exp_pct[top_b] + diff, 1)
+    else:
+        exp_pct = {b: 0.0 for b in EXPOSURE_BUCKETS}
+    return exp_mv, exp_pct
+
+
+def _migrate_to_exposure_buckets(weights: dict[str, float]) -> dict[str, float]:
+    """Convert any 7-bucket or 5-bucket weight dict into normalized EXPOSURE_BUCKETS."""
+    out = {b: float(weights.get(b, 0.0) or 0.0) for b in EXPOSURE_BUCKETS}
+    if "Hybrid" in weights and float(weights.get("Hybrid") or 0.0) > 0:
+        hyb = float(weights["Hybrid"])
+        out["Large Cap"] += hyb * 0.65
+        out["Debt & Arbitrage"] += hyb * 0.35
+    if "Debt" in weights or "Arbitrage" in weights:
+        if "Debt & Arbitrage" not in weights:
+            out["Debt & Arbitrage"] += float(weights.get("Debt", 0.0) or 0.0) + float(weights.get("Arbitrage", 0.0) or 0.0)
+    total = sum(out.values())
+    if total > 0:
+        out = {b: round(out[b] / total * 100.0, 1) for b in EXPOSURE_BUCKETS}
+        diff = round(100.0 - sum(out.values()), 1)
+        if diff != 0.0:
+            top_b = max(EXPOSURE_BUCKETS, key=lambda k: out[k])
+            out[top_b] = round(out[top_b] + diff, 1)
+    return out
+
+
+def _exposure_to_fund_buckets(
+    exp_weights: dict[str, float], cur_fund_bucket_mv: dict[str, float]
+) -> dict[str, float]:
+    """Map 5 exposure targets back into the 7 BUCKETS expected by Tab 4 rebalancing."""
+    fund_w = {b: 0.0 for b in BUCKETS}
+    for b in ("Large Cap", "Mid Cap", "Small Cap", "International"):
+        fund_w[b] = round(float(exp_weights.get(b, 0.0) or 0.0), 1)
+    da_target = float(exp_weights.get("Debt & Arbitrage", 0.0) or 0.0)
+    cur_debt = float(cur_fund_bucket_mv.get("Debt", 0.0) or 0.0)
+    cur_arb = float(cur_fund_bucket_mv.get("Arbitrage", 0.0) or 0.0)
+    if cur_debt + cur_arb > 0:
+        debt_share = cur_debt / (cur_debt + cur_arb)
+    else:
+        debt_share = 0.5
+    fund_w["Debt"] = round(da_target * debt_share, 1)
+    fund_w["Arbitrage"] = round(da_target * (1.0 - debt_share), 1)
+    fund_w["Hybrid"] = 0.0
+    diff = round(100.0 - sum(fund_w.values()), 1)
+    if diff != 0.0:
+        top_b = max(BUCKETS, key=lambda k: fund_w[k])
+        fund_w[top_b] = round(fund_w[top_b] + diff, 1)
+    return fund_w
+
+
+def _rule_based_target_allocation_with_liquidity(
+    age: int,
+    risk: str,
+    horizon: int,
+    target_return: float,
+    liquidity_buffer_lakh: float = 0.0,
+    total_mf: float = 0.0,
+) -> dict[str, float]:
+    """Rule-based glide-path allocation across EXPOSURE_BUCKETS with liquidity buffer shift."""
+    base = _rule_based_target_allocation(age, risk, horizon, target_return)
+    out = _migrate_to_exposure_buckets(base)
+    if liquidity_buffer_lakh > 0:
+        if total_mf > 0:
+            liq_pct = min(25.0, (liquidity_buffer_lakh * 1_00_000.0 / total_mf) * 100.0)
+        else:
+            liq_pct = min(20.0, liquidity_buffer_lakh * 2.0)
+        eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
+        eq_sum = sum(out[b] for b in eq_buckets)
+        shift = min(liq_pct, max(0.0, eq_sum - 10.0))
+        if shift > 0 and eq_sum > 0:
+            for b in eq_buckets:
+                out[b] = round(out[b] - shift * (out[b] / eq_sum), 1)
+            out["Debt & Arbitrage"] = round(out["Debt & Arbitrage"] + shift, 1)
+            diff = round(100.0 - sum(out.values()), 1)
+            if diff != 0.0:
+                out["Debt & Arbitrage"] = round(out["Debt & Arbitrage"] + diff, 1)
+    return out
+
+
+def _ai_recommend_allocation(
+    age: int,
+    risk: str,
+    horizon: int,
+    target_return: float,
+    ctx: AppContext,
+    existing_plan: dict[str, float] | None = None,
+    actual_pct: dict[str, float] | None = None,
+    drift_pct: dict[str, float] | None = None,
+    liquidity_buffer_lakh: float = 0.0,
+    goals_notes: str = "",
+    total_mf: float = 0.0,
+    family_plan: dict[str, float] | None = None,
+) -> tuple[dict[str, float], str, dict[str, str], bool]:
+    """Review Existing MF Allocation Plan vs. Actual Look-Through Exposure and suggest updates."""
+    alloc = _rule_based_target_allocation_with_liquidity(
+        age, risk, horizon, target_return, liquidity_buffer_lakh=liquidity_buffer_lakh, total_mf=total_mf
+    )
+    eq_sug = round(sum(alloc[b] for b in ("Large Cap", "Mid Cap", "Small Cap", "International")), 1)
+    debt_sug = round(alloc["Debt & Arbitrage"], 1)
+    rationale = (
+        f"For a {age}-year-old {risk.lower()} investor over a {horizon}-year horizon "
+        f"(liquidity buffer ₹{liquidity_buffer_lakh:.1f}L), the rule-based glide path sets "
+        f"{eq_sug:.1f}% Equity ({alloc['Large Cap']}% Large, {alloc['Mid Cap']}% Mid, "
+        f"{alloc['Small Cap']}% Small, {alloc['International']}% International) and "
+        f"{debt_sug:.1f}% Debt & Arbitrage."
+    )
+    critique = ""
+    if existing_plan:
+        eq_plan = round(sum(existing_plan.get(b, 0.0) for b in ("Large Cap", "Mid Cap", "Small Cap", "International")), 1)
+        debt_plan = round(existing_plan.get("Debt & Arbitrage", 0.0), 1)
+        critique = (
+            f"Your existing MF policy targets {eq_plan:.1f}% Equity : {debt_plan:.1f}% Debt & Arbitrage, "
+            f"compared to the rule-based benchmark of {eq_sug:.1f}% : {debt_sug:.1f}% for your profile."
+        )
     used_llm = False
     if _llm_available():
         try:
+            person_label = getattr(ctx.filters, "person_name", None) or "All people (Family)"
+            family_ctx = f" Overall Family Policy: {family_plan}." if family_plan else ""
             question = (
-                "Give a short 2-3 sentence rationale for this mutual fund allocation: "
-                f"Large Cap {alloc['Large Cap']}%, Mid Cap {alloc['Mid Cap']}%, "
-                f"Small Cap {alloc['Small Cap']}%, International {alloc['International']}%, "
-                f"Debt {alloc['Debt']}%, for a {age}-year-old {risk.lower()} investor "
-                f"with a {horizon}-year horizon targeting {target_return}% p.a."
+                f"You are reviewing a Mutual Fund allocation policy for {person_label} "
+                f"(MF corpus ₹{total_mf:,.0f}; direct equity excluded and managed separately). "
+                f"Investor profile: Age {age}, Risk {risk}, Horizon {horizon}y, Target Return {target_return}% p.a., "
+                f"Liquidity buffer ₹{liquidity_buffer_lakh:.1f}L. Notes: {goals_notes or 'None'}. "
+                f"Actual Look-Through Exposure (%): {actual_pct}. "
+                f"Existing Allocation Plan (%): {existing_plan}. Drift (Plan - Actual pp): {drift_pct}.{family_ctx} "
+                f"Baseline glide-path benchmark (%): {alloc}. "
+                "Provide a concise 3-4 sentence critique evaluating the Existing Plan's Equity:Debt ratio and "
+                "market-cap/international split, and explain what adjustments (if any) are warranted."
             )
             resp = copilot_answer(question, app_ctx=ctx)
             md = getattr(resp, "answer_markdown", None) or ""
             if md.strip():
-                rationale = md
+                critique = md.strip()
                 used_llm = True
         except Exception:  # noqa: BLE001, S110
             pass
-    return alloc, rationale, used_llm
+    return alloc, rationale, {"critique": critique}, used_llm
 
 
 def _render_section2_ai_target(ctx: AppContext) -> None:
-    """Section 2: 3-stage advisory workflow for target allocation.
-
-    Stage 1: Existing Allocation Plan (IPS Policy) - editable & saved in SQLite
-    Stage 2: Investor Profile & Full Context Inputs (including Direct Equity & liquidity)
-    Stage 3: AI Review of Existing Plan vs. Actual Allocation
-    """
-    ui.section("2 · 3-Stage Advisory Target Allocation",
-               "Compare actual allocation vs. existing plan, then get AI review with rule-based fallback.")
+    """Section 2: 3-stage Mutual Fund look-through target allocation advisory workflow."""
+    ui.section(
+        "2 · 3-Stage Advisory Target Allocation (Mutual Funds)",
+        "Plan true Equity : Debt & Market-Cap exposure across Family or Individual PANs (Direct Equity excluded).",
+    )
 
     rows, _nav, _gains, _total_cost, total_mf, _mf_txs = _scheme_rows(ctx)
     if not rows:
@@ -1616,51 +1764,57 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         return
 
     person_scope = getattr(ctx.filters, "person_name", None) or "All people"
-    saved_plan = load_allocation_plan(person_scope)
+    lt = _cached_lookthrough(ctx)
+    actual_exp_mv, actual_exp_pct = _actual_lookthrough_exposure(rows, total_mf, lt)
 
-    # Compute current actual bucket values & percentages
-    cur_bucket_mv = {b: 0.0 for b in BUCKETS}
+    cur_fund_bucket_mv = {b: 0.0 for b in BUCKETS}
     for r in rows:
         b = r.get("bucket")
-        if b in cur_bucket_mv:
-            cur_bucket_mv[b] += float(r.get("market_value") or 0.0)
-    cur_bucket_pct = {
-        b: round((cur_bucket_mv[b] / total_mf * 100.0) if total_mf > 0 else 0.0, 1)
-        for b in BUCKETS
-    }
-    if total_mf > 0:
-        diff_100 = round(100.0 - sum(cur_bucket_pct.values()), 1)
-        if diff_100 != 0.0:
-            top_b = max(BUCKETS, key=lambda k: cur_bucket_mv[k])
-            cur_bucket_pct[top_b] = round(cur_bucket_pct[top_b] + diff_100, 1)
+        if b in cur_fund_bucket_mv:
+            cur_fund_bucket_mv[b] += float(r.get("market_value") or 0.0)
 
-    # Parse saved plan regardless of whether load_allocation_plan returns {bucket: pct} or metadata dict
-    saved_weights: dict[str, float] | None = None
-    saved_updated_at: str = ""
-    if isinstance(saved_plan, dict):
-        if "weights_json" in saved_plan:
-            raw_w = saved_plan.get("weights_json")
-            saved_weights = json.loads(raw_w) if isinstance(raw_w, str) else (raw_w or {})
-            saved_updated_at = str(saved_plan.get("updated_at") or "")[:10]
-        elif any(b in saved_plan for b in BUCKETS):
-            saved_weights = {b: float(saved_plan.get(b, 0.0)) for b in BUCKETS}
+    def _parse_saved(raw_plan: dict | None) -> tuple[dict[str, float] | None, str]:
+        if not isinstance(raw_plan, dict):
+            return None, ""
+        ts = str(raw_plan.get("updated_at") or "")[:10]
+        if "weights_json" in raw_plan:
+            w_raw = raw_plan.get("weights_json")
+            w_dict = json.loads(w_raw) if isinstance(w_raw, str) else (w_raw or {})
+            return _migrate_to_exposure_buckets(w_dict), ts
+        if any(k in raw_plan for k in list(EXPOSURE_BUCKETS) + list(BUCKETS)):
+            return _migrate_to_exposure_buckets(raw_plan), ts
+        return None, ts
+
+    saved_weights, saved_updated_at = _parse_saved(load_allocation_plan(person_scope))
+    family_weights: dict[str, float] | None = None
+    if person_scope != "All people":
+        family_weights, _ = _parse_saved(load_allocation_plan("All people"))
 
     # ===================================================================
-    # STAGE 1: Existing Allocation Plan (IPS Policy)
+    # STAGE 1: Existing Allocation Plan (True Equity : Debt & Cap Split)
     # ===================================================================
-    st.markdown("##### Stage 1: Existing Allocation Plan (IPS Policy)")
+    st.markdown("##### Stage 1: Existing Allocation Plan (Equity : Debt & Cap Split)")
     if saved_weights:
         suffix = f" (updated {saved_updated_at})" if saved_updated_at else ""
-        st.success(f"Loaded saved allocation plan for **{person_scope}**{suffix}.")
-        base_plan = {b: float(saved_weights.get(b, 0.0)) for b in BUCKETS}
+        st.success(f"Loaded saved MF exposure plan for **{person_scope}**{suffix}.")
+        base_plan = {b: float(saved_weights.get(b, 0.0)) for b in EXPOSURE_BUCKETS}
     else:
-        st.info(f"No saved allocation plan for **{person_scope}** — pre-populated with your current actual weights.")
-        base_plan = {b: float(cur_bucket_pct.get(b, 0.0)) for b in BUCKETS}
+        st.info(f"No saved MF exposure plan for **{person_scope}** — pre-populated from look-through actuals.")
+        base_plan = {b: float(actual_exp_pct.get(b, 0.0)) for b in EXPOSURE_BUCKETS}
+
+    if person_scope != "All people" and family_weights:
+        fam_eq = round(sum(family_weights.get(b, 0.0) for b in ("Large Cap", "Mid Cap", "Small Cap", "International")), 1)
+        fam_debt = round(family_weights.get("Debt & Arbitrage", 0.0), 1)
+        st.caption(
+            f"Overall Family (`All people`) saved policy: **{fam_eq:.1f}% Equity : {fam_debt:.1f}% Debt & Arbitrage** "
+            f"(Large {family_weights.get('Large Cap', 0):.0f}%, Mid {family_weights.get('Mid Cap', 0):.0f}%, "
+            f"Small {family_weights.get('Small Cap', 0):.0f}%, Intl {family_weights.get('International', 0):.0f}%)."
+        )
 
     slug = re.sub(r"[^a-z0-9]+", "_", person_scope.lower()).strip("_") or "all"
-    cols_p = st.columns(len(BUCKETS))
+    cols_p = st.columns(len(EXPOSURE_BUCKETS))
     existing_plan_pct: dict[str, float] = {}
-    for idx, b in enumerate(BUCKETS):
+    for idx, b in enumerate(EXPOSURE_BUCKETS):
         with cols_p[idx]:
             existing_plan_pct[b] = float(
                 st.number_input(
@@ -1669,12 +1823,23 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                     max_value=100.0,
                     value=float(base_plan.get(b, 0.0)),
                     step=1.0,
-                    key=f"mf_existing_plan_{slug}_{b}",
+                    key=f"mf_exp_plan_{slug}_{b}",
                 )
             )
 
     plan_pct_sum = round(sum(existing_plan_pct.values()), 1)
-    c_save, c_use, c_status = st.columns([0.3, 0.35, 0.35])
+    planned_eq = round(sum(existing_plan_pct[b] for b in ("Large Cap", "Mid Cap", "Small Cap", "International")), 1)
+    planned_debt = round(existing_plan_pct["Debt & Arbitrage"], 1)
+    actual_eq = round(sum(actual_exp_pct[b] for b in ("Large Cap", "Mid Cap", "Small Cap", "International")), 1)
+    actual_debt = round(actual_exp_pct["Debt & Arbitrage"], 1)
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Planned Equity : Debt", f"{planned_eq:.1f}% : {planned_debt:.1f}%")
+    m2.metric("Actual Look-Through Eq : Debt", f"{actual_eq:.1f}% : {actual_debt:.1f}%")
+    m3.metric("MF Corpus (Scope)", _fmt_inr_l_cr(total_mf))
+    m4.metric("Plan Total %", f"{plan_pct_sum:.1f}%", delta="Valid" if plan_pct_sum == 100.0 else f"{plan_pct_sum - 100.0:+.1f}%")
+
+    c_save, c_use, c_note = st.columns([0.3, 0.35, 0.35])
     with c_save:
         if st.button("Save Existing Plan", key="save_existing_plan_btn", use_container_width=True):
             if plan_pct_sum != 100.0:
@@ -1684,43 +1849,47 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                     save_allocation_plan(person_scope, existing_plan_pct, datetime.now(UTC).isoformat())
                 except TypeError:
                     save_allocation_plan(person_scope, existing_plan_pct)
-                st.success(f"Saved existing allocation plan for {person_scope}!")
+                st.success(f"Saved MF exposure plan for {person_scope}!")
                 st.rerun()
     with c_use:
-        if st.button("Use Existing Plan for Rebalancing", key="use_existing_plan_btn", use_container_width=True,
-                     help="Sets active target allocation from Stage 1 for Tab 4 Tax-Aware Rebalancing."):
+        if st.button(
+            "Use Existing Plan for Rebalancing",
+            key="use_existing_plan_btn",
+            use_container_width=True,
+            help="Maps your 5 exposure targets into Tab 4 Tax-Aware Rebalancing.",
+        ):
             if plan_pct_sum != 100.0:
                 st.warning(f"Plan weights sum to {plan_pct_sum}%. Adjust them to 100.0% first.")
             else:
-                st.session_state["mf_target_allocation"] = dict(existing_plan_pct)
-                st.success("Existing plan set as active target for Tab 4 Rebalancing!")
-    with c_status:
-        if plan_pct_sum == 100.0:
-            st.caption(f"Plan total: **{plan_pct_sum:.1f}%** (Valid)")
-        else:
-            st.warning(f"Plan total: **{plan_pct_sum:.1f}%** (Must equal 100.0%)")
+                st.session_state["mf_target_allocation"] = _exposure_to_fund_buckets(
+                    existing_plan_pct, cur_fund_bucket_mv
+                )
+                st.session_state["mf_target_exposure_plan"] = dict(existing_plan_pct)
+                st.success("Existing plan mapped and set as active target for Tab 4 Rebalancing!")
+    with c_note:
+        st.caption("Hybrid MFs are decomposed via Section 1 look-through (default 65% Large Cap / 35% Debt & Arbitrage).")
 
     drift_rows = []
-    for b in BUCKETS:
-        actual_amt = cur_bucket_mv[b]
+    for b in EXPOSURE_BUCKETS:
+        actual_amt = actual_exp_mv[b]
         plan_p = existing_plan_pct.get(b, 0.0)
         plan_amt = total_mf * plan_p / 100.0 if total_mf else 0.0
         drift_rows.append({
-            "Bucket": b,
+            "Exposure Bucket": b,
             "Actual ₹": round(actual_amt, 0),
-            "Actual %": cur_bucket_pct[b],
+            "Actual %": actual_exp_pct[b],
             "Existing Plan %": plan_p,
             "Plan Target ₹": round(plan_amt, 0),
-            "Drift %": round(plan_p - cur_bucket_pct[b], 1),
+            "Drift %": round(plan_p - actual_exp_pct[b], 1),
             "Drift ₹": round(plan_amt - actual_amt, 0),
         })
-    st.markdown("###### Current Actual vs. Existing Plan Drift")
-    ui.safe_dataframe(pd.DataFrame(drift_rows), empty_message="No bucket data for drift table.")
+    st.markdown("###### Current Look-Through Actual vs. Existing Plan Drift")
+    ui.safe_dataframe(pd.DataFrame(drift_rows), empty_message="No exposure data.")
 
     # ===================================================================
-    # STAGE 2: Investor Profile & Full Context Inputs
+    # STAGE 2: Investor Profile & Context Inputs (MF-Only)
     # ===================================================================
-    st.markdown("##### Stage 2: Investor Profile & Full Context")
+    st.markdown("##### Stage 2: Investor Profile & Context")
     c1, c2, c3, c4 = st.columns(4)
     with c1:
         age = st.number_input("Age", min_value=18, max_value=100,
@@ -1755,81 +1924,70 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             "Goals, constraints & notes",
             value=st.session_state.get("mf_goals_constraints", ""),
             height=68,
-            placeholder="e.g. Retirement at 55, house purchase in 3 yrs, prefer tax-efficient arbitrage over debt...",
+            placeholder="e.g. Maintain 75:25 Equity:Debt across family, maximize ₹1.25L LTCG exemption per PAN...",
             key="mf_goals_constraints",
         )
 
-    # Direct Equity context from ctx.holdings DataFrame
-    total_direct_equity_mv = 0.0
-    if getattr(ctx, "holdings", None) is not None and not getattr(ctx.holdings, "empty", True):
-        if "current_value" in ctx.holdings.columns:
-            total_direct_equity_mv = float(pd.to_numeric(ctx.holdings["current_value"], errors="coerce").fillna(0.0).sum())
-    combined_mv = total_mf + total_direct_equity_mv
-    direct_equity_share = (total_direct_equity_mv / combined_mv * 100.0) if combined_mv > 0 else 0.0
-    st.caption(
-        f"Portfolio context sent to AI: MF Corpus **{_fmt_inr_l_cr(total_mf)}** + "
-        f"Direct Equity **{_fmt_inr_l_cr(total_direct_equity_mv)}** ({direct_equity_share:.1f}% of combined portfolio)."
-    )
-
-    drift_pct = {b: round(existing_plan_pct.get(b, 0.0) - cur_bucket_pct[b], 1) for b in BUCKETS}
+    drift_pct = {b: round(existing_plan_pct.get(b, 0.0) - actual_exp_pct[b], 1) for b in EXPOSURE_BUCKETS}
 
     # ===================================================================
-    # STAGE 3: AI Review of Existing Plan vs. Actual Allocation
+    # STAGE 3: AI Review of Existing Plan vs. Actual Exposure
     # ===================================================================
-    st.markdown("##### Stage 3: AI Review of Existing Plan vs. Actual Allocation")
+    st.markdown("##### Stage 3: AI Review of Existing Plan vs. Actual Exposure")
     if st.button("Ask AI to Review Existing Plan & Suggest Updates", key="get_ai_rec_btn",
                  type="primary", use_container_width=True):
         existing_plan_weights = dict(existing_plan_pct) if plan_pct_sum == 100.0 else None
-        res = _ai_recommend_allocation(
-            int(age), risk, int(horizon), float(target_return), ctx,
+        suggested_exp, rationale, critique_dict, used_llm = _ai_recommend_allocation(
+            int(age),
+            risk,
+            int(horizon),
+            float(target_return),
+            ctx,
             existing_plan=existing_plan_weights,
-            actual_pct=cur_bucket_pct,
+            actual_pct=actual_exp_pct,
             drift_pct=drift_pct,
+            liquidity_buffer_lakh=float(liquidity_buffer),
+            goals_notes=goals_constraints,
+            total_mf=total_mf,
+            family_plan=family_weights,
         )
-        if len(res) == 4:
-            suggested_alloc, rationale, critique_dict, used_llm = res
-        else:
-            suggested_alloc, rationale, used_llm = res
-            critique_dict = {}
-
-        st.session_state["mf_target_allocation"] = suggested_alloc
+        mapped_fund_alloc = _exposure_to_fund_buckets(suggested_exp, cur_fund_bucket_mv)
+        st.session_state["mf_target_allocation"] = mapped_fund_alloc
+        st.session_state["mf_target_suggested_exp"] = suggested_exp
         st.session_state["mf_target_rationale"] = rationale
-        st.session_state["mf_target_critique"] = (
-            critique_dict.get("critique", "") if isinstance(critique_dict, dict) else str(critique_dict or "")
-        )
-        st.session_state["mf_target_suggested_alloc"] = suggested_alloc
+        st.session_state["mf_target_critique"] = critique_dict.get("critique", "")
         st.session_state["mf_target_used_llm"] = used_llm
         st.session_state["mf_target_existing_plan"] = existing_plan_weights or dict(existing_plan_pct)
-        st.session_state["mf_target_actual_pct"] = cur_bucket_pct
+        st.session_state["mf_target_actual_pct"] = actual_exp_pct
         st.success(("LLM-based" if used_llm else "Rule-based") + " plan review & recommendation generated.")
 
-    suggested_alloc = st.session_state.get("mf_target_suggested_alloc") or st.session_state.get("mf_target_allocation")
-    if not suggested_alloc:
+    suggested_exp = st.session_state.get("mf_target_suggested_exp")
+    if not suggested_exp:
         return
 
     rationale = st.session_state.get("mf_target_rationale", "")
     critique = st.session_state.get("mf_target_critique", "")
     plan_pct = st.session_state.get("mf_target_existing_plan") or existing_plan_pct
-    actual_pct = st.session_state.get("mf_target_actual_pct") or cur_bucket_pct
+    actual_pct = st.session_state.get("mf_target_actual_pct") or actual_exp_pct
 
     if critique:
-        st.markdown("###### AI Review of Your Existing Allocation Plan")
+        st.markdown("###### AI Critique of Your Existing Allocation Plan")
         st.info(critique)
     if rationale:
-        st.markdown("###### Recommended Updates & Rationale")
+        st.markdown("###### Benchmark Glide-Path Note")
         st.write(rationale)
     st.caption(
         f"Method: {'LLM (copilot backend)' if st.session_state.get('mf_target_used_llm') else 'Deterministic rule-based glide path'}"
     )
 
     comparison_rows = []
-    for b in BUCKETS:
+    for b in EXPOSURE_BUCKETS:
         actual_p = float(actual_pct.get(b, 0.0))
         plan_p = float(plan_pct.get(b, 0.0))
-        suggested_p = float(suggested_alloc.get(b, 0.0))
+        suggested_p = float(suggested_exp.get(b, 0.0))
         suggested_amt = total_mf * suggested_p / 100.0 if total_mf else 0.0
         comparison_rows.append({
-            "Bucket": b,
+            "Exposure Bucket": b,
             "Actual %": round(actual_p, 1),
             "Existing Plan %": round(plan_p, 1),
             "AI Suggested %": round(suggested_p, 1),
@@ -1837,58 +1995,26 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             "Change vs. Plan %": round(suggested_p - plan_p, 1),
             "Drift vs. Actual %": round(suggested_p - actual_p, 1),
         })
-
     st.markdown("###### 3-Way Comparison: Actual % vs. Existing Plan % vs. AI Suggested %")
-    ui.safe_dataframe(pd.DataFrame(comparison_rows), empty_message="No bucket data.")
-
-    fund_rows = []
-    for b in BUCKETS:
-        bucket_funds = [r for r in rows if r.get("bucket") == b]
-        bucket_mv = sum(float(r.get("market_value") or 0.0) for r in bucket_funds)
-        plan_p = float(plan_pct.get(b, 0.0))
-        suggested_p = float(suggested_alloc.get(b, 0.0))
-        plan_target_amt = total_mf * plan_p / 100.0 if total_mf else 0.0
-        suggested_target_amt = total_mf * suggested_p / 100.0 if total_mf else 0.0
-
-        if bucket_funds:
-            for r in bucket_funds:
-                mv_r = float(r.get("market_value") or 0.0)
-                share = (mv_r / bucket_mv) if bucket_mv > 0 else (1.0 / len(bucket_funds))
-                f_plan = plan_target_amt * share
-                f_sug = suggested_target_amt * share
-                fund_rows.append({
-                    "Bucket": b,
-                    "Scheme": r["scheme_name"],
-                    "Current ₹": round(mv_r, 0),
-                    "Plan Target ₹": round(f_plan, 0),
-                    "AI Suggested ₹": round(f_sug, 0),
-                    "Drift vs. Actual ₹": round(f_sug - mv_r, 0),
-                })
-        fund_rows.append({
-            "Bucket": b,
-            "Scheme": "── bucket subtotal ──",
-            "Current ₹": round(bucket_mv, 0),
-            "Plan Target ₹": round(plan_target_amt, 0),
-            "AI Suggested ₹": round(suggested_target_amt, 0),
-            "Drift vs. Actual ₹": round(suggested_target_amt - bucket_mv, 0),
-        })
-
-    st.markdown("###### Fund-Level Drift (Mapped to Your Schemes)")
-    ui.safe_dataframe(pd.DataFrame(fund_rows), empty_message="No funds to display.")
+    ui.safe_dataframe(pd.DataFrame(comparison_rows), empty_message="No exposure data.")
 
     b1, b2 = st.columns(2)
     with b1:
         if st.button("Adopt AI Suggested Plan for Rebalancing", key="adopt_ai_plan_btn", use_container_width=True):
-            st.session_state["mf_target_allocation"] = dict(suggested_alloc)
-            st.success("AI suggested plan adopted for Tab 4 Tax-Aware Rebalancing!")
+            st.session_state["mf_target_allocation"] = _exposure_to_fund_buckets(
+                suggested_exp, cur_fund_bucket_mv
+            )
+            st.success("AI suggested exposure plan mapped and adopted for Tab 4 Rebalancing!")
     with b2:
         if st.button("Overwrite Saved Existing Plan with AI Suggestion", key="overwrite_plan_btn", use_container_width=True):
             try:
-                save_allocation_plan(person_scope, suggested_alloc, datetime.now(UTC).isoformat())
+                save_allocation_plan(person_scope, suggested_exp, datetime.now(UTC).isoformat())
             except TypeError:
-                save_allocation_plan(person_scope, suggested_alloc)
-            st.session_state["mf_target_allocation"] = dict(suggested_alloc)
-            st.success(f"Saved existing allocation plan updated for {person_scope}!")
+                save_allocation_plan(person_scope, suggested_exp)
+            st.session_state["mf_target_allocation"] = _exposure_to_fund_buckets(
+                suggested_exp, cur_fund_bucket_mv
+            )
+            st.success(f"Saved existing exposure plan updated for {person_scope}!")
             st.rerun()
 
 
