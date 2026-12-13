@@ -2975,13 +2975,7 @@ def _render_section4_tax_plan(ctx: AppContext) -> None:
 
 
 def _legacy_summary_values(ctx: AppContext) -> dict:
-    """Canonical MF Value / Invested / Gain / MF XIRR for the top banner.
-
-    Reads from the same FIFO open-lot valuation (``_scheme_rows``) and pooled
-    money-weighted XIRR (``_portfolio_xirr``) as Section 1 & Section 2, so the
-    top-of-page cards always show identical Invested / Market Value / Gain /
-    XIRR for the selected Person.
-    """
+    """Canonical MF Value / Invested / Gain / MF XIRR for the top banner."""
     from app.pages.portfolio import _mf_scope
 
     _mf, _nav_by_scheme, mf_txs, _folder = _mf_scope(ctx)
@@ -2989,25 +2983,54 @@ def _legacy_summary_values(ctx: AppContext) -> dict:
         return {"mf_val": 0.0, "mf_inv": 0.0, "gain": 0.0, "xirr": None,
                 "has_data": False}
     _rows, _nav2, _gains, total_cost, total_mv, _txs = _scheme_rows(ctx)
-    _active_codes = {str(r.get('scheme_code') or '') for r in (_rows or []) if float(r.get('units') or 0) > 0.01}
-    _active_txs = [t for t in (_txs or mf_txs or []) if str(t.get('scheme_code') or '') in _active_codes]
-    _active_rows = [r for r in (_rows or []) if float(r.get('units') or 0) > 0.01 and float(r.get('market_value') or 0) > 0]
-    _active_codes = {str(r.get('scheme_code') or '') for r in _active_rows}
-    _active_txs = [t for t in (_txs or mf_txs or []) if str(t.get('scheme_code') or '') in _active_codes]
-    # Compute canonical portfolio Since Inception XIRR via pp_perf (matching Section 2 Total / Portfolio)
+    _active_rows = [
+        r for r in (_rows or [])
+        if float(r.get("units") or 0) > 0.01 and float(r.get("market_value") or 0) > 0
+    ]
+    _active_codes = {str(r.get("scheme_code") or "") for r in _active_rows}
+    _tx_pool = _txs or mf_txs or []
+    _active_txs = [
+        t for t in _tx_pool
+        if str(t.get("scheme_code") or "") in _active_codes
+    ] or list(_tx_pool)
+
     xirr_pct = None
     if _active_rows and _active_txs:
         try:
-            _isin_map = {str(r.get('scheme_code') or ''): str(r.get('isin') or '') for r in _active_rows if r.get('isin')}
-            _series_by = {c: pp_perf.normalise_nav_series(s) for c, s in _load_nav_series_map(list(_active_codes), _isin_map).items()}
-            _perf = pp_perf.personal_performance_summary(_active_rows, _active_txs, _series_by, date.today())
-            _tot_si = (_perf.get('total') or {}).get('since_inception_xirr')
+            _isin_map = {
+                str(r.get("scheme_code") or ""): str(r.get("isin") or "")
+                for r in _active_rows if r.get("isin")
+            }
+            _raw_map = _load_nav_series_map(list(_active_codes), _isin_map)
+            _series_by = {
+                c: pp_perf.normalise_nav_series(s)
+                for c, s in _raw_map.items()
+            }
+            _perf = pp_perf.personal_performance_summary(
+                _active_rows, _active_txs, _series_by, date.today()
+            )
+            _tot_si = (_perf.get("total") or {}).get("since_inception_xirr")
             if _tot_si is not None:
                 xirr_pct = round(float(_tot_si) * 100.0, 2)
         except Exception:
             xirr_pct = None
+
+    # Fallback to market-value-weighted XIRR across active schemes if summary XIRR is None
+    if xirr_pct is None and _active_rows:
+        _w_sum = 0.0
+        _wv_sum = 0.0
+        for r in _active_rows:
+            _rx = r.get("xirr_pct")
+            _mv = float(r.get("market_value") or 0.0)
+            if _rx is not None and _mv > 0:
+                _wv_sum += float(_rx) * _mv
+                _w_sum += _mv
+        if _w_sum > 0:
+            xirr_pct = round(_wv_sum / _w_sum, 2)
+
     if xirr_pct is None:
         xirr_pct = _portfolio_xirr(_active_txs, total_mv) if _active_txs else None
+
     return {
         "mf_val": float(total_mv),
         "mf_inv": float(total_cost),
