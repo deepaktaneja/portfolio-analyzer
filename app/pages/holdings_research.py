@@ -1755,6 +1755,22 @@ def _rule_based_target_allocation_with_liquidity(
     return out
 
 
+def _call_direct_advisor_llm(system_prompt: str, user_prompt: str) -> str | None:
+    """Call raw LLM completion via research.llm.LLMClient.generate(system_prompt, user_prompt)."""
+    try:
+        from research.llm import LLMClient
+
+        client = LLMClient()
+        res = client.generate(system_prompt=system_prompt, user_prompt=user_prompt)
+        text = getattr(res, "text", None) if not isinstance(res, str) else res
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+    except Exception:  # noqa: BLE001, S110
+        pass
+    return None
+
+
+
 def _ai_recommend_allocation(
     age: int,
     risk: str,
@@ -1769,57 +1785,213 @@ def _ai_recommend_allocation(
     total_mf: float = 0.0,
     family_plan: dict[str, float] | None = None,
 ) -> tuple[dict[str, float], str, dict[str, str], bool]:
-    """Review Existing Two-Tier MF Allocation Plan vs. Actual Look-Through Exposure."""
+    """Review Existing Two-Tier MF Allocation Plan vs. Actual Look-Through Exposure.
+
+    Evaluates Tier 1 (Equity vs. Debt & Arbitrage) and Tier 2 (Within-Equity = 100%
+    across Large Cap, Mid Cap, Small Cap, International) directly without invoking
+    the portfolio execution engine.
+    """
     alloc = _rule_based_target_allocation_with_liquidity(
         age, risk, horizon, target_return, liquidity_buffer_lakh=liquidity_buffer_lakh, total_mf=total_mf
     )
     eq_sug, within_eq_sug = _overall_to_two_tier(alloc)
     debt_sug = round(100.0 - eq_sug, 1)
+
     rationale = (
-        f"For a {age}-year-old {risk.lower()} investor over a {horizon}-year horizon "
-        f"(liquidity buffer ₹{liquidity_buffer_lakh:.1f}L), the rule-based glide path sets "
-        f"{eq_sug:.1f}% Equity : {debt_sug:.1f}% Debt & Arbitrage, with the Equity sleeve split "
-        f"{within_eq_sug['Large Cap']:.1f}% Large, {within_eq_sug['Mid Cap']:.1f}% Mid, "
-        f"{within_eq_sug['Small Cap']:.1f}% Small, and {within_eq_sug['International']:.1f}% International."
+        f"Glide-path benchmark for Age {age}, {risk} risk, {horizon}-year horizon "
+        f"(liquidity buffer ₹{liquidity_buffer_lakh:.1f}L): **{eq_sug:.1f}% Equity : {debt_sug:.1f}% Debt & Arbitrage** "
+        f"| Within-Equity (100%): Large {within_eq_sug['Large Cap']:.1f}%, Mid {within_eq_sug['Mid Cap']:.1f}%, "
+        f"Small {within_eq_sug['Small Cap']:.1f}%, International {within_eq_sug['International']:.1f}%."
     )
-    critique = ""
+
+    eq_act, within_eq_act = _overall_to_two_tier(actual_pct) if actual_pct else (0.0, {b: 0.0 for b in ("Large Cap", "Mid Cap", "Small Cap", "International")})
+    debt_act = round(100.0 - eq_act, 1)
+
     if existing_plan:
         eq_plan, within_eq_plan = _overall_to_two_tier(existing_plan)
         debt_plan = round(100.0 - eq_plan, 1)
+        eq_gap_vs_bench = round(eq_plan - eq_sug, 1)
+        eq_drift_vs_act = round(eq_plan - eq_act, 1)
+        cap_notes = []
+        for cap in ("Large Cap", "Mid Cap", "Small Cap", "International"):
+            d_cap = round(within_eq_plan[cap] - within_eq_act[cap], 1)
+            if abs(d_cap) >= 2.0:
+                direction = "underweight" if d_cap > 0 else "overweight"
+                cap_notes.append(f"{cap} is {abs(d_cap):.1f}pp {direction} within equity ({within_eq_act[cap]:.1f}% actual vs. {within_eq_plan[cap]:.1f}% plan)")
+        cap_summary = "; ".join(cap_notes) if cap_notes else "within-equity cap weights are closely aligned with actuals"
+        fam_note = ""
+        if family_plan:
+            fam_eq, _ = _overall_to_two_tier(family_plan)
+            fam_note = f" Compared to the overall Family policy ({fam_eq:.1f}% : {100.0 - fam_eq:.1f}%), this scope is {eq_plan - fam_eq:+.1f}pp on Equity."
         critique = (
-            f"Your existing MF policy targets {eq_plan:.1f}% Equity : {debt_plan:.1f}% Debt & Arbitrage "
-            f"(Within-Equity: {within_eq_plan['Large Cap']:.1f}% Large / {within_eq_plan['Mid Cap']:.1f}% Mid / "
-            f"{within_eq_plan['Small Cap']:.1f}% Small / {within_eq_plan['International']:.1f}% Intl), "
-            f"compared to the rule-based benchmark of {eq_sug:.1f}% : {debt_sug:.1f}%."
+            f"**1. Asset Class Ratio (Equity : Debt & Arbitrage):** Your plan sets **{eq_plan:.1f}% : {debt_plan:.1f}%** "
+            f"(vs. actual look-through **{eq_act:.1f}% : {debt_act:.1f}%**, drift {eq_drift_vs_act:+.1f}pp on Equity) "
+            f"and sits {eq_gap_vs_bench:+.1f}pp vs. the {eq_sug:.1f}% : {debt_sug:.1f}% profile benchmark.{fam_note}\n\n"
+            f"**2. Within-Equity Cap & International Split (100% Equity Sleeve):** Your target split is "
+            f"**{within_eq_plan['Large Cap']:.1f}% Large / {within_eq_plan['Mid Cap']:.1f}% Mid / "
+            f"{within_eq_plan['Small Cap']:.1f}% Small / {within_eq_plan['International']:.1f}% International**. "
+            f"Currently, {cap_summary}.\n\n"
+            f"**3. Tax-Aware Execution Guidance:** Use your ₹1.25L annual LTCG exemption per PAN to trim overweight buckets "
+            f"without triggering 12.5% LTCG tax, and route fresh SIPs/lumpsums into the underweight sleeves."
         )
+    else:
+        critique = (
+            f"Actual look-through exposure is **{eq_act:.1f}% Equity : {debt_act:.1f}% Debt & Arbitrage** "
+            f"(Within-Equity: {within_eq_act['Large Cap']:.1f}% Large / {within_eq_act['Mid Cap']:.1f}% Mid / "
+            f"{within_eq_act['Small Cap']:.1f}% Small / {within_eq_act['International']:.1f}% International). "
+            f"Save a Stage 1 Existing Plan to evaluate drift against your target policy."
+        )
+
     used_llm = False
-    if _llm_available():
-        try:
-            person_label = getattr(ctx.filters, "person_name", None) or "All people (Family)"
-            family_ctx = f" Overall Family Policy: {family_plan}." if family_plan else ""
-            eq_plan_v, within_eq_plan_v = _overall_to_two_tier(existing_plan) if existing_plan else (0.0, {})
-            eq_act_v, within_eq_act_v = _overall_to_two_tier(actual_pct) if actual_pct else (0.0, {})
-            question = (
-                f"You are reviewing a two-tier Mutual Fund allocation policy for {person_label} "
-                f"(MF corpus ₹{total_mf:,.0f}; direct equity excluded). "
-                f"Investor profile: Age {age}, Risk {risk}, Horizon {horizon}y, Target Return {target_return}% p.a., "
-                f"Liquidity buffer ₹{liquidity_buffer_lakh:.1f}L. Notes: {goals_notes or 'None'}. "
-                f"Actual Look-Through: {eq_act_v:.1f}% Equity : {100.0 - eq_act_v:.1f}% Debt, "
-                f"Within-Equity (100%): {within_eq_act_v}. "
-                f"Existing Plan: {eq_plan_v:.1f}% Equity : {100.0 - eq_plan_v:.1f}% Debt, "
-                f"Within-Equity (100%): {within_eq_plan_v}. Overall Drift (Plan - Actual pp): {drift_pct}.{family_ctx} "
-                f"Baseline glide-path benchmark (overall %): {alloc}. "
-                "Provide a concise 3-4 sentence critique evaluating both the Equity:Debt ratio and the "
-                "Within-Equity cap/international split (out of 100% equity), and note any warranted adjustments."
-            )
-            resp = copilot_answer(question, app_ctx=ctx)
-            md = getattr(resp, "answer_markdown", None) or ""
-            if md.strip():
-                critique = md.strip()
-                used_llm = True
-        except Exception:  # noqa: BLE001, S110
-            pass
+    person_label = getattr(ctx.filters, "person_name", None) or "All people (Family)"
+    sys_prompt = (
+        "You are an Indian Mutual Fund portfolio allocation advisor. Critique ONLY the user's two-tier MF allocation plan "
+        "(Tier 1: Equity vs. Debt & Arbitrage; Tier 2: Within-Equity = 100% split across Large Cap, Mid Cap, Small Cap, International). "
+        "Do NOT treat the existing MF corpus as 'new cash', do NOT output JSON/tool execution logs, and keep your review "
+        "concise (3 short bullet points covering Equity:Debt ratio, Within-Equity cap/international split, and Indian tax-aware rebalancing)."
+    )
+    eq_p_v, w_p_v = _overall_to_two_tier(existing_plan) if existing_plan else (eq_act, within_eq_act)
+    user_prompt = (
+        f"Scope: {person_label} | MF Corpus: ₹{total_mf:,.0f} (Direct equity excluded)\n"
+        f"Profile: Age {age}, Risk {risk}, Horizon {horizon} yrs, Target Return {target_return}% p.a., Liquidity Buffer ₹{liquidity_buffer_lakh:.1f}L\n"
+        f"Goals/Notes: {goals_notes or 'Maintain disciplined Equity:Debt and cap weights'}\n"
+        f"Actual Look-Through: {eq_act:.1f}% Equity : {debt_act:.1f}% Debt & Arbitrage | Within-Equity (100%): {within_eq_act}\n"
+        f"User Existing Plan: {eq_p_v:.1f}% Equity : {100.0 - eq_p_v:.1f}% Debt & Arbitrage | Within-Equity (100%): {w_p_v}\n"
+        f"Family Policy (if individual scope): {family_plan or 'N/A (Family scope)'}\n"
+        f"Profile Glide-Path Benchmark: {eq_sug:.1f}% Equity : {debt_sug:.1f}% Debt & Arbitrage | Within-Equity (100%): {within_eq_sug}"
+    )
+    llm_reply = _call_direct_advisor_llm(sys_prompt, user_prompt)
+    if llm_reply:
+        critique = llm_reply
+        used_llm = True
+
     return alloc, rationale, {"critique": critique}, used_llm
+
+
+def _build_tax_aware_rebalance_plan(
+    rows: list[dict],
+    actual_exp_mv: dict[str, float],
+    target_exp_pct: dict[str, float],
+    total_mf: float,
+    ltcg_exempt_limit: float = 1_25_000.0,
+) -> tuple[list[dict], dict[str, float]]:
+    """Compute a buy-biased, LTCG-capped (₹1.25L) rebalancing plan across EXPOSURE_BUCKETS.
+
+    - Overweight buckets: only sell up to the amount whose proportional unrealized gain
+      stays within ``ltcg_exempt_limit`` (₹1.25L); hold the rest to avoid taxable LTCG.
+    - Underweight buckets: allocate harvested proceeds + fresh capital / SIPs proportionally
+      to close the shortfall without forced taxable selling.
+    """
+    # Estimate unrealized gain ratio per exposure bucket from scheme rows
+    bucket_mv_sum = {b: 0.0 for b in EXPOSURE_BUCKETS}
+    bucket_gain_sum = {b: 0.0 for b in EXPOSURE_BUCKETS}
+    for r in rows or []:
+        mv = float(r.get("market_value") or 0.0)
+        if mv <= 0:
+            continue
+        cost = float(r.get("cost") or 0.0)
+        gain = max(0.0, float(r.get("unrealized") if r.get("unrealized") is not None else (mv - cost)))
+        b = r.get("bucket")
+        if b in ("Large Cap", "Mid Cap", "Small Cap", "International"):
+            bucket_mv_sum[b] += mv
+            bucket_gain_sum[b] += gain
+        elif b in ("Debt", "Arbitrage"):
+            bucket_mv_sum["Debt & Arbitrage"] += mv
+            bucket_gain_sum["Debt & Arbitrage"] += gain
+        elif b == "Hybrid":
+            bucket_mv_sum["Large Cap"] += mv * 0.65
+            bucket_gain_sum["Large Cap"] += gain * 0.65
+            bucket_mv_sum["Debt & Arbitrage"] += mv * 0.35
+            bucket_gain_sum["Debt & Arbitrage"] += gain * 0.35
+
+    gain_ratio = {
+        b: (bucket_gain_sum[b] / bucket_mv_sum[b]) if bucket_mv_sum[b] > 0 else 0.15
+        for b in EXPOSURE_BUCKETS
+    }
+
+    # First pass: cap total LTCG harvested across all overweight buckets at ₹1.25L
+    remaining_ltcg_budget = float(ltcg_exempt_limit)
+    sells_by_bucket = {b: 0.0 for b in EXPOSURE_BUCKETS}
+    est_ltcg_by_bucket = {b: 0.0 for b in EXPOSURE_BUCKETS}
+    drifts = {}
+    target_mvs = {}
+
+    for b in EXPOSURE_BUCKETS:
+        act = float(actual_exp_mv.get(b, 0.0))
+        tgt = float(total_mf) * float(target_exp_pct.get(b, 0.0)) / 100.0
+        target_mvs[b] = tgt
+        drifts[b] = tgt - act  # positive = underweight (buy), negative = overweight (sell/hold)
+
+    # Sort overweight buckets by smallest gain ratio first so we harvest maximum ₹ per ₹1 of LTCG
+    overweight_buckets = sorted(
+        [b for b in EXPOSURE_BUCKETS if drifts[b] < -1.0],
+        key=lambda k: gain_ratio[k],
+    )
+    for b in overweight_buckets:
+        overweight_amt = abs(drifts[b])
+        gr = gain_ratio[b]
+        if gr <= 0.001:
+            sell_amt = overweight_amt
+            ltcg_used = 0.0
+        else:
+            max_tax_free_sell = remaining_ltcg_budget / gr
+            sell_amt = min(overweight_amt, max_tax_free_sell)
+            ltcg_used = sell_amt * gr
+        sells_by_bucket[b] = round(sell_amt, 0)
+        est_ltcg_by_bucket[b] = round(ltcg_used, 0)
+        remaining_ltcg_budget = max(0.0, remaining_ltcg_budget - ltcg_used)
+
+    total_harvested = sum(sells_by_bucket.values())
+    underweight_buckets = [b for b in EXPOSURE_BUCKETS if drifts[b] > 1.0]
+    total_underweight = sum(drifts[b] for b in underweight_buckets)
+
+    # Second pass: deploy harvested cash first, then fresh capital / SIP to close underweight gaps
+    table_rows = []
+    for b in EXPOSURE_BUCKETS:
+        act = float(actual_exp_mv.get(b, 0.0))
+        tgt = target_mvs[b]
+        drift = drifts[b]
+        if drift < -1.0:
+            sell_amt = sells_by_bucket[b]
+            held_amt = max(0.0, abs(drift) - sell_amt)
+            action = (
+                "Sell (Within ₹1.25L LTCG)"
+                if held_amt < 1.0
+                else "Partial Sell + Hold Excess (Tax Cap)"
+            )
+            buy_harvest = 0.0
+            fresh_buy = 0.0
+        elif drift > 1.0:
+            share = (drift / total_underweight) if total_underweight > 0 else 0.0
+            buy_harvest = min(drift, total_harvested * share)
+            fresh_buy = max(0.0, drift - buy_harvest)
+            sell_amt = 0.0
+            action = "Buy (Harvest + Fresh SIP/Lumpsum)" if buy_harvest > 0 else "Buy via Fresh Capital / SIP"
+        else:
+            sell_amt = 0.0
+            buy_harvest = 0.0
+            fresh_buy = 0.0
+            action = "On Target (Hold)"
+
+        table_rows.append({
+            "Exposure Bucket": b,
+            "Actual ₹": round(act, 0),
+            "Target ₹": round(tgt, 0),
+            "Drift ₹": round(drift, 0),
+            "Action": action,
+            "Tax-Free Sell ₹": round(sell_amt, 0),
+            "Est. LTCG ₹": round(est_ltcg_by_bucket[b], 0),
+            "Buy via Harvest ₹": round(buy_harvest, 0),
+            "Fresh Buy / SIP ₹": round(fresh_buy, 0),
+        })
+
+    summary = {
+        "total_tax_free_sell": round(total_harvested, 0),
+        "total_est_ltcg": round(sum(est_ltcg_by_bucket.values()), 0),
+        "total_fresh_buy": round(sum(r["Fresh Buy / SIP ₹"] for r in table_rows), 0),
+        "ltcg_limit": ltcg_exempt_limit,
+    }
+    return table_rows, summary
 
 
 def _render_section2_ai_target(ctx: AppContext) -> None:
@@ -1992,6 +2164,33 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         })
     st.markdown("###### Current Look-Through Actual (Matches Section 1 Pie) vs. Existing Plan Drift")
     ui.safe_dataframe(pd.DataFrame(drift_rows), empty_message="No exposure data.")
+
+    if st.button(
+        "Tax-Aware Rebalancing Plan (₹1.25L LTCG Cap · Buy-First)",
+        key="sec2_tax_aware_rebalance_btn",
+        type="primary",
+        use_container_width=True,
+        help="Avoids selling overweight funds beyond the ₹1.25L LTCG exemption and rebalances primarily by buying underweight buckets.",
+    ):
+        if not is_valid_plan:
+            st.warning(f"Within-Equity splits sum to {within_eq_sum}%. Adjust them to 100.0% first.")
+        else:
+            st.session_state["mf_target_allocation"] = _exposure_to_fund_buckets(
+                existing_plan_pct, cur_fund_bucket_mv
+            )
+            st.session_state["sec2_show_tax_rebalance"] = True
+
+    if st.session_state.get("sec2_show_tax_rebalance") and is_valid_plan:
+        rebal_rows, rebal_sum = _build_tax_aware_rebalance_plan(
+            rows, actual_exp_mv, existing_plan_pct, total_mf, ltcg_exempt_limit=1_25_000.0
+        )
+        st.markdown("###### Tax-Aware Rebalancing Plan (Max ₹1.25L LTCG Harvest + Buy-First Top-Up)")
+        r1, r2, r3 = st.columns(3)
+        r1.metric("Tax-Free Sell (LTCG Harvest)", _fmt_inr_l_cr(rebal_sum["total_tax_free_sell"]))
+        r2.metric("Est. Realized LTCG (Cap ₹1.25L)", f"₹{rebal_sum['total_est_ltcg']:,.0f}")
+        r3.metric("Fresh Buy / SIP Required", _fmt_inr_l_cr(rebal_sum["total_fresh_buy"]))
+        ui.safe_dataframe(pd.DataFrame(rebal_rows), empty_message="No rebalancing actions needed.")
+
 
     # ===================================================================
     # STAGE 2: Investor Profile & Context Inputs (MF-Only)
