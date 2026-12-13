@@ -536,15 +536,18 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
         if valuation:
             vh = valuation.get(code)
             if vh is None:
+                # Only zero out an absent scheme if its specific folio (or its exact AMC
+                # present in `valuation`, e.g., HDFC) is covered by the loaded valuation snapshot.
+                # Separate CAMS/KFintech statements for other folios/AMCs (e.g., PPFAS) keep
+                # their transaction-derived units (and are still filtered by tx_net_units <= 0.01).
                 r_amc = _amc_norm_key(str(r.get("scheme_name") or ""))
-                # CAMS-serviced AMCs: if a CAMS valuation snapshot is loaded and this
-                # CAMS-serviced scheme is absent from it, the holding was redeemed/switched out.
-                cams_amcs = {
-                    "HDFC", "PPFAS", "ICICI", "SBI", "KOTAK", "ABSL", "DSP",
-                    "TATA", "HSBC", "FRANKLIN", "IDFC", "BANDHAN", "UNION",
-                    "WHITEOAK", "HELIOS", "NAVI", "MAHINDRA",
+                r_folio = str(r.get("folio") or "").strip()
+                val_folios = {
+                    str(v.get("folio") or "").strip()
+                    for v in valuation.values()
+                    if isinstance(v, dict) and v.get("folio")
                 }
-                if r_amc and (r_amc in val_amcs or r_amc in cams_amcs):
+                if (r_folio and r_folio in val_folios) or (r_amc and r_amc in val_amcs):
                     r["units"] = 0.0
                     r["market_value"] = 0.0
                     r["cost"] = 0.0
