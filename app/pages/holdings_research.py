@@ -2991,9 +2991,23 @@ def _legacy_summary_values(ctx: AppContext) -> dict:
     _rows, _nav2, _gains, total_cost, total_mv, _txs = _scheme_rows(ctx)
     _active_codes = {str(r.get('scheme_code') or '') for r in (_rows or []) if float(r.get('units') or 0) > 0.01}
     _active_txs = [t for t in (_txs or mf_txs or []) if str(t.get('scheme_code') or '') in _active_codes]
-    _active_codes = {str(r.get('scheme_code') or '') for r in (_rows or []) if float(r.get('units') or 0) > 0.01}
+    _active_rows = [r for r in (_rows or []) if float(r.get('units') or 0) > 0.01 and float(r.get('market_value') or 0) > 0]
+    _active_codes = {str(r.get('scheme_code') or '') for r in _active_rows}
     _active_txs = [t for t in (_txs or mf_txs or []) if str(t.get('scheme_code') or '') in _active_codes]
-    xirr_pct = _portfolio_xirr(_active_txs, total_mv) if _active_txs else None
+    # Compute canonical portfolio Since Inception XIRR via pp_perf (matching Section 2 Total / Portfolio)
+    xirr_pct = None
+    if _active_rows and _active_txs:
+        try:
+            _isin_map = {str(r.get('scheme_code') or ''): str(r.get('isin') or '') for r in _active_rows if r.get('isin')}
+            _series_by = {c: pp_perf.normalise_nav_series(s) for c, s in _load_nav_series_map(list(_active_codes), _isin_map).items()}
+            _perf = pp_perf.personal_performance_summary(_active_rows, _active_txs, _series_by, date.today())
+            _tot_si = (_perf.get('total') or {}).get('since_inception_xirr')
+            if _tot_si is not None:
+                xirr_pct = round(float(_tot_si) * 100.0, 2)
+        except Exception:
+            xirr_pct = None
+    if xirr_pct is None:
+        xirr_pct = _portfolio_xirr(_active_txs, total_mv) if _active_txs else None
     return {
         "mf_val": float(total_mv),
         "mf_inv": float(total_cost),
