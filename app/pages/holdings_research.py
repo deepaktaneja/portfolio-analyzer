@@ -3236,24 +3236,50 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
     # Normalise NAV series into (date, nav) tuples for the analytics layer.
     series_by = {c: pp_perf.normalise_nav_series(s) for c, s in series_by.items()}
 
-    # Fallback: if a raw CAMS/KFintech code (e.g. PPLFGZ) had no cached NAV series by code/ISIN,
-    # try resolving by scheme_name via mf.data / AMFI lookup or seed terminal (as_of, nav) from row.
+    # Fallback: if a raw CAMS/KFintech code (e.g. PPLFGZ, PP001ZG, PPAFDG) had no cached NAV
+    # series by code/ISIN, resolve its AMFI scheme code via known aliases + scheme-name lookup
+    # so trailing 1Y/2Y/3Y/5Y/7Y XIRRs have full multi-year historical NAVs.
+    known_amfi_map = {
+        "PPLFGZ": ("143269", "INF879O01068"),   # Parag Parikh Liquid Fund - Direct Plan - Growth
+        "PP001ZG": ("122639", "INF879O01027"),  # Parag Parikh Flexi Cap Fund - Direct Plan - Growth
+        "PPAFDG": ("152109", "INF879O01225"),   # Parag Parikh Arbitrage Fund - Direct Plan - Growth
+    }
     row_by_code = {str(r.get("scheme_code") or ""): r for r in (rows or []) if r.get("scheme_code")}
     for c in codes:
-        if series_by.get(c):
+        if len(series_by.get(c) or []) >= 2:
             continue
+        cu = str(c).strip().upper()
         r_info = row_by_code.get(str(c)) or {}
         s_name = str(r_info.get("scheme_name") or "").strip()
         resolved_series = []
-        if s_name:
+
+        # A) Direct alias map (code + ISIN)
+        if cu in known_amfi_map:
+            amfi_c, isin_c = known_amfi_map[cu]
+            extra = _load_nav_series_map([amfi_c], {amfi_c: isin_c}).get(amfi_c) or []
+            resolved_series = pp_perf.normalise_nav_series(extra)
+
+        # B) Name-based AMFI lookup (expanding abbreviations like LF -> Liquid Fund)
+        if not resolved_series and s_name:
             try:
-                from mf.data import resolve_amfi_code
-                amfi_c = resolve_amfi_code(s_name)
-                if amfi_c and str(amfi_c) != str(c):
-                    extra = _load_nav_series_map([str(amfi_c)], isin_by_code).get(str(amfi_c)) or []
-                    resolved_series = pp_perf.normalise_nav_series(extra)
+                import mf.data as mf_data
+                expanded = (
+                    s_name.replace(" LF ", " Liquid Fund ")
+                    .replace(" Pl ", " Plan ")
+                    .replace(" Dir ", " Direct ")
+                )
+                for fn_name in ("resolve_amfi_scheme_code", "resolve_amfi_code", "search_amfi_code", "find_scheme_code"):
+                    fn = getattr(mf_data, fn_name, None)
+                    if callable(fn):
+                        amfi_c = fn(expanded) or fn(s_name)
+                        if amfi_c and str(amfi_c) != str(c):
+                            extra = _load_nav_series_map([str(amfi_c)], isin_by_code).get(str(amfi_c)) or []
+                            resolved_series = pp_perf.normalise_nav_series(extra)
+                            if resolved_series:
+                                break
             except Exception:
                 pass
+
         if not resolved_series and float(r_info.get("nav") or 0) > 0:
             resolved_series = [(date.today(), float(r_info["nav"]))]
         if resolved_series:
