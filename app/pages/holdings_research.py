@@ -537,7 +537,14 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
             vh = valuation.get(code)
             if vh is None:
                 r_amc = _amc_norm_key(str(r.get("scheme_name") or ""))
-                if r_amc and r_amc in val_amcs:
+                # CAMS-serviced AMCs: if a CAMS valuation snapshot is loaded and this
+                # CAMS-serviced scheme is absent from it, the holding was redeemed/switched out.
+                cams_amcs = {
+                    "HDFC", "PPFAS", "ICICI", "SBI", "KOTAK", "ABSL", "DSP",
+                    "TATA", "HSBC", "FRANKLIN", "IDFC", "BANDHAN", "UNION",
+                    "WHITEOAK", "HELIOS", "NAVI", "MAHINDRA",
+                }
+                if r_amc and (r_amc in val_amcs or r_amc in cams_amcs):
                     r["units"] = 0.0
                     r["market_value"] = 0.0
                     r["cost"] = 0.0
@@ -2950,7 +2957,7 @@ def _legacy_summary_values(ctx: AppContext) -> dict:
         return {"mf_val": 0.0, "mf_inv": 0.0, "gain": 0.0, "xirr": None,
                 "has_data": False}
     _rows, _nav2, _gains, total_cost, total_mv, _txs = _scheme_rows(ctx)
-    xirr_pct = _portfolio_xirr(mf_txs, total_mv) if mf_txs else None
+    xirr_pct = _portfolio_xirr([t for t in (mf_txs or []) if str(t.get('scheme_code') or '') in {str(r.get('scheme_code') or '') for r in (rows or []) if float(r.get('units') or 0) > 0.01}], total_mv) if mf_txs else None
     return {
         "mf_val": float(total_mv),
         "mf_inv": float(total_cost),
