@@ -472,35 +472,56 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
         or mf.get("valuation_holdings")
         or {}
     )
-    if valuation:
-        for r in rows:
-            code = str(r.get("scheme_code") or "").upper()
+    # Net units from transaction ledger per canonical scheme_code
+    tx_net_units: dict[str, float] = {}
+    for t in (mf_txs or []):
+        tc = str(t.get("scheme_code") or "").strip().upper()
+        if not tc:
+            continue
+        side = str(t.get("side") or "").strip().upper()
+        u = abs(float(t.get("units") or 0))
+        if any(k in side for k in ("PURCHASE", "SIP", "SWITCH_IN", "STP_IN", "MERGER_IN", "BUY", "BONUS", "REINVEST", "ALLOT")):
+            tx_net_units[tc] = tx_net_units.get(tc, 0.0) + u
+        elif any(k in side for k in ("REDEMP", "SWITCH_OUT", "STP_OUT", "MERGER_OUT", "SWP", "SELL", "WITHDRAW")):
+            tx_net_units[tc] = tx_net_units.get(tc, 0.0) - u
+
+    def _amc_norm_key(s: str) -> str:
+        u = (s or "").upper()
+        for alias, key in (
+            ("PPFAS", "PPFAS"), ("PARAG PARIKH", "PPFAS"),
+            ("ADITYA BIRLA", "ABSL"), ("ABSL", "ABSL"),
+            ("NIPPON", "NIPPON"), ("RELIANCE", "NIPPON"),
+            ("ICICI", "ICICI"), ("HDFC", "HDFC"), ("SBI", "SBI"),
+            ("AXIS", "AXIS"), ("KOTAK", "KOTAK"), ("MIRAE", "MIRAE"),
+            ("UTI", "UTI"), ("DSP", "DSP"), ("TATA", "TATA"),
+            ("MOTILAL", "MOTILAL"), ("FRANKLIN", "FRANKLIN"),
+        ):
+            if alias in u:
+                return key
+        return (u.split(" - ")[0]).strip()
+
+    val_amcs = {
+        _amc_norm_key(str(v.get("scheme_name") or "") + " " + str(v.get("amc") or ""))
+        for v in (valuation or {}).values()
+        if isinstance(v, dict)
+    }
+    val_amcs.discard("")
+
+    for r in rows:
+        code = str(r.get("scheme_code") or "").strip().upper()
+        # If transaction ledger exists for this scheme and shows net <= 0.01 units, it is fully sold.
+        if code in tx_net_units and tx_net_units[code] <= 0.01:
+            r["units"] = 0.0
+            r["market_value"] = 0.0
+            r["cost"] = 0.0
+            r["unrealized"] = 0.0
+            r["nav"] = 0.0
+            continue
+
+        if valuation:
             vh = valuation.get(code)
             if vh is None:
-                # Match by AMC alias (e.g. PPFAS <-> Parag Parikh) against the registrar
-                # valuation snapshot so fully redeemed / switched-out funds never retain
-                # stale transaction-derived units.
-                def _amc_norm_key(s: str) -> str:
-                    u = (s or "").upper()
-                    for alias, key in (
-                        ("PPFAS", "PPFAS"), ("PARAG PARIKH", "PPFAS"),
-                        ("ADITYA BIRLA", "ABSL"), ("ABSL", "ABSL"),
-                        ("NIPPON", "NIPPON"), ("RELIANCE", "NIPPON"),
-                        ("ICICI", "ICICI"), ("HDFC", "HDFC"), ("SBI", "SBI"),
-                        ("AXIS", "AXIS"), ("KOTAK", "KOTAK"), ("MIRAE", "MIRAE"),
-                        ("UTI", "UTI"), ("DSP", "DSP"), ("TATA", "TATA"),
-                        ("MOTILAL", "MOTILAL"), ("FRANKLIN", "FRANKLIN"),
-                    ):
-                        if alias in u:
-                            return key
-                    return (u.split(" - ")[0]).strip()
-
                 r_amc = _amc_norm_key(str(r.get("scheme_name") or ""))
-                val_amcs = {
-                    _amc_norm_key(str(v.get("scheme_name") or ""))
-                    for v in valuation.values()
-                    if isinstance(v, dict) and v.get("scheme_name")
-                }
                 if r_amc and r_amc in val_amcs:
                     r["units"] = 0.0
                     r["market_value"] = 0.0
@@ -511,17 +532,14 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
             v_units = float(vh.get("units") or 0)
             v_mv = float(vh.get("market_value") or 0)
             v_nav = vh.get("nav")
-            is_active = (v_units > 0.01) or (v_mv > 100)
+            is_active = (v_units > 0.01) and (v_mv > 100 or not v_nav)
             if not is_active:
-                # Exited scheme per registrar valuation (zero-balance row).
                 r["units"] = 0.0
                 r["market_value"] = 0.0
                 r["cost"] = 0.0
                 r["unrealized"] = 0.0
                 r["nav"] = 0.0
                 continue
-            # Active scheme: reconcile units to the valuation snapshot while
-            # preserving FIFO lot cost basis (cost stays as computed).
             r["units"] = round(v_units, 4)
             if v_mv > 0:
                 r["market_value"] = round(v_mv, 2)
