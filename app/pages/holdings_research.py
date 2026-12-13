@@ -477,8 +477,22 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
             code = str(r.get("scheme_code") or "").upper()
             vh = valuation.get(code)
             if vh is None:
-                # Absent from CAMS valuation snapshot (e.g., KFintech-serviced AMC like Axis):
-                # keep transaction-derived holdings intact (never substring-match across schemes/AMCs).
+                # Only preserve transaction-derived holdings when the scheme's AMC is NOT
+                # covered by the registrar valuation snapshot (e.g., KFintech-serviced AMC).
+                # If the AMC IS present in `valuation` (e.g., HDFC in CAMS) and this scheme
+                # is absent, it was redeemed/merged out and has zero active units.
+                r_amc = (str(r.get("scheme_name") or "").split(" - ")[0]).strip().upper()
+                val_amcs = {
+                    (str(v.get("scheme_name") or "").split(" - ")[0]).strip().upper()
+                    for v in valuation.values()
+                    if isinstance(v, dict) and v.get("scheme_name")
+                }
+                if r_amc and any(r_amc in va or va in r_amc for va in val_amcs if len(va) >= 3):
+                    r["units"] = 0.0
+                    r["market_value"] = 0.0
+                    r["cost"] = 0.0
+                    r["unrealized"] = 0.0
+                    r["nav"] = 0.0
                 continue
             v_units = float(vh.get("units") or 0)
             v_mv = float(vh.get("market_value") or 0)
@@ -1888,6 +1902,128 @@ def _ai_recommend_allocation(
         used_llm = True
 
     return alloc, rationale, {"critique": critique}, used_llm
+
+
+def _build_tax_aware_rebalance_plan(
+    rows: list[dict],
+    actual_exp_mv: dict[str, float],
+    target_exp_pct: dict[str, float],
+    total_mf: float,
+    ltcg_exempt_limit: float = 1_25_000.0,
+) -> tuple[list[dict], dict[str, float]]:
+    """Compute a buy-biased, LTCG-capped (₹1.25L) rebalancing plan across EXPOSURE_BUCKETS.
+
+    - Overweight buckets: only sell up to the amount whose proportional unrealized gain
+      stays within ``ltcg_exempt_limit`` (₹1.25L); hold the rest to avoid taxable LTCG.
+    - Underweight buckets: allocate harvested proceeds + fresh capital / SIPs proportionally
+      to close the shortfall without forced taxable selling.
+    """
+    bucket_mv_sum = {b: 0.0 for b in EXPOSURE_BUCKETS}
+    bucket_gain_sum = {b: 0.0 for b in EXPOSURE_BUCKETS}
+    for r in rows or []:
+        mv = float(r.get("market_value") or 0.0)
+        if mv <= 0:
+            continue
+        cost = float(r.get("cost") or 0.0)
+        gain = max(0.0, float(r.get("unrealized") if r.get("unrealized") is not None else (mv - cost)))
+        b = r.get("bucket")
+        if b in ("Large Cap", "Mid Cap", "Small Cap", "International"):
+            bucket_mv_sum[b] += mv
+            bucket_gain_sum[b] += gain
+        elif b in ("Debt", "Arbitrage"):
+            bucket_mv_sum["Debt & Arbitrage"] += mv
+            bucket_gain_sum["Debt & Arbitrage"] += gain
+        elif b == "Hybrid":
+            bucket_mv_sum["Large Cap"] += mv * 0.65
+            bucket_gain_sum["Large Cap"] += gain * 0.65
+            bucket_mv_sum["Debt & Arbitrage"] += mv * 0.35
+            bucket_gain_sum["Debt & Arbitrage"] += gain * 0.35
+
+    gain_ratio = {
+        b: (bucket_gain_sum[b] / bucket_mv_sum[b]) if bucket_mv_sum[b] > 0 else 0.15
+        for b in EXPOSURE_BUCKETS
+    }
+
+    remaining_ltcg_budget = float(ltcg_exempt_limit)
+    sells_by_bucket = {b: 0.0 for b in EXPOSURE_BUCKETS}
+    est_ltcg_by_bucket = {b: 0.0 for b in EXPOSURE_BUCKETS}
+    drifts = {}
+    target_mvs = {}
+
+    for b in EXPOSURE_BUCKETS:
+        act = float(actual_exp_mv.get(b, 0.0))
+        tgt = float(total_mf) * float(target_exp_pct.get(b, 0.0)) / 100.0
+        target_mvs[b] = tgt
+        drifts[b] = tgt - act
+
+    overweight_buckets = sorted(
+        [b for b in EXPOSURE_BUCKETS if drifts[b] < -1.0],
+        key=lambda k: gain_ratio[k],
+    )
+    for b in overweight_buckets:
+        overweight_amt = abs(drifts[b])
+        gr = gain_ratio[b]
+        if gr <= 0.001:
+            sell_amt = overweight_amt
+            ltcg_used = 0.0
+        else:
+            max_tax_free_sell = remaining_ltcg_budget / gr
+            sell_amt = min(overweight_amt, max_tax_free_sell)
+            ltcg_used = sell_amt * gr
+        sells_by_bucket[b] = round(sell_amt, 0)
+        est_ltcg_by_bucket[b] = round(ltcg_used, 0)
+        remaining_ltcg_budget = max(0.0, remaining_ltcg_budget - ltcg_used)
+
+    total_harvested = sum(sells_by_bucket.values())
+    underweight_buckets = [b for b in EXPOSURE_BUCKETS if drifts[b] > 1.0]
+    total_underweight = sum(drifts[b] for b in underweight_buckets)
+
+    table_rows = []
+    for b in EXPOSURE_BUCKETS:
+        act = float(actual_exp_mv.get(b, 0.0))
+        tgt = target_mvs[b]
+        drift = drifts[b]
+        if drift < -1.0:
+            sell_amt = sells_by_bucket[b]
+            held_amt = max(0.0, abs(drift) - sell_amt)
+            action = (
+                "Sell (Within ₹1.25L LTCG)"
+                if held_amt < 1.0
+                else "Partial Sell + Hold Excess (Tax Cap)"
+            )
+            buy_harvest = 0.0
+            fresh_buy = 0.0
+        elif drift > 1.0:
+            share = (drift / total_underweight) if total_underweight > 0 else 0.0
+            buy_harvest = min(drift, total_harvested * share)
+            fresh_buy = max(0.0, drift - buy_harvest)
+            sell_amt = 0.0
+            action = "Buy (Harvest + Fresh SIP/Lumpsum)" if buy_harvest > 0 else "Buy via Fresh Capital / SIP"
+        else:
+            sell_amt = 0.0
+            buy_harvest = 0.0
+            fresh_buy = 0.0
+            action = "On Target (Hold)"
+
+        table_rows.append({
+            "Exposure Bucket": b,
+            "Actual ₹": round(act, 0),
+            "Target ₹": round(tgt, 0),
+            "Drift ₹": round(drift, 0),
+            "Action": action,
+            "Tax-Free Sell ₹": round(sell_amt, 0),
+            "Est. LTCG ₹": round(est_ltcg_by_bucket[b], 0),
+            "Buy via Harvest ₹": round(buy_harvest, 0),
+            "Fresh Buy / SIP ₹": round(fresh_buy, 0),
+        })
+
+    summary = {
+        "total_tax_free_sell": round(total_harvested, 0),
+        "total_est_ltcg": round(sum(est_ltcg_by_bucket.values()), 0),
+        "total_fresh_buy": round(sum(r["Fresh Buy / SIP ₹"] for r in table_rows), 0),
+        "ltcg_limit": ltcg_exempt_limit,
+    }
+    return table_rows, summary
 
 
 def _render_section2_ai_target(ctx: AppContext) -> None:
