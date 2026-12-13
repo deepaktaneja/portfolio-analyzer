@@ -3235,6 +3235,29 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
     series_by = _load_nav_series_map(codes, isin_by_code)
     # Normalise NAV series into (date, nav) tuples for the analytics layer.
     series_by = {c: pp_perf.normalise_nav_series(s) for c, s in series_by.items()}
+
+    # Fallback: if a raw CAMS/KFintech code (e.g. PPLFGZ) had no cached NAV series by code/ISIN,
+    # try resolving by scheme_name via mf.data / AMFI lookup or seed terminal (as_of, nav) from row.
+    row_by_code = {str(r.get("scheme_code") or ""): r for r in (rows or []) if r.get("scheme_code")}
+    for c in codes:
+        if series_by.get(c):
+            continue
+        r_info = row_by_code.get(str(c)) or {}
+        s_name = str(r_info.get("scheme_name") or "").strip()
+        resolved_series = []
+        if s_name:
+            try:
+                from mf.data import resolve_amfi_code
+                amfi_c = resolve_amfi_code(s_name)
+                if amfi_c and str(amfi_c) != str(c):
+                    extra = _load_nav_series_map([str(amfi_c)], isin_by_code).get(str(amfi_c)) or []
+                    resolved_series = pp_perf.normalise_nav_series(extra)
+            except Exception:
+                pass
+        if not resolved_series and float(r_info.get("nav") or 0) > 0:
+            resolved_series = [(date.today(), float(r_info["nav"]))]
+        if resolved_series:
+            series_by[c] = resolved_series
     # Restrict the transaction ledger to the active (held) schemes so
     # redeemed / switched-out schemes (e.g. ABSL Focused Fund, FTI
     # STIP) do not distort the portfolio XIRR / risk metrics.
@@ -3338,7 +3361,9 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
                 "Scheme": r.get("scheme_name") or code,
                 "Bucket": r.get("bucket") or "—",
                 "Weight %": f"{w:.2f}%",
-                "Since Inception XIRR": _fmt_opt_pct(sch["since_inception_xirr"]),
+                "Since Inception XIRR": _fmt_opt_pct(
+                    sch["since_inception_xirr"] if sch["since_inception_xirr"] is not None else r.get("xirr_pct")
+                ),
             }
             str_code = str(code)
             bench = benchmark_by_scheme.get(str_code) or []
