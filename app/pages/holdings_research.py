@@ -477,17 +477,31 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
             code = str(r.get("scheme_code") or "").upper()
             vh = valuation.get(code)
             if vh is None:
-                # Only preserve transaction-derived holdings when the scheme's AMC is NOT
-                # covered by the registrar valuation snapshot (e.g., KFintech-serviced AMC).
-                # If the AMC IS present in `valuation` (e.g., HDFC in CAMS) and this scheme
-                # is absent, it was redeemed/merged out and has zero active units.
-                r_amc = (str(r.get("scheme_name") or "").split(" - ")[0]).strip().upper()
+                # Match by AMC alias (e.g. PPFAS <-> Parag Parikh) against the registrar
+                # valuation snapshot so fully redeemed / switched-out funds never retain
+                # stale transaction-derived units.
+                def _amc_norm_key(s: str) -> str:
+                    u = (s or "").upper()
+                    for alias, key in (
+                        ("PPFAS", "PPFAS"), ("PARAG PARIKH", "PPFAS"),
+                        ("ADITYA BIRLA", "ABSL"), ("ABSL", "ABSL"),
+                        ("NIPPON", "NIPPON"), ("RELIANCE", "NIPPON"),
+                        ("ICICI", "ICICI"), ("HDFC", "HDFC"), ("SBI", "SBI"),
+                        ("AXIS", "AXIS"), ("KOTAK", "KOTAK"), ("MIRAE", "MIRAE"),
+                        ("UTI", "UTI"), ("DSP", "DSP"), ("TATA", "TATA"),
+                        ("MOTILAL", "MOTILAL"), ("FRANKLIN", "FRANKLIN"),
+                    ):
+                        if alias in u:
+                            return key
+                    return (u.split(" - ")[0]).strip()
+
+                r_amc = _amc_norm_key(str(r.get("scheme_name") or ""))
                 val_amcs = {
-                    (str(v.get("scheme_name") or "").split(" - ")[0]).strip().upper()
+                    _amc_norm_key(str(v.get("scheme_name") or ""))
                     for v in valuation.values()
                     if isinstance(v, dict) and v.get("scheme_name")
                 }
-                if r_amc and any(r_amc in va or va in r_amc for va in val_amcs if len(va) >= 3):
+                if r_amc and r_amc in val_amcs:
                     r["units"] = 0.0
                     r["market_value"] = 0.0
                     r["cost"] = 0.0
@@ -3021,14 +3035,15 @@ def render(ctx: AppContext) -> None:
 # ---------------------------------------------------------------------------
 
 def _fmt_opt_pct(v) -> str:
-    """Format a percent value (or None -> '—')."""
     if v is None:
         return "—"
     try:
-        return f"{float(v):.2f}%"
+        fv = float(v)
+        if fv > 150.0 or fv < -95.0:
+            return "—"
+        return f"{fv:.2f}%"
     except (TypeError, ValueError):
         return "—"
-
 
 def _fmt_opt_signed_pct(v) -> str:
     """Format a decimal fraction as a signed percent (or None -> '—')."""
