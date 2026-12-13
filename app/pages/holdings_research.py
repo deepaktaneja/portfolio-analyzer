@@ -289,7 +289,7 @@ def classify_bucket(
             return "Mid Cap", "metadata"
         return "Small Cap", "metadata"
     # (3) keyword fallbacks (scheme-name based).
-    if any(k in text for k in ("debt", "liquid", "overnight", "gilt", "bond", "corporate bond",
+    if any(k in text for k in ("debt", "liquid", " lf ", " lf-", "overnight", "gilt", "bond", "corporate bond",
                                "credit risk", "money market", "psu", "sdl",
                                "short term", "ultra short term", "dynamic term",
                                "medium term", "low duration", "mip")):
@@ -472,18 +472,30 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
         or mf.get("valuation_holdings")
         or {}
     )
-    # Net units from transaction ledger per canonical scheme_code
+    def _scheme_key_norm(s: str) -> str:
+        u = (s or "").upper()
+        if " - " in u:
+            u = u.split(" - ", 1)[1]
+        u = re.sub(r"\b(DIRECT|DIR|REGULAR|REG|PLAN|PL|GROWTH|GR|OPTION|FUND|MUTUAL)\b", " ", u)
+        return re.sub(r"[^A-Z0-9]", "", u)[:24]
+
+    # Net units from transaction ledger per canonical scheme_code AND normalized scheme name
     tx_net_units: dict[str, float] = {}
+    tx_net_units_by_name: dict[str, float] = {}
     for t in (mf_txs or []):
         tc = str(t.get("scheme_code") or "").strip().upper()
-        if not tc:
-            continue
+        tn = _scheme_key_norm(str(t.get("scheme_name") or ""))
         side = str(t.get("side") or "").strip().upper()
         u = abs(float(t.get("units") or 0))
+        delta = 0.0
         if any(k in side for k in ("PURCHASE", "SIP", "SWITCH_IN", "STP_IN", "MERGER_IN", "BUY", "BONUS", "REINVEST", "ALLOT")):
-            tx_net_units[tc] = tx_net_units.get(tc, 0.0) + u
+            delta = u
         elif any(k in side for k in ("REDEMP", "SWITCH_OUT", "STP_OUT", "MERGER_OUT", "SWP", "SELL", "WITHDRAW")):
-            tx_net_units[tc] = tx_net_units.get(tc, 0.0) - u
+            delta = -u
+        if tc:
+            tx_net_units[tc] = tx_net_units.get(tc, 0.0) + delta
+        if tn:
+            tx_net_units_by_name[tn] = tx_net_units_by_name.get(tn, 0.0) + delta
 
     def _amc_norm_key(s: str) -> str:
         u = (s or "").upper()
@@ -510,7 +522,10 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
     for r in rows:
         code = str(r.get("scheme_code") or "").strip().upper()
         # If transaction ledger exists for this scheme and shows net <= 0.01 units, it is fully sold.
-        if code in tx_net_units and tx_net_units[code] <= 0.01:
+        r_name_key = _scheme_key_norm(str(r.get("scheme_name") or ""))
+        if (code in tx_net_units and tx_net_units[code] <= 0.01) or (
+            r_name_key and r_name_key in tx_net_units_by_name and tx_net_units_by_name[r_name_key] <= 0.01
+        ):
             r["units"] = 0.0
             r["market_value"] = 0.0
             r["cost"] = 0.0
