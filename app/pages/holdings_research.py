@@ -2472,18 +2472,47 @@ def _cached_nav_series(
 def _load_nav_series_map(
     codes: list[str], isin_by_code: dict[str, str] | None = None
 ) -> dict[str, list]:
-    """Load cached NAV series per scheme code (offline, no network).
+    """Load cached NAV series per scheme code, falling back to local disk cache / mfapi.in."""
+    import json
+    import urllib.request
+    from pathlib import Path
 
-    ``isin_by_code`` optionally maps a scheme code to its ISIN so schemes whose
-    code has no usable cache can still resolve via ``isin -> amfi_scheme_code``.
-    """
     isin_by_code = isin_by_code or {}
+    cache_dir = Path("data/nav_cache")
     out: dict[str, list] = {}
     for c in codes:
         try:
             s = _cached_nav_series(c, isin_by_code.get(c))
         except Exception:  # noqa: BLE001
             s = None
+        if not s or len(s) < 30:
+            c_str = str(c).strip()
+            disk_file = cache_dir / f"{c_str}.json"
+            disk_series = []
+            if disk_file.exists():
+                try:
+                    disk_series = json.loads(disk_file.read_text())
+                except Exception:
+                    disk_series = []
+            if len(disk_series) < 30 and c_str.isdigit():
+                try:
+                    url = f"https://api.mfapi.in/mf/{c_str}"
+                    with urllib.request.urlopen(url, timeout=10) as resp:
+                        payload = json.loads(resp.read().decode("utf-8"))
+                    parsed = []
+                    for item in payload.get("data", []):
+                        parts = str(item.get("date", "")).split("-")
+                        if len(parts) == 3:
+                            parsed.append((f"{parts[2]}-{parts[1]}-{parts[0]}", float(item["nav"])))
+                    if len(parsed) >= 30:
+                        parsed.sort(key=lambda x: x[0])
+                        cache_dir.mkdir(parents=True, exist_ok=True)
+                        disk_file.write_text(json.dumps(parsed))
+                        disk_series = parsed
+                except Exception:
+                    pass
+            if len(disk_series) > len(s or []):
+                s = disk_series
         out[c] = s or []
     return out
 
