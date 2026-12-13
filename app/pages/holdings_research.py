@@ -2957,7 +2957,7 @@ def _legacy_summary_values(ctx: AppContext) -> dict:
         return {"mf_val": 0.0, "mf_inv": 0.0, "gain": 0.0, "xirr": None,
                 "has_data": False}
     _rows, _nav2, _gains, total_cost, total_mv, _txs = _scheme_rows(ctx)
-    xirr_pct = _portfolio_xirr([t for t in (mf_txs or []) if str(t.get('scheme_code') or '') in {str(r.get('scheme_code') or '') for r in (rows or []) if float(r.get('units') or 0) > 0.01}], total_mv) if mf_txs else None
+    xirr_pct = _portfolio_xirr([t for t in (mf_txs or []) if str(t.get('scheme_code') or '') in {str(r.get('scheme_code') or '') for r in (_scheme_rows(ctx)[0] or []) if float(r.get('units') or 0) > 0.01}], total_mv) if mf_txs else None
     return {
         "mf_val": float(total_mv),
         "mf_inv": float(total_cost),
