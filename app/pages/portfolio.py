@@ -293,7 +293,7 @@ def _donut(buckets):
         st.plotly_chart(fig, width="stretch")
 
 def _mf_set1_buckets_for_overview(ctx, mf) -> dict[str, float]:
-    """Use MF page look-through weights (_weighted_bucket_allocations / _set1_pie_series) for MF sleeve."""
+    """Use MF page Set 1 look-through allocation (_weighted_bucket_allocations + _set1_pie_series)."""
     buckets = {"Equity": 0.0, "Arbitrage": 0.0, "Debt": 0.0, "Cash": 0.0}
     try:
         from app.pages.holdings_research import (
@@ -306,34 +306,45 @@ def _mf_set1_buckets_for_overview(ctx, mf) -> dict[str, float]:
             r for r in (rows or [])
             if float(r.get("units") or 0) > 0.01 and float(r.get("market_value") or 0) > 0
         ]
-        if active and float(total_mv or 0) > 0:
-            arb_val = 0.0
-            non_arb_rows = []
+        mf_mv = float(total_mv or mf.get("total_value") or 0.0)
+        if active and mf_mv > 0:
+            # Build look-through fund_recs matching _render_allocation_charts
+            fund_recs = []
             for r in active:
-                mv = float(r.get("market_value") or 0.0)
                 lbl_txt = f"{r.get('bucket') or ''} {r.get('category') or ''} {r.get('scheme_name') or ''}".lower()
-                if "arbitrage" in lbl_txt:
-                    arb_val += mv
-                else:
-                    non_arb_rows.append(r)
-            buckets["Arbitrage"] = arb_val
-            if non_arb_rows:
-                non_arb_mv = sum(float(r.get("market_value") or 0.0) for r in non_arb_rows)
-                fund_recs = [
-                    {
-                        "scheme_code": r.get("scheme_code"),
-                        "equity_pct": r.get("equity_pct", 100.0),
-                        "debt_pct": r.get("debt_pct", 0.0),
-                        "cash_other_pct": r.get("cash_other_pct", 0.0),
-                    }
-                    for r in non_arb_rows
-                ]
-                w_alloc = _weighted_bucket_allocations(fund_recs, non_arb_rows, "market_value")
-                s1 = _set1_pie_series(w_alloc)
-                for k in ("Equity", "Debt", "Cash"):
-                    if k in s1:
-                        buckets[k] = non_arb_mv * (float(s1[k]) / 100.0)
-            return buckets
+                is_arb = "arbitrage" in lbl_txt
+                is_debt = any(k in lbl_txt for k in ("liquid", "overnight", "debt", "money market", "gilt", "bond", "credit"))
+                eq_p = r.get("equity_pct")
+                arb_p = r.get("arbitrage_pct")
+                debt_p = r.get("debt_pct")
+                cash_p = r.get("cash_other_pct")
+                if eq_p is None and arb_p is None and debt_p is None and cash_p is None:
+                    if is_arb:
+                        eq_p, arb_p, debt_p, cash_p = 0.0, 100.0, 0.0, 0.0
+                    elif is_debt:
+                        eq_p, arb_p, debt_p, cash_p = 0.0, 0.0, 100.0, 0.0
+                    else:
+                        eq_p, arb_p, debt_p, cash_p = 100.0, 0.0, 0.0, 0.0
+                fund_recs.append({
+                    "scheme_code": r.get("scheme_code"),
+                    "Equity": float(eq_p or 0.0),
+                    "Arbitrage": float(arb_p or 0.0),
+                    "Debt": float(debt_p or 0.0),
+                    "Cash": float(cash_p or 0.0),
+                    "equity_pct": float(eq_p or 0.0),
+                    "debt_pct": float(debt_p or 0.0),
+                    "cash_other_pct": float(cash_p or 0.0),
+                })
+            w_mv = _weighted_bucket_allocations(fund_recs, active, "market_value")
+            # Merge any Arbitrage weight cleanly alongside _set1_pie_series
+            s1 = _set1_pie_series(w_mv)
+            if float(w_mv.get("Arbitrage") or 0.0) > 0:
+                s1["Arbitrage"] = float(w_mv["Arbitrage"])
+            tot_pct = sum(float(v or 0.0) for v in s1.values())
+            if tot_pct > 0:
+                for k, pct in s1.items():
+                    buckets[k] = mf_mv * (float(pct) / tot_pct)
+                return buckets
     except Exception:  # noqa: BLE001
         pass
 
