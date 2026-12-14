@@ -937,6 +937,7 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
 
         plot_pf = _index_series(pf_vals) if scale_mode == "Indexed % Growth" else pf_vals
         plot_mf = _index_series(mf_vals) if scale_mode == "Indexed % Growth" else mf_vals
+        plot_eq = _index_series(eq_vals) if scale_mode == "Indexed % Growth" else eq_vals
         plot_b50 = _index_series(b50) if scale_mode == "Indexed % Growth" else b50
         plot_b500 = _index_series(b500) if scale_mode == "Indexed % Growth" else b500
         fig = go.Figure()
@@ -951,7 +952,7 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
                 line=dict(color="#a855f7", width=2.2), marker=dict(size=5)
             ))
             fig.add_trace(go.Scatter(
-                x=xs, y=eq_vals, mode="lines+markers", name="Direct Equity",
+                x=xs, y=plot_eq, mode="lines+markers", name="Direct Equity",
                 line=dict(color="#eab308", width=2.2), marker=dict(size=5)
             ))
         if has500:
@@ -966,7 +967,7 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
             ))
         fig.update_layout(hovermode="x unified")
         fig.update_layout(title="Portfolio value vs benchmarks (same cashflows invested)",
-                          yaxis={"title": "Value (INR)"},
+                          yaxis={"title": "Return (%)" if scale_mode == "Indexed % Growth" else "Value (INR)"},
                           height=400, legend={"orientation": "h"},
                           margin={"t": 50, "b": 40, "l": 55, "r": 20},
                           plot_bgcolor="rgba(0,0,0,0)")
