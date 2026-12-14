@@ -182,7 +182,8 @@ def _classify_mf_scheme(category, scheme_name):
     txt=(str(category or "")+" "+str(scheme_name or "")).lower()
     if any(k in txt for k in ("gold","silver","commodity","international","foreign","overseas")): return {"Alternatives":1.0}
     if any(k in txt for k in ("liquid","overnight","gilt","money market","bond","credit risk","corporate bond","debt","stip","sdl")): return {"Debt":1.0}
-    if any(k in txt for k in ("hybrid","balanced","multi asset","arbitrage","equity savings","aggressive","conservative")): return {"Equity":0.65,"Debt":0.35}
+    if any(k in txt for k in ("arbitrage","equity savings")): return {"Equity":1.0}
+    if any(k in txt for k in ("hybrid","balanced","multi asset","aggressive","conservative")): return {"Equity":0.65,"Debt":0.35}
     return {"Equity":1.0}
 
 
