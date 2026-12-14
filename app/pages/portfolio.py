@@ -919,15 +919,35 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
         b500 = _bench_series("nifty500_tri_return")
         has50 = any(v is not None for v in b50)
         has500 = any(v is not None for v in b500)
+        scale_mode = st.radio(
+            "Chart scale",
+            ["INR Value", "Indexed % Growth"],
+            horizontal=True,
+            key="bench_chart_scale",
+        )
+
+        def _index_series(vals):
+            base = next((float(v) for v in (vals or []) if isinstance(v, (int, float)) and float(v) > 0), None)
+            if not base:
+                return vals
+            return [
+                round((float(v) / base - 1.0) * 100.0, 2) if isinstance(v, (int, float)) and float(v) > 0 else None
+                for v in vals
+            ]
+
+        plot_pf = _index_series(pf_vals) if scale_mode == "Indexed % Growth" else pf_vals
+        plot_mf = _index_series(mf_vals) if scale_mode == "Indexed % Growth" else mf_vals
+        plot_b50 = _index_series(b50) if scale_mode == "Indexed % Growth" else b50
+        plot_b500 = _index_series(b500) if scale_mode == "Indexed % Growth" else b500
         fig = go.Figure()
         main_label = "Consolidated (Equity + MF)" if (f.show_equity and f.show_mf) else "My portfolio"
         fig.add_trace(go.Scatter(
-            x=xs, y=pf_vals, mode="lines+markers", name=main_label,
+            x=xs, y=plot_pf, mode="lines+markers", name=main_label,
             line=dict(color="#38bdf8", width=3.0), marker=dict(size=6)
         ))
         if f.show_equity and f.show_mf:
             fig.add_trace(go.Scatter(
-                x=xs, y=mf_vals, mode="lines+markers", name="Mutual Funds",
+                x=xs, y=plot_mf, mode="lines+markers", name="Mutual Funds",
                 line=dict(color="#a855f7", width=2.2), marker=dict(size=5)
             ))
             fig.add_trace(go.Scatter(
