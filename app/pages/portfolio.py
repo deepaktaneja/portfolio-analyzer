@@ -292,15 +292,75 @@ def _donut(buckets):
         fig.update_layout(height=300, margin={"t": 10, "b": 10, "l": 10, "r": 10}, showlegend=False)
         st.plotly_chart(fig, width="stretch")
 
+def _mf_set1_buckets_for_overview(ctx, mf) -> dict[str, float]:
+    """Reuse MF page bucket classification across active MF holdings."""
+    buckets = {"Equity": 0.0, "Arbitrage": 0.0, "Debt": 0.0, "Cash": 0.0}
+    try:
+        from app.pages.holdings_research import (
+            ALLOCATION_REC_KEYS,
+            SET1_PIE_LABELS,
+            _scheme_rows,
+        )
+        rows, _, _, _, _, _ = _scheme_rows(ctx)
+        active = [
+            r for r in (rows or [])
+            if float(r.get("units") or 0) > 0.01 and float(r.get("market_value") or 0) > 0
+        ]
+        if active:
+            for r in active:
+                mv = float(r.get("market_value") or 0.0)
+                bkt = str(r.get("bucket") or r.get("category") or "").strip().lower()
+                name = str(r.get("scheme_name") or "").strip().lower()
+                assigned = False
+                for lbl in SET1_PIE_LABELS:
+                    rec_key = ALLOCATION_REC_KEYS.get(lbl)
+                    pct = r.get(rec_key) if rec_key else None
+                    if isinstance(pct, (int, float)) and float(pct) > 0:
+                        buckets[lbl] += mv * (float(pct) / 100.0 if float(pct) > 1.0 else float(pct))
+                        assigned = True
+                if not assigned:
+                    if any(k in bkt or k in name for k in ("arbitrage",)):
+                        buckets["Arbitrage"] += mv
+                    elif any(k in bkt or k in name for k in ("liquid", "overnight", "debt", "money market", "gilt", "bond", "credit")):
+                        buckets["Debt"] += mv
+                    elif any(k in bkt or k in name for k in ("cash",)):
+                        buckets["Cash"] += mv
+                    else:
+                        buckets["Equity"] += mv
+            return buckets
+    except Exception:  # noqa: BLE001
+        pass
+
+    for r in mf.get("scheme_rows", []):
+        v = float(r.get("current_value") or 0.0)
+        if v <= 0:
+            continue
+        parts = _classify_mf_scheme(r.get("category"), r.get("scheme_name"))
+        for k, rr in parts.items():
+            if k in buckets:
+                buckets[k] += v * rr
+            elif k == "Alternatives":
+                buckets["Equity"] += v * rr
+            else:
+                buckets["Cash"] += v * rr
+    return buckets
+
+
 def _render_allocation_section(ctx, mf, holdings):
     st.markdown("#### Allocation")
     eqv = _equity_value(holdings)
     alloc = _allocation_buckets(eqv, mf)
+    mf_b = _mf_set1_buckets_for_overview(ctx, mf)
+    cons_buckets = {
+        "Equity": round(float(eqv or 0.0) + float(mf_b.get("Equity") or 0.0), 2),
+        "Arbitrage": round(float(mf_b.get("Arbitrage") or 0.0), 2),
+        "Debt": round(float(mf_b.get("Debt") or 0.0), 2),
+        "Cash": round(float(mf_b.get("Cash") or 0.0), 2),
+    }
     t1, t2 = st.tabs(["BY ASSET", "BY INVESTMENT TYPE"])
     with t1:
-        _donut({"Equity": alloc["Equity"], "Debt": alloc["Debt"],
-                "Alternatives": alloc["Alternatives"], "Others": alloc["Others"]})
-        st.caption("Debt includes MF debt/liquid schemes; hybrid debt sleeve assumed 35%.")
+        _donut(cons_buckets)
+        st.caption("Consolidated MF bucket classification plus Direct Equity in Equity.")
     with t2:
         _donut({"Direct Equity": alloc["Direct Equity"], "Mutual Funds": alloc["Mutual Funds"]})
 
