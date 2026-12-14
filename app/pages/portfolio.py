@@ -293,40 +293,46 @@ def _donut(buckets):
         st.plotly_chart(fig, width="stretch")
 
 def _mf_set1_buckets_for_overview(ctx, mf) -> dict[str, float]:
-    """Reuse MF page bucket classification across active MF holdings."""
+    """Use MF page look-through weights (_weighted_bucket_allocations / _set1_pie_series) for MF sleeve."""
     buckets = {"Equity": 0.0, "Arbitrage": 0.0, "Debt": 0.0, "Cash": 0.0}
     try:
         from app.pages.holdings_research import (
-            ALLOCATION_REC_KEYS,
-            SET1_PIE_LABELS,
             _scheme_rows,
+            _set1_pie_series,
+            _weighted_bucket_allocations,
         )
-        rows, _, _, _, _, _ = _scheme_rows(ctx)
+        rows, _, _, _, total_mv, _ = _scheme_rows(ctx)
         active = [
             r for r in (rows or [])
             if float(r.get("units") or 0) > 0.01 and float(r.get("market_value") or 0) > 0
         ]
-        if active:
+        if active and float(total_mv or 0) > 0:
+            arb_val = 0.0
+            non_arb_rows = []
             for r in active:
                 mv = float(r.get("market_value") or 0.0)
-                bkt = str(r.get("bucket") or r.get("category") or "").strip().lower()
-                name = str(r.get("scheme_name") or "").strip().lower()
-                assigned = False
-                for lbl in SET1_PIE_LABELS:
-                    rec_key = ALLOCATION_REC_KEYS.get(lbl)
-                    pct = r.get(rec_key) if rec_key else None
-                    if isinstance(pct, (int, float)) and float(pct) > 0:
-                        buckets[lbl] += mv * (float(pct) / 100.0 if float(pct) > 1.0 else float(pct))
-                        assigned = True
-                if not assigned:
-                    if any(k in bkt or k in name for k in ("arbitrage",)):
-                        buckets["Arbitrage"] += mv
-                    elif any(k in bkt or k in name for k in ("liquid", "overnight", "debt", "money market", "gilt", "bond", "credit")):
-                        buckets["Debt"] += mv
-                    elif any(k in bkt or k in name for k in ("cash",)):
-                        buckets["Cash"] += mv
-                    else:
-                        buckets["Equity"] += mv
+                lbl_txt = f"{r.get('bucket') or ''} {r.get('category') or ''} {r.get('scheme_name') or ''}".lower()
+                if "arbitrage" in lbl_txt:
+                    arb_val += mv
+                else:
+                    non_arb_rows.append(r)
+            buckets["Arbitrage"] = arb_val
+            if non_arb_rows:
+                non_arb_mv = sum(float(r.get("market_value") or 0.0) for r in non_arb_rows)
+                fund_recs = [
+                    {
+                        "scheme_code": r.get("scheme_code"),
+                        "equity_pct": r.get("equity_pct", 100.0),
+                        "debt_pct": r.get("debt_pct", 0.0),
+                        "cash_other_pct": r.get("cash_other_pct", 0.0),
+                    }
+                    for r in non_arb_rows
+                ]
+                w_alloc = _weighted_bucket_allocations(fund_recs, non_arb_rows, "market_value")
+                s1 = _set1_pie_series(w_alloc)
+                for k in ("Equity", "Debt", "Cash"):
+                    if k in s1:
+                        buckets[k] = non_arb_mv * (float(s1[k]) / 100.0)
             return buckets
     except Exception:  # noqa: BLE001
         pass
@@ -344,6 +350,7 @@ def _mf_set1_buckets_for_overview(ctx, mf) -> dict[str, float]:
             else:
                 buckets["Cash"] += v * rr
     return buckets
+
 
 
 def _render_allocation_section(ctx, mf, holdings):
