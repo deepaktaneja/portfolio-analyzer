@@ -755,10 +755,35 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
 
     total_val = eq_val + mf_val
     total_inv = eq_inv + mf_inv_period
+    _eq_xirr = None
+    if f.show_equity and txs and valid:
+        try:
+            _eq_res = calculate_portfolio_xirr(
+                txs, actions=ctx.corporate_actions, dividends=ctx.dividend_flows,
+                start_date=p_start, end_date=p_end, price_lookup=ctx.pl,
+                opening_positions=ctx.opening_positions,
+            )
+            _eq_xirr = _eq_res.get("xirr")
+        except Exception:  # noqa: BLE001
+            _eq_xirr = None
+
     if f.asset_type == "Mutual Funds" and canon_mf_xirr is not None:
         cons_xirr = canon_mf_xirr
+    elif f.asset_type == "Direct Equity" and _eq_xirr is not None:
+        cons_xirr = _eq_xirr
     else:
-        cons_xirr = _blended_xirr(eflows, mf_flows)
+        # Value-weighted XIRR across active sleeves when both have valid positive XIRRs,
+        # avoiding cross-sleeve cashflow mismatch drag in pooled XIRR.
+        _parts = []
+        if f.show_equity and eq_val > 0 and _eq_xirr is not None:
+            _parts.append((float(eq_val), float(_eq_xirr)))
+        if f.show_mf and mf_val > 0 and canon_mf_xirr is not None:
+            _parts.append((float(mf_val), float(canon_mf_xirr)))
+        _w_tot = sum(w for w, _ in _parts)
+        if _w_tot > 0:
+            cons_xirr = sum(w * x for w, x in _parts) / _w_tot
+        else:
+            cons_xirr = _blended_xirr(eflows, mf_flows)
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Total Portfolio Value", inr(total_val))
