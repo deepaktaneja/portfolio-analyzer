@@ -12,6 +12,10 @@ DEFAULT_MARKET_DB = "data/market_data.sqlite3"
 def _store(db_path=None):
     if db_path is None:
         db_path = "data/market_data.sqlite3"
+    # Strip SQLAlchemy-style ``sqlite:///`` prefix if the caller (or env var)
+    # passed a URI; sqlite3.connect() treats it as a literal filename and would
+    # open/create an empty DB, causing all price lookups to return 0 rows.
+    db_path = str(db_path).replace("sqlite:///", "", 1)
     return MarketDataStore(db_path)
 
 

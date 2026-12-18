@@ -74,6 +74,24 @@ def parse_tx(t) -> dict | None:
     }
 
 
+def _solve_mf_cashflows(flows) -> float | None:
+    """Solve an already-assembled MF cash-flow stream through the shared engine."""
+    if not flows:
+        return None
+    as_of_date = max(to_date(flow[0]) for flow in flows)
+    result = compute_mf_xirr(
+        [],
+        {},
+        person_id=None,
+        include_closed=True,
+        as_of_date=as_of_date,
+        include_switches=True,
+        include_charges=False,
+        cashflows_override=flows,
+    )
+    return result["xirr"]
+
+
 def txs_by_scheme(transactions) -> dict[str, list[dict]]:
     """Group normalised transactions by scheme code."""
     out: dict[str, list[dict]] = {}
@@ -200,7 +218,7 @@ def solve_window_xirr(tx, s, T0, T) -> float | None:
     flows = window_flows(tx, s, T0, T)
     if len(flows) < 2:
         return None
-    xirr = compute_xirr(flows)
+    xirr = _solve_mf_cashflows(flows)
     if xirr is None:
         return None
     return annualize_pct(xirr)
@@ -232,7 +250,7 @@ def personal_trailing_xirr(txs, series, n) -> float | None:
     flows = window_flows(txs, series, T0, T)
     if len(flows) < 2:
         return None
-    xirr = compute_xirr(flows)
+    xirr = _solve_mf_cashflows(flows)
     if xirr is None:
         return None
     return annualize_pct(xirr)
@@ -291,7 +309,7 @@ def portfolio_trailing_xirrs(txs_by_scheme, series_by_scheme,
         if len(flows) < 2:
             out[f"{n}y"] = None
             continue
-        xirr = compute_xirr(flows)
+        xirr = _solve_mf_cashflows(flows)
         out[f"{n}y"] = annualize_pct(xirr) if xirr is not None else None
     return out
 
@@ -509,22 +527,18 @@ def personal_since_inception_xirr(txs, series) -> float | None:
     if not dates:
         return None
     T = max(dates)
-    flows: list[tuple[date, float]] = []
-    u0 = units_held_on(txs, f)
-    nav0 = nav_on(series, f)
-    if u0 > 0 and nav0 is not None:
-        flows.append((f, -(u0 * nav0)))
-    flows.extend(tx_flows_between(txs, f, T))
-    uT = units_held_on(txs, T)
-    navT = nav_on(series, T)
-    if uT > 0 and navT is not None:
-        flows.append((T, uT * navT))
-    if len(flows) < 2:
-        return None
-    xirr = compute_xirr(flows)
-    if xirr is None:
-        return None
-    return annualize_pct(xirr)
+    code = txs[0]["scheme_code"]
+    result = compute_mf_xirr(
+        txs,
+        {code: series},
+        person_id=None,
+        include_closed=True,
+        as_of_date=T,
+        include_switches=True,
+        include_charges=False,
+        start_date=f,
+    )
+    return result["xirr_pct"]
 
 
 # ---------------------------------------------------------------------------
@@ -782,7 +796,7 @@ def personal_benchmark_xirr(
         return None
     if not any(a < 0 for _, a in flows) or not any(a > 0 for _, a in flows):
         return None
-    xirr = compute_xirr(flows)
+    xirr = _solve_mf_cashflows(flows)
     if xirr is None:
         return None
     return annualize_pct(xirr)
@@ -851,7 +865,7 @@ def portfolio_benchmark_xirr(
         return None
     if not any(a < 0 for _, a in all_flows) or not any(a > 0 for _, a in all_flows):
         return None
-    xirr = compute_xirr(all_flows)
+    xirr = _solve_mf_cashflows(all_flows)
     if xirr is None:
         return None
     return annualize_pct(xirr)
@@ -997,6 +1011,200 @@ def _portfolio_value_at(txs_by_scheme, series_by_scheme, d) -> float | None:
     return total if total > 0 else None
 
 
+def compute_mf_xirr(
+    transactions,
+    nav_series_by_scheme,
+    *,
+    person_id: int | None,
+    include_closed: bool,
+    as_of_date,
+    include_switches: bool,
+    include_charges: bool,
+    start_date=None,
+    total_value_override: float | None = None,
+    cashflows_override=None,
+) -> dict:
+    """Build and solve one profile-scoped MF portfolio XIRR.
+
+    Returns the rate as both a decimal (``xirr``) and percent (``xirr_pct``),
+    the cashflows used, and the latest NAV date contributing to the valuation.
+    Transactions without a person identifier are treated as already scoped by
+    the caller; identified transactions are filtered when ``person_id`` is set.
+    """
+    end = to_date(as_of_date)
+    start = to_date(start_date) if start_date is not None else None
+    if start is not None and start >= end:
+        return {
+            "xirr": None, "xirr_pct": None, "cashflows": [],
+            "as_of_date": end.isoformat(), "nav_as_of_date": None,
+            "reason": "invalid_period",
+        }
+
+    tx_by: dict[str, list[dict]] = {}
+    source_by_scheme: dict[str, list] = {}
+    for source in transactions or []:
+        raw_person_id = _get(source, "person_id")
+        if (
+            person_id is not None
+            and raw_person_id not in (None, "")
+            and str(raw_person_id) != str(person_id)
+        ):
+            continue
+        tx = parse_tx(source)
+        if tx is None or tx["date"] > end:
+            continue
+        tx_by.setdefault(tx["scheme_code"], []).append(tx)
+        source_by_scheme.setdefault(tx["scheme_code"], []).append(source)
+
+    series_by = {
+        str(code): normalise_nav_series(series)
+        for code, series in (nav_series_by_scheme or {}).items()
+    }
+
+    def _side(source) -> str:
+        return str(_get(source, "side", "side_type", default="") or "").strip().upper().replace("-", "_").replace(" ", "_")
+
+    def _unit_effect(side: str) -> int:
+        if side in BUY_SIDES or side in {"MERGER_IN", "TRANSFER_IN"}:
+            return 1
+        if side in SELL_SIDES or side in {"MERGER_OUT", "TRANSFER_OUT"}:
+            return -1
+        return 0
+
+    def _nav_at(code: str, day: date) -> float | None:
+        nav = nav_on(series_by.get(code, []), day)
+        if nav is not None:
+            return float(nav)
+        candidates = [
+            source for source in source_by_scheme.get(code, [])
+            if (tx := parse_tx(source)) is not None and tx["date"] <= day
+        ]
+        for source in reversed(candidates):
+            try:
+                candidate_nav = float(_get(source, "nav"))
+            except (TypeError, ValueError):
+                candidate_nav = 0.0
+            if candidate_nav > 0:
+                return candidate_nav
+        return None
+
+    def _nav_date_at(code: str, day: date) -> date | None:
+        eligible = [nav_day for nav_day, _ in series_by.get(code, []) if nav_day <= day]
+        return max(eligible) if eligible else None
+
+    active_codes = {
+        code for code, txs in tx_by.items()
+        if sum(_unit_effect(_side(source)) * abs(tx["units"])
+               for source, tx in zip(source_by_scheme[code], txs)) > 0.01
+    }
+    included_codes = set(tx_by) if include_closed else active_codes
+
+    flows: list[tuple[date, float]] = []
+    labeled_flows: list[tuple[date, float, str]] = []
+    nav_dates: list[date] = []
+    if cashflows_override is not None:
+        for flow in cashflows_override:
+            try:
+                flow_date, amount = to_date(flow[0]), float(flow[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            flows.append((flow_date, amount))
+            labeled_flows.append((flow_date, amount, "cashflow"))
+    else:
+        if start is not None:
+            for code in included_codes:
+                units = sum(
+                    _unit_effect(_side(source)) * abs(tx["units"])
+                    for source, tx in zip(source_by_scheme[code], tx_by[code])
+                    if tx["date"] <= start
+                )
+                nav = _nav_at(code, start)
+                if units > 0.01 and nav is not None and nav > 0:
+                    flows.append((start, -(units * nav)))
+                    labeled_flows.append((start, -(units * nav), "opening_value"))
+
+        for code in included_codes:
+            for source, tx in zip(source_by_scheme[code], tx_by[code]):
+                day = tx["date"]
+                if (start is not None and day <= start) or day > end:
+                    continue
+                side = _side(source)
+                amount = abs(tx["amount"])
+                if amount <= 0:
+                    continue
+                is_switch = "SWITCH" in side or "STP" in side
+                if is_switch and not include_switches:
+                    continue
+                charge = 0.0
+                if include_charges:
+                    for key in ("charges", "stt", "stamp_duty"):
+                        try:
+                            charge += abs(float(_get(source, key, default=0) or 0))
+                        except (TypeError, ValueError):
+                            continue
+                effect = _unit_effect(side)
+                if effect > 0:
+                    flows.append((day, -(amount + charge)))
+                    labeled_flows.append((day, -(amount + charge), "buy"))
+                elif effect < 0:
+                    flows.append((day, max(0.0, amount - charge)))
+                    labeled_flows.append((day, max(0.0, amount - charge), "sell"))
+                elif side in DIVIDEND_SIDES:
+                    flows.append((day, max(0.0, amount - charge)))
+                    labeled_flows.append((day, max(0.0, amount - charge), "dividend"))
+
+        terminal_value = 0.0
+        if total_value_override is not None:
+            terminal_value = float(total_value_override)
+            for code in active_codes & included_codes:
+                nav_date = _nav_date_at(code, end)
+                if nav_date is not None:
+                    nav_dates.append(nav_date)
+        else:
+            for code in included_codes:
+                units = sum(
+                    _unit_effect(_side(source)) * abs(tx["units"])
+                    for source, tx in zip(source_by_scheme[code], tx_by[code])
+                )
+                nav = _nav_at(code, end)
+                if units > 0.01 and nav is not None and nav > 0:
+                    terminal_value += units * nav
+                    nav_date = _nav_date_at(code, end)
+                    if nav_date is not None:
+                        nav_dates.append(nav_date)
+        if terminal_value > 0:
+            flows.append((end, terminal_value))
+            labeled_flows.append((end, terminal_value, "terminal_value"))
+    flows.sort(key=lambda flow: flow[0])
+    labeled_flows.sort(key=lambda flow: flow[0])
+
+    nav_as_of = max(nav_dates).isoformat() if nav_dates else (
+        end.isoformat() if total_value_override is not None and total_value_override > 0 else None
+    )
+    reason = None
+    rate = None
+    if len(flows) < 2:
+        reason = "insufficient_flows"
+    elif not any(amount < 0 for _, amount in flows) or not any(amount > 0 for _, amount in flows):
+        reason = "missing_opposite_sign"
+    else:
+        rate = compute_xirr(flows)
+        if rate is None:
+            reason = "no_solution"
+    return {
+        "xirr": rate,
+        "xirr_pct": annualize_pct(rate) if rate is not None else None,
+        "cashflows": [(day.isoformat(), amount) for day, amount in flows],
+        "cashflows_labeled": [
+            (day.isoformat(), amount, label)
+            for day, amount, label in labeled_flows
+        ],
+        "as_of_date": end.isoformat(),
+        "nav_as_of_date": nav_as_of,
+        "reason": reason,
+    }
+
+
 # Calendar years shown in the UI (2020 .. 2026 YTD).
 CALENDAR_YEARS = tuple(range(2020, 2027))
 TRAILING_HORIZONS = (1, 2, 3, 5, 7)
@@ -1085,21 +1293,17 @@ def portfolio_since_inception_xirr(txs_by_scheme, series_by_scheme) -> float | N
     if not dates:
         return None
     T = max(dates)
-    V0 = _portfolio_value_at(txs_by_scheme, series_by_scheme, f)
-    if V0 is None:
-        return None
-    V_T = _portfolio_value_at(txs_by_scheme, series_by_scheme, T)
-    if V_T is None:
-        return None
-    flows: list[tuple[date, float]] = [(f, -V0)]
-    flows.extend(tx_flows_between(merged_txs, f, T))
-    flows.append((T, V_T))
-    if len(flows) < 2:
-        return None
-    xirr = compute_xirr(flows)
-    if xirr is None:
-        return None
-    return annualize_pct(xirr)
+    result = compute_mf_xirr(
+        merged_txs,
+        series_by_scheme,
+        person_id=None,
+        include_closed=True,
+        as_of_date=T,
+        include_switches=True,
+        include_charges=False,
+        start_date=f,
+    )
+    return result["xirr_pct"]
 
 
 
@@ -1381,4 +1585,77 @@ def risk_metrics_from_returns(
         "current_drawdown": current_dd,
         "sharpe": sharpe,
         "sortino": sortino,
+    }
+
+
+def compute_canonical_mf_summary(
+    rows: list[dict] | None,
+    mf_txs: list[dict] | None,
+    nav_series_loader=None,
+    fallback_portfolio_xirr=None,
+    as_of_date=None,
+    total_cost_override: float | None = None,
+    total_mv_override: float | None = None,
+    person_id: int | None = None,
+    include_closed: bool = True,
+    include_switches: bool = True,
+    include_charges: bool = False,
+) -> dict:
+    """Single source of truth for canonical MF Value / Invested / Gain / XIRR across pages."""
+    from datetime import date as _date
+
+    end_dt = as_of_date or _date.today()
+    active_rows = [
+        r for r in (rows or [])
+        if float(r.get("units") or 0) > 0.01 and float(r.get("market_value") or 0) > 0
+    ]
+    total_mv = (
+        float(total_mv_override)
+        if total_mv_override is not None
+        else sum(float(r.get("market_value") or 0.0) for r in active_rows)
+    )
+    total_cost = (
+        float(total_cost_override)
+        if total_cost_override is not None
+        else sum(float(r.get("invested_amount") or r.get("cost_basis") or 0.0) for r in active_rows)
+    )
+
+    tx_pool = list(mf_txs or [])
+    codes_for_nav = {
+        str(r.get("scheme_code") or "")
+        for r in active_rows
+        if r.get("scheme_code")
+    }
+    isin_map = {
+        str(r.get("scheme_code") or ""): str(r.get("isin") or "")
+        for r in active_rows if r.get("scheme_code") and r.get("isin")
+    }
+    series_by = (
+        nav_series_loader(sorted(codes_for_nav), isin_map) or {}
+        if callable(nav_series_loader) and codes_for_nav
+        else {}
+    )
+    xirr_result = compute_mf_xirr(
+        tx_pool,
+        series_by,
+        person_id=person_id,
+        include_closed=include_closed,
+        as_of_date=end_dt,
+        include_switches=include_switches,
+        include_charges=include_charges,
+        total_value_override=total_mv,
+    )
+    xirr_pct = xirr_result["xirr_pct"]
+    if xirr_pct is None and callable(fallback_portfolio_xirr):
+        xirr_pct = fallback_portfolio_xirr(tx_pool, total_mv)
+
+    return {
+        "mf_val": float(total_mv),
+        "mf_inv": float(total_cost),
+        "gain": float(total_mv) - float(total_cost),
+        "xirr": xirr_pct,
+        "xirr_result": xirr_result,
+        "as_of_date": xirr_result["as_of_date"],
+        "nav_as_of_date": xirr_result["nav_as_of_date"],
+        "has_data": True,
     }

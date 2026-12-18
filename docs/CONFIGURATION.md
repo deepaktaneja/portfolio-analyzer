@@ -63,6 +63,21 @@ types:
 
 Stage 9 targets, sector caps, market-cap bands, rebalancing strategy and tax overrides.
 
+## Stage 4 cap-tier overrides — `config/cap_tier_overrides.json`
+
+Optional ticker or ISIN entries override the local AMFI/disclosed-holdings classification
+used by the Stage 4 Monthly SIP and Backtest engines. Values are `Large` or `Mid/Small`.
+The Stage 4 fallback audit can save or clear entries here; this file is separate from
+all portfolio databases.
+
+```json
+{
+  "RELIANCE": "Large",
+  "INE002A01018": "Large",
+  "EXAMPLE": "Mid/Small"
+}
+```
+
 ## Decision thresholds — `config/decision_thresholds.yaml`
 
 Stage 8 signal thresholds (concentration, valuation, appreciation, earnings, governance, MF).

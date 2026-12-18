@@ -2,7 +2,8 @@
 
 A crisp monthly Direct Equity Decision Engine with three focused tabs:
   1. Monthly Action & SIP Engine - Stage 4 sell/trim action cards + SIP planner.
-  2. Sector & Concentration - portfolio guardrail view.
+  2. Return and sector concentration - portfolio guardrail view plus held and
+     sold equity return attribution (XIRR / TWR / Alpha).
   3. Strategy Backtester (3Y / 4Y / 5Y / 6Y / 7Y) - Stage 4E walk-forward backtester.
 
 Descriptive KPIs, risk-adjusted metrics and holding-level attribution live on
@@ -10,16 +11,498 @@ Page 1 (Portfolio); this page focuses on the once-a-month execution checklist.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import re
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
 from app.components import ui
 from app.context import AppContext
-from app.shared import fmt_pct, format_df_one_decimal, inr, security_name, tx_hash
+from app.shared import (
+    _holdings_rows_to_df,
+    compute_dividend_cashflows,
+    fmt_pct,
+    format_df_one_decimal,
+    inr,
+    price_lookup_factory,
+    security_name,
+    tx_hash,
+)
+from market_data.prices import normalize_security_id
+
+
+def _readonly_sqlite_connection(db_path: str) -> sqlite3.Connection:
+    path = str(db_path).replace("sqlite:///", "", 1)
+    uri = Path(path).expanduser().resolve().as_uri() + "?mode=ro"
+    connection = sqlite3.connect(uri, uri=True)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+@st.cache_data(ttl=60)
+def _load_direct_equity_people(db_path: str) -> list[tuple[int, str]]:
+    with closing(_readonly_sqlite_connection(db_path)) as connection:
+        rows = connection.execute(
+            "SELECT DISTINCT id, name FROM people ORDER BY name COLLATE NOCASE, id"
+        ).fetchall()
+    return [(int(row["id"]), str(row["name"])) for row in rows]
+
+
+@st.cache_data(ttl=60)
+def _load_direct_equity_transactions(
+    db_path: str, selected_person_id: int | None
+) -> list[dict]:
+    query = """SELECT settlement_date, trade_date, isin, security, buy_sell, quantity,
+                      gross_rate, gross_amount, brokerage, gst, charges, net_amount,
+                      exchange, order_no, trade_no, page_number, row_index, source_file,
+                      fingerprint, person_id
+               FROM transactions"""
+    params: tuple[int, ...] = ()
+    if selected_person_id is None:
+        query += " WHERE person_id IS NOT NULL"
+    else:
+        query += " WHERE person_id = ?"
+        params = (int(selected_person_id),)
+    with closing(_readonly_sqlite_connection(db_path)) as connection:
+        rows = connection.execute(query, params).fetchall()
+    return [dict(row) for row in rows]
+
+
+@st.cache_data(ttl=60)
+def _load_direct_equity_holdings(
+    db_path: str, selected_person_id: int | None
+) -> list[dict]:
+    with closing(_readonly_sqlite_connection(db_path)) as connection:
+        if selected_person_id is None:
+            latest_snapshots = connection.execute(
+                """SELECT person_id, MAX(id) AS snapshot_id
+                   FROM portfolio_snapshots
+                   WHERE person_id IS NOT NULL
+                   GROUP BY person_id"""
+            ).fetchall()
+            snapshots = [
+                (int(row["person_id"]), int(row["snapshot_id"]))
+                for row in latest_snapshots
+            ]
+        else:
+            row = connection.execute(
+                """SELECT id FROM portfolio_snapshots
+                   WHERE person_id = ? ORDER BY id DESC LIMIT 1""",
+                (int(selected_person_id),),
+            ).fetchone()
+            snapshots = (
+                [(int(selected_person_id), int(row["id"]))]
+                if row is not None
+                else []
+            )
+
+        rows_by_person = []
+        for person_id, snapshot_id in snapshots:
+            holdings = connection.execute(
+                """SELECT isin, symbol, quantity, avg_price, current_price,
+                          cost_value, market_value
+                   FROM portfolio_holdings WHERE snapshot_id = ?""",
+                (snapshot_id,),
+            ).fetchall()
+            rows_by_person.extend((person_id, dict(row)) for row in holdings)
+
+    if selected_person_id is not None:
+        return [row for _person_id, row in rows_by_person]
+
+    aggregated: dict[str, dict] = {}
+    for _person_id, holding in rows_by_person:
+        values = {}
+        for key in ("market_value", "current_price", "cost_value", "avg_price"):
+            try:
+                value = float(holding.get(key))
+            except (TypeError, ValueError):
+                value = None
+            values[key] = value if value is not None and math.isfinite(value) else None
+        if all(value is None for value in values.values()):
+            continue
+        try:
+            quantity = float(holding.get("quantity") or 0.0)
+        except (TypeError, ValueError):
+            quantity = 0.0
+        isin = str(holding.get("isin") or "").strip().upper()
+        key = isin or str(holding.get("symbol") or "").strip().upper()
+        if not key:
+            continue
+        record = aggregated.setdefault(
+            key,
+            {
+                "isin": holding.get("isin"),
+                "symbol": holding.get("symbol"),
+                "quantity": 0.0,
+                "market_value": 0.0,
+                "cost_value": 0.0,
+                "has_market_value": False,
+                "has_cost_value": False,
+            },
+        )
+        record["quantity"] += quantity
+        if values["market_value"] is not None:
+            record["market_value"] += values["market_value"]
+            record["has_market_value"] = True
+        elif values["current_price"] is not None:
+            record["market_value"] += quantity * values["current_price"]
+            record["has_market_value"] = True
+        if values["cost_value"] is not None:
+            record["cost_value"] += values["cost_value"]
+            record["has_cost_value"] = True
+        elif values["avg_price"] is not None:
+            record["cost_value"] += quantity * values["avg_price"]
+            record["has_cost_value"] = True
+
+    return [
+        {
+            "isin": record["isin"],
+            "symbol": record["symbol"],
+            "quantity": record["quantity"],
+            "avg_price": (
+                record["cost_value"] / record["quantity"]
+                if record["quantity"] and record["has_cost_value"]
+                else None
+            ),
+            "current_price": (
+                record["market_value"] / record["quantity"]
+                if record["quantity"] and record["has_market_value"]
+                else None
+            ),
+            "cost_value": (
+                record["cost_value"] if record["has_cost_value"] else None
+            ),
+            "market_value": (
+                record["market_value"] if record["has_market_value"] else None
+            ),
+        }
+        for record in aggregated.values()
+    ]
+
+
+@st.cache_data(ttl=60)
+def _load_direct_equity_opening_positions(
+    db_path: str, selected_person_id: int | None
+) -> list[dict]:
+    query = "SELECT * FROM opening_positions"
+    params: tuple[int, ...] = ()
+    if selected_person_id is not None:
+        query += " WHERE person_id = ?"
+        params = (int(selected_person_id),)
+    with closing(_readonly_sqlite_connection(db_path)) as connection:
+        table_exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'opening_positions'"
+        ).fetchone()
+        if table_exists is None:
+            return []
+        rows = connection.execute(query, params).fetchall()
+    return [dict(row) for row in rows]
+
+
+@st.cache_data(ttl=60)
+def _load_direct_equity_dividend_events(db_path: str) -> list[dict]:
+    with closing(_readonly_sqlite_connection(db_path)) as connection:
+        rows = connection.execute(
+            "SELECT * FROM dividend_events ORDER BY ex_date"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _direct_equity_profile_context(
+    ctx: AppContext, selected_person_id: int | None, profile_name: str
+) -> AppContext:
+    filters = replace(
+        ctx.filters,
+        person_id=selected_person_id,
+        person_name=profile_name if selected_person_id is not None else None,
+    )
+    txs = _load_direct_equity_transactions(ctx.xirr_db_path, selected_person_id)
+    holding_rows = _load_direct_equity_holdings(ctx.xirr_db_path, selected_person_id)
+    holdings = _holdings_rows_to_df(holding_rows) if holding_rows else None
+    opening_positions = _load_direct_equity_opening_positions(
+        ctx.xirr_db_path, selected_person_id
+    )
+    dividend_events = _load_direct_equity_dividend_events(ctx.market_db_path)
+    dividend_flows = compute_dividend_cashflows(txs, dividend_events)
+    price_lookup = price_lookup_factory(
+        market_db=ctx.market_db_path,
+        start_date=filters.start_date,
+        end_date=filters.end_date,
+        holdings=holdings,
+    )
+    return replace(
+        ctx,
+        txs=txs,
+        holdings=holdings,
+        pl=price_lookup,
+        filters=filters,
+        dividend_flows=dividend_flows,
+        opening_positions=opening_positions,
+    )
+
+
+# --- AUTO_DEDUP_STAGE4_ROWS_GUARD ---
+_TICKER_ALIASES = {
+    "BAJFI": "BAJFINANCE",
+    "HDFBAN": "HDFCBANK",
+    "BANMAH": "MAHABANK",
+    "TIPIND": "TIPSMUSIC",
+    "HCLTEC": "HCLTECH",
+    "PIIND": "PIIND",
+    "BLSINT": "BLS",
+    "APOHOS": "APOLLOHOSP",
+    "APTVAL": "APTUS",
+    "CAPPOI": "CAPLIPOINT",
+    "DEENIT": "DEEPAKNTR",
+    "RELIND": "RELIANCE",
+    "BALIND": "BALKRISIND",
+    "STYIND": "STYLAMIND",
+    "AXIBAN": "AXISBANK",
+    "ARROWGREEN": "ARROWGREEN",
+}
+
+def _strip_exchange(val: str) -> str:
+    s = (val or "").strip().upper()
+    for sfx in (".NS", ".BO", ".NSE", ".BSE"):
+        if s.endswith(sfx):
+            s = s[: -len(sfx)]
+            break
+    return _TICKER_ALIASES.get(s, s)
+
+
+def _parse_stage4_market_cap_overrides(raw: str) -> dict[str, str]:
+    from performance.stage4_signals import normalize_market_cap_bucket
+
+    overrides = {}
+    for line_number, line in enumerate((raw or "").splitlines(), start=1):
+        entry = line.strip()
+        if not entry:
+            continue
+        if "=" not in entry:
+            raise ValueError(f"Line {line_number}: expected SECURITY_ID=Large Cap|Mid Cap|Small Cap.")
+        identifier, raw_bucket = (part.strip() for part in entry.split("=", 1))
+        bucket = normalize_market_cap_bucket(raw_bucket)
+        if not identifier or bucket is None:
+            raise ValueError(f"Line {line_number}: provide a security ID and Large, Mid, or Small Cap.")
+        overrides[identifier.upper()] = bucket
+    return overrides
+
+
+def _stage4_expand_market_cap_overrides(
+    overrides: dict[str, str], holdings: pd.DataFrame | None
+) -> dict[str, str]:
+    expanded = dict(overrides)
+    if holdings is None or holdings.empty:
+        return expanded
+    override_by_symbol = {_strip_exchange(key): value for key, value in overrides.items()}
+    for row in holdings.to_dict("records"):
+        isin = str(row.get("isin") or row.get("ISIN") or "").strip().upper()
+        symbol = _strip_exchange(str(
+            row.get("symbol") or row.get("security") or row.get("ticker")
+            or row.get("nse_ticker") or ""
+        ))
+        if isin and symbol in override_by_symbol:
+            expanded[isin] = override_by_symbol[symbol]
+    return expanded
+
+
+def _stage4_cap_tier_overrides(
+    raw: str, holdings: pd.DataFrame | None
+) -> dict[str, str]:
+    from performance import stage4_signals as s4
+
+    saved = s4.load_cap_tier_overrides()
+    entered = _parse_stage4_market_cap_overrides(raw)
+    return _stage4_expand_market_cap_overrides({**saved, **entered}, holdings)
+
+
+def _stage4_cap_summary(rows: list[dict]) -> dict[str, int]:
+    summary = {
+        "Large": 0, "Mid/Small": 0, "override": 0,
+        "AMFI": 0, "cache": 0, "fallback": 0,
+    }
+    seen = set()
+    for row in rows:
+        key = str(
+            row.get("isin") or row.get("security_id") or row.get("ticker")
+            or row.get("symbol") or ""
+        ).strip().upper()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        tier = row.get("cap_tier")
+        source = row.get("cap_source")
+        if tier in {"Large", "Mid/Small"}:
+            summary[tier] += 1
+        if source in {"override", "AMFI", "cache", "fallback"}:
+            summary[source] += 1
+    return summary
+
+
+def _stage4_holdings_index(holdings: pd.DataFrame | None) -> dict[str, dict]:
+    index = {}
+    if holdings is None or holdings.empty:
+        return index
+    for row in holdings.to_dict("records"):
+        for field in ("isin", "ISIN", "security", "symbol", "ticker", "nse_ticker"):
+            identifier = str(row.get(field) or "").strip().upper()
+            if identifier:
+                index.setdefault(identifier, row)
+    return index
+
+
+def _render_cap_tier_audit(rows: list[dict]) -> None:
+    from performance import stage4_signals as s4
+
+    summary = _stage4_cap_summary(rows)
+    st.caption(
+        "Cap tiers — "
+        f"Large: {summary['Large']} · Mid/Small: {summary['Mid/Small']} · "
+        f"fallback: {summary['fallback']} · override: {summary['override']}"
+    )
+    fallback_rows = [row for row in rows if row.get("cap_source") == "fallback"]
+    with st.expander("Unclassified / Fallback Tickers & manual overrides", expanded=False):
+        if fallback_rows:
+            st.caption(
+                "These tickers use the Mid/Small slab because no manual override, "
+                "local AMFI classification, or disclosed-holdings cache entry was found."
+            )
+            st.write(", ".join(
+                f"{row.get('symbol') or row.get('ticker') or row.get('security_id')} "
+                f"({row.get('security_id')})"
+                for row in fallback_rows
+            ))
+        else:
+            st.caption("No tickers are currently using the Mid/Small fallback.")
+
+        candidates = []
+        for row in rows:
+            identifier = _strip_exchange(str(
+                row.get("symbol") or row.get("ticker") or row.get("nse_ticker")
+                or row.get("security_id") or ""
+            ))
+            if not identifier:
+                continue
+            label = f"{row.get('Stock') or row.get('name') or identifier} ({identifier})"
+            candidates.append((identifier, label, str(row.get("isin") or "").strip().upper()))
+        candidates = list(dict.fromkeys(candidates))
+        if candidates:
+            labels = {label: (identifier, isin) for identifier, label, isin in candidates}
+            selected_label = st.selectbox(
+                "Ticker / ISIN", list(labels), key="s4_cap_override_ticker"
+            )
+            selected_identifier, selected_isin = labels[selected_label]
+            saved_overrides = s4.load_cap_tier_overrides()
+            current_override = (
+                saved_overrides.get(selected_identifier)
+                or (saved_overrides.get(selected_isin) if selected_isin else None)
+            )
+            default_tier = current_override or next(
+                (
+                    row.get("cap_tier") for row in rows
+                    if _strip_exchange(str(
+                        row.get("symbol") or row.get("ticker") or row.get("security_id") or ""
+                    )) == selected_identifier
+                ),
+                "Mid/Small",
+            )
+            selected_tier = st.segmented_control(
+                "Override cap tier",
+                ["Large", "Mid/Small"],
+                default=default_tier,
+                key="s4_cap_override_tier",
+            )
+            save_col, clear_col = st.columns(2)
+            with save_col:
+                if st.button("Save override", key="s4_cap_override_save"):
+                    if selected_tier is None:
+                        st.error("Choose Large or Mid/Small before saving.")
+                    else:
+                        saved_overrides[selected_identifier] = selected_tier
+                        if selected_isin:
+                            saved_overrides[selected_isin] = selected_tier
+                        try:
+                            s4.save_cap_tier_overrides(saved_overrides)
+                        except (OSError, ValueError) as exc:
+                            st.error(f"Could not save cap-tier overrides: {exc}")
+                        else:
+                            st.success("Cap-tier override saved to config/cap_tier_overrides.json.")
+                            st.rerun()
+            with clear_col:
+                if st.button(
+                    "Clear override", key="s4_cap_override_clear",
+                    disabled=not current_override,
+                ):
+                    saved_overrides.pop(selected_identifier, None)
+                    if selected_isin:
+                        saved_overrides.pop(selected_isin, None)
+                    try:
+                        s4.save_cap_tier_overrides(saved_overrides)
+                    except (OSError, ValueError) as exc:
+                        st.error(f"Could not clear cap-tier override: {exc}")
+                    else:
+                        st.success("Cap-tier override cleared.")
+                        st.rerun()
+
+
+def _row_keys(row: dict) -> list[str]:
+    keys = []
+    isin = str(row.get("isin") or row.get("ISIN") or "").strip().upper()
+    if len(isin) == 12 and isin[:2].isalpha():
+        keys.append(f"ISIN:{isin}")
+    for field in ("security_id", "Stock", "stock", "symbol", "ticker", "canonical_ticker"):
+        raw = _strip_exchange(str(row.get(field) or ""))
+        if raw:
+            k = f"SYM:{raw}"
+            if k not in keys:
+                keys.append(k)
+    return keys
+
+def _row_score(row: dict) -> tuple:
+    sym = str(row.get("security_id") or row.get("Stock") or row.get("symbol") or "").upper()
+    is_bare = 0 if sym.endswith((".NS", ".BO", ".NSE", ".BSE")) else 1
+    has_isin = 1 if len(str(row.get("isin") or row.get("ISIN") or "").strip()) == 12 else 0
+    aer = row.get("aer")
+    non_default_aer = 1 if (aer is not None and abs(float(aer) - 1.0) > 1e-6) else 0
+    has_cmp = 1 if (row.get("cmp") not in (None, 0, "N/A")) else 0
+    return (has_isin, non_default_aer, has_cmp, is_bare)
+
+def _dedupe_stage4_rows(rows: list[dict]) -> list[dict]:
+    alias_to_canon: dict[str, str] = {}
+    kept: dict[str, dict] = {}
+    order: list[str] = []
+
+    for r in rows:
+        r_keys = _row_keys(r)
+        if not r_keys:
+            anon = f"__ANON_{id(r)}"
+            order.append(anon)
+            kept[anon] = r
+            continue
+
+        matched_canon = next((alias_to_canon[k] for k in r_keys if k in alias_to_canon), None)
+        if matched_canon is None:
+            canon = r_keys[0]
+            kept[canon] = r
+            order.append(canon)
+        else:
+            canon = matched_canon
+            if _row_score(r) > _row_score(kept[canon]):
+                kept[canon] = r
+
+        for k in r_keys:
+            alias_to_canon[k] = canon
+
+    return [kept[k] for k in order if k in kept]
+# --- END AUTO_DEDUP_STAGE4_ROWS_GUARD ---
+
 
 
 def _idx_lookup(market_db):
@@ -350,7 +833,7 @@ def _render_equity_metrics(ctx: AppContext) -> None:
         except Exception:  # noqa: BLE001
             xirr = None
         try:
-            realized = ea.realized_pnl(txs, actions=None, start_date=p_start, end_date=p_end)
+            realized = ea.realized_pnl(txs, actions=ctx.corporate_actions, start_date=p_start, end_date=p_end)
         except Exception:  # noqa: BLE001
             realized = 0.0
         try:
@@ -383,6 +866,88 @@ def _render_equity_metrics(ctx: AppContext) -> None:
     r2[3].metric(f"Alpha vs {bench_label}", fmt_pct(bench_alpha) if bench_alpha is not None else "N/A")
     if valid:
         st.caption(f"As of {str(p_end)[:10]} - period-end reconstruction. Benchmark: {bench_label} (TRI, annualized). Dividends already included in XIRR.")
+
+
+def _max_drawdown_of(values):
+    """Simple max drawdown from a list of values."""
+    peak = None
+    mdd = 0.0
+    for v in values:
+        if v is None:
+            continue
+        if peak is None or v > peak:
+            peak = v
+        elif peak > 0:
+            mdd = max(mdd, (peak - v) / peak)
+    return mdd
+
+
+def _compute_real_ledger_xirr(txs, corporate_actions, dividend_flows, price_lookup, start, end, opening_positions=None):
+    """Real-ledger Direct Equity metrics over ``[start, end]`` (actual cashflows).
+
+    Uses the real transaction ledger (buys/sells/dividends/opening positions) to
+    compute money-weighted XIRR, ending holdings value, Max Drawdown on the
+    reconstructed value series, and a Return / Drawdown ratio. Returns ``None``
+    when the ledger can't be valued.
+    """
+    from datetime import date as _dt
+
+    from performance import xirr as px
+
+    try:
+        sd = _dt.fromisoformat(str(start)[:10])
+        ed = _dt.fromisoformat(str(end)[:10])
+    except (TypeError, ValueError):
+        return None
+    try:
+        res = px.calculate_portfolio_xirr(
+            txs, actions=corporate_actions, dividends=dividend_flows,
+            price_lookup=price_lookup, start_date=sd, end_date=ed,
+            opening_positions=opening_positions,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    flows = res.get("cashflows") or []
+    if not flows:
+        return None
+    invested = sum(-a for _d, a, _k in flows if a < 0)
+    proceeds = sum(a for _d, a, k in flows if a > 0 and k != "terminal_value")
+    terminal = sum(a for _d, a, k in flows if k == "terminal_value")
+    try:
+        series = px.portfolio_value_series(
+            txs, price_lookup=price_lookup, start_date=sd, end_date=ed,
+            opening_positions=opening_positions,
+        )
+    except Exception:  # noqa: BLE001
+        series = []
+    if terminal <= 0 and series:
+        terminal = series[-1][1]
+    total_back = proceeds + terminal
+    total_return = (total_back / invested - 1.0) if invested > 0 else None
+    mdd = _max_drawdown_of([v for _d, v in series])
+    if mdd > 0:
+        rd_ratio = (total_return / mdd) if total_return is not None else None
+    elif total_return is not None and total_return > 0:
+        rd_ratio = total_return
+    else:
+        rd_ratio = 0.0 if total_return is not None else None
+    xirr = res.get("xirr")
+    net_invested = invested - proceeds
+    return {
+        "invested": round(invested, 2),
+        "gross_invested": round(invested, 2),
+        "realized_sells": round(proceeds, 2),
+        "net_invested": round(net_invested, 2),
+        "final_value": round(terminal, 2),
+        "post_tax_xirr_pct": round(xirr * 100.0, 2) if xirr is not None else None,
+        "pre_tax_xirr_pct": round(xirr * 100.0, 2) if xirr is not None else None,
+        "max_drawdown_pct": round(mdd * 100.0, 2),
+        "return_drawdown_ratio": round(rd_ratio, 4) if rd_ratio is not None else None,
+        "taxes_paid": 0.0,
+        "friction_paid": 0.0,
+        "trade_count": sum(1 for _d, a, k in flows if k in ("buy", "sell")),
+    }
+
 
 def _render_equity_growth_chart(ctx: AppContext) -> None:
     from datetime import date as _d
@@ -479,7 +1044,7 @@ def _compute_stock_attribution(ctx: AppContext, s, e, idx_lookup):
 
     txs = ctx.txs
     holdings = ctx.holdings
-    lots = get_fifo_lots(txs, None, as_of_date=e)
+    lots = get_fifo_lots(txs, ctx.corporate_actions, as_of_date=e)
     agg = defaultdict(lambda: [0.0, 0.0])
     for lot in lots:
         agg[lot["isin"]][0] += float(lot["qty"])
@@ -490,11 +1055,26 @@ def _compute_stock_attribution(ctx: AppContext, s, e, idx_lookup):
             sector_map[str(rr.get("isin") or "").strip().upper()] = rr.get("sector")
 
     def _cmp(sid):
+        # Isolate candidate generation from ctx.pl lookup exceptions.
+        # Use normalize_security_id to canonicalize the security ID,
+        # then attempt a single price lookup; return None if the price
+        # is genuinely missing rather than masking it via exception loops.
         try:
-            p = ctx.pl(sid, e)
+            canon = normalize_security_id(sid)
+        except Exception:  # noqa: BLE001
+            canon = None
+        if not canon:
+            return None
+        # canon is a dict; ctx.pl expects a string security_id. Use the
+        # canonical NSE ticker (or ISIN fallback) as the lookup key.
+        _px_key = canon.get("canonical") or canon.get("nse_ticker") or sid
+        try:
+            val_p = ctx.pl(_px_key, e)
+            if val_p is not None and float(val_p) > 0:
+                return float(val_p)
         except Exception:  # noqa: BLE001
             return None
-        return float(p) if p is not None else None
+        return None
 
     current_isins = [i for i, v in agg.items() if v[0] > 1e-6]
     total_mv = 0.0
@@ -1325,12 +1905,12 @@ def _stage4_playbook_markdown(live: dict) -> str:
     L.append("")
     L.append(f"## 3. Monthly SIP Deployment - Bottom-Up Conviction Sizing (Base Unit SIP Rs {_inr_indian(base_unit_sip)})")
     L.append("All-weather discipline (never chase vertical peaks). Each stock lands in one lane from its 200-DMA distance and AER. SIPs are sized bottom-up; the monthly budget is a MAXIMUM ceiling, not a target:")
-    L.append(f"- **Lane 1 (2.5x Resting Winner)** - 0% to +15% above 200-DMA, XIRR > Bench + 10%, AER < 1.25: double up on proven winners resting -> Rs {_inr_indian(base_unit_sip * 2.5)}.")
-    L.append(f"- **Lane 2 (1.0x Cruising / Incubating Healthy)** - 0% to +30% above 200-DMA, 0.85 <= AER < 1.25: steady accumulation -> Rs {_inr_indian(base_unit_sip)}.")
+    L.append(f"- **Lane 1 (2.5x Resting Winner)** - 0% to +15% above 200-DMA, XIRR > Bench + 10%, AER < 1.30: double up on proven winners resting -> Rs {_inr_indian(base_unit_sip * 2.5)}.")
+    L.append(f"- **Lane 2 (1.0x Cruising / Incubating Healthy)** - 0% to +30% above 200-DMA and AER >= 0.85: steady accumulation -> Rs {_inr_indian(base_unit_sip)}.")
     L.append(f"- **Lane 2b (0.5x Incubating - Below 200-DMA or >+30% Run-Up)** - trend not confirmed -> Rs {_inr_indian(base_unit_sip * 0.5)}.")
-    L.append("- **Lane 3 (0.0x Overheated Rocket)** - more than +30% above 200-DMA OR AER >= 1.25: stop fresh money, keep shares compounding. Not a warning.")
+    L.append(f"- **Lane 3 (0.0x Run-Up / Concentration-Trim Pause)** - more than +30% above 200-DMA OR an active concentration-trim signal (AER >= {trim_aer:.2f}x, cap-tier weight threshold met); a {int(live.get('trim_cooldown_days', 90))}-day cooldown suppresses selling but keeps the SIP paused.")
     L.append("- **Lane 4 (0.0x Broken Trend)** - below 200-DMA OR AER < 0.85: freeze SIPs, verify GTT, exit 100% only on GTT or AER <= 0.50.")
-    L.append("**Ceiling, not a target:** if fewer stocks qualify, your natural total drops (e.g. Rs 1,05,000) and the unspent balance stays in cash. Only if the natural total exceeds the ceiling do we scale down graduated stocks proportionally. Every SIP is an exact Rs 5,000 multiple, capped at Rs 35,000 per stock.")
+    L.append("**Ceiling, not a target:** if fewer stocks qualify, your natural total drops (e.g. Rs 1,05,000) and the unspent balance stays in cash. Only if the natural total exceeds the ceiling do we scale down graduated stocks proportionally. Every SIP is an exact Rs 5,000 multiple, capped at Rs 65,000 per stock.")
     L.append("## 4. The 4-Tier Sell & Profit-Booking Ladder (Priority Order)")
     L.append(f"**Priority 1 — Hard Volatility Stop-Loss (100% Exit):** Invested ≥ ₹1,50,000 AND "
              f"(CMP ≤ Avg Buy × (1 − StopLoss%) where StopLoss% = clamp({stop_mult:.1f}×AnnualVol, 20%, 45%), "
@@ -1349,8 +1929,8 @@ def _stage4_playbook_markdown(live: dict) -> str:
     L.append("")
     L.append("## 5. Warning Level Protocol (3-Step Checklist)")
     L.append(f"Triggers when a stock is frozen at 0.0x by a **Trend Freeze** (CMP < 200-DMA or AER < 0.85) OR sits "
-             f"within {int(gtt_warn * 100)}% of its GTT stop. The 0.0x **Over-Allocated Freeze** is NOT a warning "
-             "(that is simply 'let winners run').")
+             f"within {int(gtt_warn * 100)}% of its GTT stop. Run-up and concentration-trim pauses are hold-winner "
+             "states, not trend warnings.")
     L.append("1. **Do Not Sell Existing Shares Yet** (avoid false-alarm whipsaws).")
     L.append("2. **Pause Fresh SIPs (0.0x)** and redirect capital to winners.")
     L.append("3. **Verify Active Broker GTT Order & 2-Minute Thesis Check** — exit 100% immediately only "
@@ -1397,8 +1977,9 @@ def _stage4_unified_sip_allocate(
     base_unit_sip: float,
     max_budget_ceiling: float,
     max_single_stock_sip: float | None = None,
-    granularity: float = 5000.0,
+    granularity: float = 1000.0,
 ) -> dict:
+    from performance import stage4_signals as s4
     """Unify graduated + eligible incubating SIP demand into one pro-rata pool.
 
     Every eligible incubating stock (< Rs 1,00,000 invested, not paused / excluded)
@@ -1406,7 +1987,6 @@ def _stage4_unified_sip_allocate(
     own lane multiplier. When the combined natural SIP demand exceeds the ceiling,
     the exact pro-rata scale factor is applied to every stock (graduated + incubating).
     """
-    from performance import stage4_signals as s4
 
     ceiling = max(0.0, float(max_budget_ceiling or 0.0))
     base = max(0.0, float(base_unit_sip or 0.0))
@@ -1510,7 +2090,116 @@ def _stage4_unified_sip_allocate(
     }
 
 
+@st.cache_data(show_spinner="Evaluating Stage 4 signals over Adjusted-Close history...")
+def _eval_s4_rows_cached(
+    review_day: str,
+    transaction_hash: str,
+    as_of_str: str,
+    selected_person_id: int | None,
+    trim_aer: float,
+    stop_mult: float,
+    min_mv: int,
+    bench_xirr: float,
+    opening_len: int,
+    active_isins: tuple[str, ...],
+    _txs,
+    _px,
+    _as_of,
+    _dividend_flows,
+    _opening_positions,
+    excluded_tickers: frozenset[str] = frozenset(),
+    large_cap_min_trim_w: float = 0.12,
+    large_cap_trim_floor_w: float = 0.10,
+    mid_small_cap_min_trim_w: float = 0.07,
+    mid_small_cap_trim_floor_w: float = 0.05,
+    trim_cd: int = 90,
+    market_cap_override_items: tuple[tuple[str, str], ...] = (),
+    holding_cap_identity_items: tuple[tuple[str, str, str], ...] = (),
+):
+    from datetime import date as _d
+    from datetime import timedelta as _td
+
+    from performance import stage4_signals as s4
+    _market_cap_overrides = dict(market_cap_override_items)
+    _holding_cap_identities = {
+        str(security_id).strip().upper(): (ticker, isin)
+        for security_id, ticker, isin in holding_cap_identity_items
+    }
+    stocks = []
+    cap_classifications = {}
+    for sid in active_isins:
+        try:
+            stock = s4.build_stock_input(_txs, _px, _as_of, sid,
+                                         dividends=_dividend_flows,
+                                         opening_positions=_opening_positions)
+        except Exception:  # noqa: BLE001, S112
+            continue
+        ticker, isin = _holding_cap_identities.get(
+            stock.security_id, (stock.symbol, stock.isin or stock.security_id)
+        )
+        classification = s4.resolve_cap_tier_classification(
+            stock.security_id,
+            ticker,
+            isin,
+            _market_cap_overrides,
+            large_cap_min_trim_w,
+            large_cap_trim_floor_w,
+            mid_small_cap_min_trim_w,
+            mid_small_cap_trim_floor_w,
+        )
+        stock.market_cap_bucket = (
+            "Large Cap" if classification["cap_tier"] == "Large" else "Mid Cap"
+        )
+        cap_classifications[stock.security_id] = classification
+        stocks.append(stock)
+    totals = s4.build_portfolio_totals(stocks)
+    # Compute recent sell dates per ISIN for the trim cooldown check.
+    _recent_sell_dates: dict[str, _d] = {}
+    if _txs:
+        _cutoff = _as_of - _td(days=int(trim_cd))
+        for _t in _txs:
+            try:
+                if str(_t.get("buy_sell") or "").upper() == "SELL":
+                    _sid = str(_t.get("isin") or _t.get("security") or "").strip().upper()
+                    _sell_d = _t.get("trade_date") or _t.get("settlement_date") or _t.get("date")
+                    if _sid and _sell_d:
+                        _sd = _d.fromisoformat(str(_sell_d)[:10]) if isinstance(_sell_d, str) else _sell_d
+                        if _sd >= _cutoff:
+                            _prev = _recent_sell_dates.get(_sid)
+                            if _prev is None or _sd > _prev:
+                                _recent_sell_dates[_sid] = _sd
+            except Exception:  # noqa: BLE001
+                continue
+    rows = s4.evaluate_signals(stocks, totals, bench_xirr, as_of_date=_as_of,
+                               trim_aer=trim_aer, stop_loss_mult=stop_mult,
+                               min_market_value=float(min_mv),
+                               excluded_tickers=set(excluded_tickers or ()),
+                               large_cap_min_trim_weight=large_cap_min_trim_w,
+                               large_cap_trim_target_floor_weight=large_cap_trim_floor_w,
+                               mid_small_cap_min_trim_weight=mid_small_cap_min_trim_w,
+                               mid_small_cap_trim_target_floor_weight=mid_small_cap_trim_floor_w,
+                               trim_cooldown_days=int(trim_cd),
+                               recent_sell_dates=_recent_sell_dates)
+    by_id = {s.security_id: s for s in stocks}
+    for r in rows:
+        s = by_id.get(r["security_id"])
+        r["quantity"] = getattr(s, "quantity", 0.0)
+        r["avg_buy_price"] = getattr(s, "avg_buy_price", 0.0)
+        r["market_value"] = getattr(s, "market_value", None)
+        r["invested_cost"] = getattr(s, "invested_cost", 0.0)
+        r["xirr"] = getattr(s, "xirr", None)
+        r.update(cap_classifications.get(r["security_id"], {}))
+        r["symbol"] = getattr(s, "symbol", r["security_id"])
+        r["isin"] = getattr(s, "isin", None)
+    return {"rows": rows}
+
+
 def _render_stage4_action_center(ctx: AppContext) -> None:
+    bench_xirr = float(
+        st.session_state.get("s4c_bench_xirr")
+        or st.session_state.get("bench_xirr")
+        or 0.123
+    )
     """Stage 4B - Sell / Profit-Booking / Stop-Loss Action Center (UI)."""
     from datetime import date as _d
 
@@ -1535,6 +2224,7 @@ def _render_stage4_action_center(ctx: AppContext) -> None:
             "inc_gtt": float(s4.INCUBATION_GTT_MULT),
             "gtt_warn": float(s4.GTT_BUFFER_WARN),
             "max_weight_pct": float(st.session_state.get("s4c_max_weight", 8.0)),
+            "trim_cooldown_days": int(st.session_state.get("s4_trim_cd", 90)),
         }
         with st.popover("📖 Strategy Playbook & Rules", use_container_width=True):
             _render_playbook_panel(_live)
@@ -1556,6 +2246,35 @@ def _render_stage4_action_center(ctx: AppContext) -> None:
     with cc[3]:
         bench_xirr = st.slider("Benchmark XIRR", 0.0, 0.30, 0.12, 0.01, key="s4_bench_xirr")
 
+    cc2 = st.columns(4)
+    with cc2[0]:
+        large_cap_min_trim_w = st.slider(
+            "Large cap minimum trim weight (%)", 1, 30, 12, 1, key="s4_large_cap_min_trim_w"
+        ) / 100.0
+    with cc2[1]:
+        large_cap_trim_floor_w = st.slider(
+            "Large cap target floor (%)", 1, 20, 10, 1, key="s4_large_cap_trim_floor_w"
+        ) / 100.0
+    with cc2[2]:
+        mid_small_cap_min_trim_w = st.slider(
+            "Mid/small cap minimum trim weight (%)", 1, 30, 7, 1, key="s4_mid_small_cap_min_trim_w"
+        ) / 100.0
+    with cc2[3]:
+        mid_small_cap_trim_floor_w = st.slider(
+            "Mid/small cap target floor (%)", 1, 20, 5, 1, key="s4_mid_small_cap_trim_floor_w"
+        ) / 100.0
+    cc3 = st.columns(2)
+    with cc3[0]:
+        trim_cd = st.number_input("Trim Cooldown Days", min_value=0, max_value=365, value=90, step=1, key="s4_trim_cd",
+                                  help="Days after a Sell during which CONCENTRATION_TRIM is suppressed.")
+    with cc3[1]:
+        st.metric("Trim Mode", "Market-cap slabs + cooldown")
+    try:
+        market_cap_overrides = _stage4_cap_tier_overrides("", ctx.holdings)
+    except ValueError as exc:
+        st.error(f"Invalid market-cap override: {exc}")
+        return
+
     as_of = f.end_date or _d.today()
     px = s4.make_adjusted_close_lookup(ctx.market_db_path)
     # Wrap the price lookup so ISIN-keyed holdings resolve to the ticker under
@@ -1571,6 +2290,17 @@ def _render_stage4_action_center(ctx: AppContext) -> None:
             series = _base_series(alias, ad)
             if series:
                 return series
+        # Fallback: merge across every alias via the store (handles ISIN->ticker
+        # mismatches when the symbol map is incomplete).
+        try:
+            from market_data.prices import get_stock_prices_unified
+            cutoff = str(ad)[:10]
+            pairs = get_stock_prices_unified(sid, start="0000-01-01", end=cutoff,
+                                             db_path=ctx.market_db_path)
+            if pairs:
+                return [p for _d, p in pairs]
+        except Exception:  # noqa: BLE001, S110
+            pass
         return _base_series(sid, ad)
 
     def _px_price(sid, dt):
@@ -1596,37 +2326,55 @@ def _render_stage4_action_center(ctx: AppContext) -> None:
         st.info("No active equity holdings to evaluate.")
         return
 
-    key = ("s4_rows", tx_hash(txs), str(as_of)[:10], getattr(f, "person_id", None),
-           round(trim_aer, 3), round(stop_mult, 2), int(min_mv), round(bench_xirr, 3),
-           len(ctx.opening_positions or []))
-    cached = st.session_state.get(key)
-    if cached is None:
-        with st.spinner("Evaluating Stage 4 signals over Adjusted-Close history..."):
-            stocks = []
-            for sid in active_isins:
-                try:
-                    stocks.append(s4.build_stock_input(txs, px, as_of, sid,
-                                                       dividends=ctx.dividend_flows,
-                                                       opening_positions=ctx.opening_positions))
-                except Exception:  # noqa: BLE001, S112
-                    continue
-            totals = s4.build_portfolio_totals(stocks)
-            rows = s4.evaluate_signals(stocks, totals, bench_xirr, as_of_date=as_of,
-                                       trim_aer=trim_aer, stop_loss_mult=stop_mult,
-                                       min_market_value=float(min_mv))
-            by_id = {s.security_id: s for s in stocks}
-            for r in rows:
-                s = by_id.get(r["security_id"])
-                r["quantity"] = getattr(s, "quantity", 0.0)
-                r["avg_buy_price"] = getattr(s, "avg_buy_price", 0.0)
-                r["market_value"] = getattr(s, "market_value", None)
-                r["invested_cost"] = getattr(s, "invested_cost", 0.0)
-                r["xirr"] = getattr(s, "xirr", None)
-        cached = {"rows": rows}
-        st.session_state[key] = cached
+    holdings_by_id = _stage4_holdings_index(ctx.holdings)
+    holding_cap_identity_items = []
+    for sid in active_isins:
+        holding_record = holdings_by_id.get(str(sid).strip().upper(), {})
+        ticker = str(
+            holding_record.get("symbol") or holding_record.get("ticker")
+            or holding_record.get("nse_ticker") or sid
+        ).strip().upper()
+        isin = str(
+            holding_record.get("isin") or holding_record.get("ISIN") or sid
+        ).strip().upper()
+        holding_cap_identity_items.append((sid, ticker, isin))
+
+    if "bench_xirr" not in locals() and "bench_xirr" not in globals():
+        _raw_bench = locals().get("mf_benchmark_xirr", locals().get("benchmark_xirr", 0.123))
+        try:
+            bench_xirr = float(_raw_bench)
+        except Exception:
+            bench_xirr = 0.123
+
+    cached = _eval_s4_rows_cached(
+        _d.today().isoformat(),
+        tx_hash(txs),
+        str(as_of)[:10],
+        getattr(f, "person_id", None),
+        round(trim_aer, 3),
+        round(stop_mult, 2),
+        int(min_mv),
+        round(bench_xirr, 3),
+        len(ctx.opening_positions or []),
+        tuple(active_isins),
+        txs,
+        px,
+        as_of,
+        ctx.dividend_flows,
+        ctx.opening_positions,
+        frozenset(st.session_state.get("s4c_excluded_tickers", set())),
+        round(large_cap_min_trim_w, 3),
+        round(large_cap_trim_floor_w, 3),
+        round(mid_small_cap_min_trim_w, 3),
+        round(mid_small_cap_trim_floor_w, 3),
+        int(trim_cd),
+        tuple(sorted(market_cap_overrides.items())),
+        tuple(holding_cap_identity_items),
+    )
     rows = cached["rows"]
 
     def _name(sid):
+        from performance import stage4_signals as s4
         try:
             return security_name(sid, txs, ctx.holdings) or sid
         except Exception:  # noqa: BLE001
@@ -1636,6 +2384,7 @@ def _render_stage4_action_center(ctx: AppContext) -> None:
     with st.container(border=True):
         st.markdown("### 📊 Market-Condition Deployment Advisor\n")
         nifty_52w_dd = s4.get_nifty500_52w_drawdown(as_of=as_of, db_path=ctx.market_db_path)
+        crash_freeze_active = (nifty_52w_dd is not None) and (nifty_52w_dd <= -0.20)
         if nifty_52w_dd is None:
             nifty_52w_dd_str = "Nifty 500 52w DD: Unavailable (defaulting to Normal 1.0x)"
         else:
@@ -1705,6 +2454,18 @@ def _render_stage4_action_center(ctx: AppContext) -> None:
             else:
                 st.info("🔴 **Crash Freeze:** Deploy in **1–2 aggressive tranches** into above-200-DMA winners while exits remain paused.")
     st.markdown("**Prioritized Sell & Trim Actions**")
+    if st.button("Force Refresh Stage 4 Signals", key="s4_force_refresh_btn"):
+        _eval_s4_rows_cached.clear()
+        for _k in [k for k in st.session_state if isinstance(k, tuple) and k and k[0] == "s4c_rows"]:
+            st.session_state.pop(_k, None)
+        st.rerun()
+        for _k in [k for k in st.session_state if isinstance(k, tuple) and k and k[0] == 's4c_rows']:
+            st.session_state.pop(_k, None)
+    _sig_counts = {}
+    for _r in (rows or []):
+        _st_name = str(_r.get("signal_type") or "NONE")
+        _sig_counts[_st_name] = _sig_counts.get(_st_name, 0) + 1
+    st.caption(f"Evaluated {len(rows or [])} positions | Signals: {_sig_counts or 'none'}")
     action_rows = [r for r in rows if r["signal_type"] in (
         s4.HARD_STOP_LOSS, s4.CONCENTRATION_TRIM)]
     action_rows.sort(key=lambda r: r["priority"])
@@ -1728,10 +2489,14 @@ def _render_stage4_action_center(ctx: AppContext) -> None:
             action = f"Exit 100% ({shares} shares, {inr(shares * cmp_)}) — {why}"
         else:
             shares = int(r.get("shares_to_sell") or 0)
-            from_w = (r.get("market_weight_pct") or 0.0) * 100.0
-            to_w = (r.get("cost_weight_pct") or 0.0) * 100.0 * 1.40
-            action = (f"Sell {shares} shares ({inr(shares * cmp_)}) to reset weight from "
-                      f"{from_w:.1f}% to {to_w:.2f}%")
+            if r.get("action") == "TRIM_COOLDOWN_SUPPRESSED":
+                remaining = int(r.get("trim_cooldown_remaining_days") or 0)
+                action = f"Trim suppressed by cooldown ({remaining} days remaining)"
+            else:
+                from_w = (r.get("market_weight_pct") or 0.0) * 100.0
+                to_w = (r.get("cost_weight_pct") or 0.0) * 100.0 * 1.40
+                action = (f"Sell {shares} shares ({inr(shares * cmp_)}) to reset weight from "
+                          f"{from_w:.1f}% to {to_w:.2f}%")
         with st.container(border=True):
             st.markdown(
                 f"<span style='color:{color};font-weight:700;font-size:1.05rem'>"
@@ -1744,17 +2509,33 @@ def _render_stage4_action_center(ctx: AppContext) -> None:
             mc3.metric("Dyn. Stop-Loss", f"{stop * 100:.1f}%" if stop is not None else "N/A")
             above = cmp_ > d200 if (cmp_ and d200) else None
             mc4.metric("200-DMA", (f"{'above' if above else 'below'} {d200:,.0f}" if d200 else "N/A"))
+            st.caption(
+                f"Cap tier: {r.get('cap_tier', 'Mid/Small')} "
+                f"({r.get('cap_source', 'fallback')}) · Active trim slab: "
+                f"{r.get('active_trim_slab', '7%/5%')}"
+            )
+            if r.get("action") == "TRIM_COOLDOWN_SUPPRESSED":
+                st.caption(
+                    "Trim cooldown suppressed this action — "
+                    f"{int(r.get('trim_cooldown_remaining_days') or 0)} days remaining."
+                )
             _gtt = r.get("gtt_stop_loss_price")
             _anchor = r.get("gtt_anchor_type")
             _ap = r.get("gtt_anchor_price")
-            if r.get("signal_type") == s4.HARD_STOP_LOSS:
-                st.caption("Auto GTT Stop-Loss Trigger: Exit Now (Do Not Set GTT)")
-            elif _gtt and _anchor:
-                _ap_txt = f" from ₹{_ap:,.0f}" if _ap else ""
-                st.caption(f"Auto GTT Stop-Loss Trigger: ₹{_gtt:,.1f} — {_anchor}{_ap_txt}")
-            elif _gtt:
-                st.caption(f"Auto GTT Stop-Loss Trigger: ₹{_gtt:,.1f}")
-            st.markdown(f"**Action:** {action}")
+            if crash_freeze_active and r.get("signal_type") in (
+                s4.HARD_STOP_LOSS, s4.CONCENTRATION_TRIM
+            ):
+                st.warning("⏸️ PAUSED — Nifty 500 Crash Freeze active (≤ -20% from 52w high). Do not execute this exit this month.")
+                st.caption(f"Would have been: {action}")
+            else:
+                if r.get("signal_type") == s4.HARD_STOP_LOSS:
+                    st.caption("Auto GTT Stop-Loss Trigger: Exit Now (Do Not Set GTT)")
+                elif _gtt and _anchor:
+                    _ap_txt = f" from ₹{_ap:,.0f}" if _ap else ""
+                    st.caption(f"Auto GTT Stop-Loss Trigger: ₹{_gtt:,.1f} — {_anchor}{_ap_txt}")
+                elif _gtt:
+                    st.caption(f"Auto GTT Stop-Loss Trigger: ₹{_gtt:,.1f}")
+                st.markdown(f"**Action:** {action}")
             if shares > 0 and cmp_ > 0:
                 taxp = s4.fifo_tax_preview(txs, sid, shares, cmp_, as_of,
                                            opening_positions=ctx.opening_positions)
@@ -1796,6 +2577,9 @@ def _render_stage4_action_center(ctx: AppContext) -> None:
             alpha = (xirr - bench_xirr) if xirr is not None else None
             tbl.append({
                 "Stock": _name(r["security_id"]),
+                "Cap Tier": r.get("cap_tier", "Mid/Small"),
+                "Cap Source": r.get("cap_source", "fallback"),
+                "Active Trim Slab": r.get("active_trim_slab", "7%/5%"),
                 "XIRR": fmt_pct(xirr) if xirr is not None else "N/A",
                 "Alpha vs Bench": fmt_pct(alpha) if alpha is not None else "N/A",
                 "AER": f"{r['aer']:.2f}x" if r.get("aer") is not None else "N/A",
@@ -1856,7 +2640,7 @@ def _rehydrate_incubation_entries(ctx: AppContext, as_of) -> dict:
             starter = s4.incubation_starter_sip(
                 m,
                 base_unit_sip=10000.0,
-                max_single_stock_sip=35000.0,
+                max_single_stock_sip=65000.0,
             )
             base.update({
                 "cmp": m.get("cmp") or series[-1],
@@ -1879,6 +2663,7 @@ def _rehydrate_incubation_entries(ctx: AppContext, as_of) -> dict:
 def _render_stage4_planner(ctx: AppContext) -> None:
     """Stage 4C - Monthly SIP Deployment, Warning Level & GTT Protection Planner."""
     from datetime import date as _d
+    from datetime import timedelta
 
     from performance import stage4_signals as s4
 
@@ -1928,7 +2713,7 @@ def _render_stage4_planner(ctx: AppContext) -> None:
         include_harvest = st.checkbox("Include Harvested Cash (Stage 4B trims)", value=False,
                                       key="s4c_harvest")
     with c3:
-        max_single_stock_sip = st.number_input("Max Single-Stock SIP (Rs)", min_value=0, max_value=500000, value=65000, step=5000, key="s4c_max_sip", help="Cap each stock monthly SIP; leftover parks in Liquid Fund.")
+        max_single_stock_sip = st.number_input("Max Single-Stock SIP (Rs)", min_value=0, max_value=500000, value=65000, step=1000, key="s4c_max_sip", help="Cap each stock monthly SIP; leftover parks in Liquid Fund.")
     max_single_stock_sip = float(max_single_stock_sip)
     base_unit_sip = float(base_unit_sip)
 
@@ -1946,6 +2731,17 @@ def _render_stage4_planner(ctx: AppContext) -> None:
             series = _base_series(alias, ad)
             if series:
                 return series
+        # Fallback: merge across every alias via the store (handles ISIN->ticker
+        # mismatches when the symbol map is incomplete).
+        try:
+            from market_data.prices import get_stock_prices_unified
+            cutoff = str(ad)[:10]
+            pairs = get_stock_prices_unified(sid, start="0000-01-01", end=cutoff,
+                                             db_path=ctx.market_db_path)
+            if pairs:
+                return [p for _d, p in pairs]
+        except Exception:  # noqa: BLE001
+            pass
         return _base_series(sid, ad)
 
     def _px_price(sid, dt):
@@ -1992,6 +2788,7 @@ def _render_stage4_planner(ctx: AppContext) -> None:
         return
 
     def _latest_px_date(sid: str) -> str | None:
+        from performance import stage4_signals as s4
         try:
             with _mds._conn() as c:
                 row = c.execute(
@@ -2111,7 +2908,7 @@ def _render_stage4_planner(ctx: AppContext) -> None:
                         _errs.append(f"{sid}: fetch error")
             # Clear caches so the planner rebuilds with fresh prices
             for _k in list(st.session_state.keys()):
-                if _k.startswith("s4c_rows"):
+                if (isinstance(_k, str) and _k.startswith('s4c_rows')) or (isinstance(_k, tuple) and _k and _k[0] == 's4c_rows'):
                     del st.session_state[_k]
             try:
                 _run_stage4_backtest_cached.clear()
@@ -2248,7 +3045,7 @@ def _render_stage4_planner(ctx: AppContext) -> None:
                         st.warning("Fallback issues: " + ", ".join(_fb_errs[:5]))
                 # Clear Stage 4C cache so the table rebuilds with fresh prices
                 for _k in list(st.session_state.keys()):
-                    if _k.startswith("s4c_rows"):
+                    if (isinstance(_k, str) and _k.startswith('s4c_rows')) or (isinstance(_k, tuple) and _k and _k[0] == 's4c_rows'):
                         del st.session_state[_k]
                 st.rerun()
         with _dismiss_col:
@@ -2261,24 +3058,88 @@ def _render_stage4_planner(ctx: AppContext) -> None:
     if "s4c_excluded_tickers" not in st.session_state:
         st.session_state["s4c_excluded_tickers"] = set()
     _excluded_now = set(st.session_state["s4c_excluded_tickers"])
+    try:
+        _market_cap_overrides = _stage4_cap_tier_overrides("", ctx.holdings)
+    except ValueError as exc:
+        st.error(f"Invalid market-cap override: {exc}")
+        return
+    _large_cap_min_trim_w = float(st.session_state.get("s4_large_cap_min_trim_w", 12)) / 100.0
+    _large_cap_trim_floor_w = float(st.session_state.get("s4_large_cap_trim_floor_w", 10)) / 100.0
+    _mid_small_cap_min_trim_w = float(st.session_state.get("s4_mid_small_cap_min_trim_w", 7)) / 100.0
+    _mid_small_cap_trim_floor_w = float(st.session_state.get("s4_mid_small_cap_trim_floor_w", 5)) / 100.0
+    _trim_aer = float(st.session_state.get("s4_trim_aer", s4.TRIM_AER))
+    _trim_cooldown_days = int(st.session_state.get("s4_trim_cd", 90))
     key = ("s4c_rows", tx_hash(txs), str(as_of)[:10], getattr(f, "person_id", None),
            len(ctx.opening_positions or []), round(max_single_stock_sip, 4),
+           round(float(base_unit_sip), 2),
            len(st.session_state.get("s4c_incubation_entries", {})),
-           tuple(sorted(_excluded_now)))
+           tuple(sorted(_excluded_now)),
+           round(_large_cap_min_trim_w, 4),
+           round(_large_cap_trim_floor_w, 4),
+           round(_mid_small_cap_min_trim_w, 4),
+           round(_mid_small_cap_trim_floor_w, 4),
+           round(_trim_aer, 3),
+           _trim_cooldown_days,
+           tuple(sorted(_market_cap_overrides.items())))
     cached = st.session_state.get(key)
     if cached is None:
         with st.spinner("Building this month's SIP plan over Adjusted-Close history..."):
             stocks = []
+            cap_classifications = {}
+            holdings_by_id = _stage4_holdings_index(ctx.holdings)
             for sid in active_isins:
                 try:
-                    stocks.append(s4.build_stock_input(txs, px, as_of, sid,
-                                                       dividends=ctx.dividend_flows,
-                                                       opening_positions=ctx.opening_positions))
+                    stock = s4.build_stock_input(txs, px, as_of, sid,
+                                                 dividends=ctx.dividend_flows,
+                                                 opening_positions=ctx.opening_positions)
                 except Exception:  # noqa: BLE001, S112
                     continue
+                holding_record = holdings_by_id.get(str(sid).strip().upper(), {})
+                ticker = str(
+                    holding_record.get("symbol") or holding_record.get("ticker")
+                    or holding_record.get("nse_ticker") or stock.symbol
+                ).strip().upper()
+                isin = str(holding_record.get("isin") or holding_record.get("ISIN") or sid).strip().upper()
+                classification = s4.resolve_cap_tier_classification(
+                    stock.security_id, ticker, isin, _market_cap_overrides,
+                    _large_cap_min_trim_w, _large_cap_trim_floor_w,
+                    _mid_small_cap_min_trim_w, _mid_small_cap_trim_floor_w,
+                )
+                stock.market_cap_bucket = (
+                    "Large Cap" if classification["cap_tier"] == "Large" else "Mid Cap"
+                )
+                cap_classifications[stock.security_id] = classification
+                stock.symbol = ticker
+                stock.isin = isin
+                stocks.append(stock)
             totals = s4.build_portfolio_totals(stocks)
+            _cutoff = as_of - timedelta(days=_trim_cooldown_days)
+            _recent_sell_dates: dict[str, _d] = {}
+            for _tx in txs:
+                if str(_tx.get("buy_sell") or "").upper() != "SELL":
+                    continue
+                _sid = str(_tx.get("isin") or _tx.get("security") or "").strip().upper()
+                _raw_sell_date = _tx.get("trade_date") or _tx.get("settlement_date") or _tx.get("date")
+                if not _sid or not _raw_sell_date:
+                    continue
+                try:
+                    _sell_date = (
+                        _raw_sell_date if isinstance(_raw_sell_date, _d)
+                        else _d.fromisoformat(str(_raw_sell_date)[:10])
+                    )
+                except (TypeError, ValueError):
+                    continue
+                if _cutoff <= _sell_date <= as_of:
+                    _recent_sell_dates[_sid] = max(_sell_date, _recent_sell_dates.get(_sid, _sell_date))
             rows = s4.evaluate_signals(stocks, totals, 0.12, as_of_date=as_of,
-                                       excluded_tickers=_excluded_now)
+                                       trim_aer=_trim_aer,
+                                       excluded_tickers=_excluded_now,
+                                       large_cap_min_trim_weight=_large_cap_min_trim_w,
+                                       large_cap_trim_target_floor_weight=_large_cap_trim_floor_w,
+                                       mid_small_cap_min_trim_weight=_mid_small_cap_min_trim_w,
+                                       mid_small_cap_trim_target_floor_weight=_mid_small_cap_trim_floor_w,
+                                       trim_cooldown_days=_trim_cooldown_days,
+                                       recent_sell_dates=_recent_sell_dates)
             by_id = {s.security_id: s for s in stocks}
             for r in rows:
                 s = by_id.get(r["security_id"])
@@ -2286,11 +3147,16 @@ def _render_stage4_planner(ctx: AppContext) -> None:
                 r["market_value"] = getattr(s, "market_value", None)
                 r["xirr"] = getattr(s, "xirr", None)
                 r["avg_buy_price"] = getattr(s, "avg_buy_price", 0.0)
+                r.update(cap_classifications.get(r["security_id"], {}))
+                r["symbol"] = getattr(s, "symbol", r["security_id"])
+                r["ticker"] = getattr(s, "symbol", r["security_id"])
+                r["isin"] = getattr(s, "isin", None)
         cached = {"rows": rows}
         st.session_state[key] = cached
     rows = cached["rows"]
 
     def _name(sid):
+        from performance import stage4_signals as s4
         try:
             return security_name(sid, txs, ctx.holdings) or sid
         except Exception:  # noqa: BLE001
@@ -2319,6 +3185,20 @@ def _render_stage4_planner(ctx: AppContext) -> None:
         max_budget_ceiling=float(budget),
         max_single_stock_sip=max_single_stock_sip,
     )
+    alloc["rows"] = _dedupe_stage4_rows(alloc["rows"])
+    for row in alloc["rows"]:
+        classification = s4.resolve_cap_tier_classification(
+            row, manual_overrides=_market_cap_overrides,
+            large_cap_min_trim_weight=_large_cap_min_trim_w,
+            large_cap_trim_target_floor_weight=_large_cap_trim_floor_w,
+            mid_small_cap_min_trim_weight=_mid_small_cap_min_trim_w,
+            mid_small_cap_trim_target_floor_weight=_mid_small_cap_trim_floor_w,
+        )
+        row.update(classification)
+        row.setdefault(
+            "name",
+            _name(str(row.get("security_id") or row.get("ticker") or row.get("symbol") or "")),
+        )
     arows = sorted(alloc["rows"], key=lambda r: -float(r.get("sip_multiplier") or 0))
     deploy = float(alloc["deployable_budget"])
     active_buy = sum(1 for r in arows if float(r.get("sip_multiplier") or 0) > 0)
@@ -2375,26 +3255,44 @@ def _render_stage4_planner(ctx: AppContext) -> None:
                 _wl_add(str(_e.get("ticker") or _e.get("nse_ticker") or ""))
 
             def _wl_base(k) -> str:
+                from performance import stage4_signals as s4
                 _k = str(k or "").strip().upper()
                 return _k.removesuffix(".NS")
 
+            _wl_start_date = "2026-11-01"
+            _wl_exit_signal_types = {
+                getattr(s4, "HARD_STOP_LOSS", "HARD_STOP_LOSS"),
+                getattr(s4, "LAGGARD_EXIT", "LAGGARD_EXIT"),
+                getattr(s4, "GTT_STOP_LOSS", "GTT_STOP_LOSS"),
+            }
+            _wl_exit_by_base: dict[str, set[str]] = {}
+            for _r in (rows or []):
+                if str(_r.get("signal_type") or "") in _wl_exit_signal_types:
+                    for _cand in (_r.get("security_id"), _r.get("ticker"), _r.get("symbol")):
+                        _cb = _wl_base(_cand)
+                        if _cb:
+                            _wl_exit_by_base.setdefault(_cb, set()).add(str(as_of)[:10])
+
             def _wl_strike_count(tk: str) -> int:
+                from performance import stage4_signals as s4
                 _base = _wl_base(tk)
-                _hits = 0
+                _sell_dates: set[str] = set()
                 for _t in (txs or []):
                     _side = str(_t.get("buy_sell") or _t.get("side") or "").strip().upper()
                     if _side != "SELL":
+                        continue
+                    _tdate = str(_t.get("trade_date") or _t.get("date") or "")[:10]
+                    if not _tdate or _tdate < _wl_start_date:
                         continue
                     _keys: list[str] = []
                     for _k in (_t.get("security"), _t.get("symbol"), _t.get("nse_ticker"), _t.get("isin")):
                         _kk = str(_k or "").strip().upper()
                         if _kk and _kk not in _keys:
                             _keys.append(_kk)
-                    for _k in _keys:
-                        if _wl_base(_k) == _base:
-                            _hits += 1
-                            break
-                return min(_hits, 2)
+                    if any(_wl_base(_k) == _base for _k in _keys):
+                        _sell_dates.add(_tdate)
+                _flagged_dates = _sell_dates | _wl_exit_by_base.get(_base, set())
+                return min(len(_flagged_dates), 2)
 
             _wl_out: list[dict] = []
             for _tk in _wl_tickers:
@@ -2416,8 +3314,9 @@ def _render_stage4_planner(ctx: AppContext) -> None:
                         _status = "QUARANTINE"
                     else:
                         _status = "RE-ENTRY READY"
+                    _wl_name = security_name(_tk, txs, ctx.holdings) or _tk
                     _wl_out.append({
-                        "Ticker": _tk,
+                        "Stock": _wl_name,
                         "Status": _status,
                         "Strike Count": int(_strike),
                         "Price vs. DMA200 (%)": _px_vs_dma,
@@ -2429,12 +3328,13 @@ def _render_stage4_planner(ctx: AppContext) -> None:
                 st.dataframe(pd.DataFrame(_wl_out), hide_index=True, width="stretch")
                 st.caption("1st stop-loss exit -> QUARANTINE (SIPs blocked until golden cross); re-entry after golden cross resets the strike; 2nd stop-loss -> DROPPED (2 STRIKES) permanently.")
             else:
-                st.caption("No stopped-out tickers in the current watchlist — nothing in Quarantine / Two-Strikes.")
+                st.caption(f"No stopped-out tickers since {_wl_start_date} — nothing in Quarantine / Two-Strikes.")
         except Exception:  # noqa: BLE001
             st.caption("Quarantine & Re-Entry watchlist unavailable (missing price history).")
 
     # ---- Smart New-Stock Entry & Incubation Pacing (Stage 4C enhancement) ---------------------
     def _import_inc_price(_query, start, end):
+        from performance import stage4_signals as s4
         """Fetch + persist prices under the canonical NSE ticker (ISIN-aware)."""
         from market_data.prices import (
             fetch_stock_prices,
@@ -2508,7 +3408,7 @@ def _render_stage4_planner(ctx: AppContext) -> None:
                 _starter = s4.incubation_starter_sip(
                     _m,
                     base_unit_sip=10000.0,
-                    max_single_stock_sip=35000.0,
+                    max_single_stock_sip=65000.0,
                 )
                 _cmp = _m.get("cmp") or _series[-1]
                 _company = resolve_company_name(_ticker, nse_ticker=_ticker, db_path=ctx.market_db_path)
@@ -2580,12 +3480,15 @@ def _render_stage4_planner(ctx: AppContext) -> None:
 
     # ---- monthly execution table ----------------------------------------
     def _badge(r):
+        from performance import stage4_signals as s4
         if r.get("signal_type") == s4.HARD_STOP_LOSS:
             return "0.0x EXIT 100% (Hard Stop-Loss Triggered)"
         if r.get("signal_type") == s4.LAGGARD_EXIT:
             return "0.0x LAGGARD EXIT (Held >1Yr & Trailing Benchmark)"
-        if r.get("run_up_freeze") or r.get("over_allocated"):
-            return "0.0x Run-Up / Over-Allocated - Pause SIP (Hold Winners)"
+        if r.get("over_allocated"):
+            return f"0.0x Concentration-Trim Pause (AER >= {_trim_aer:.2f}x)"
+        if r.get("run_up_freeze"):
+            return "0.0x Run-Up Pause (>30% above 200-DMA)"
         inc = r.get("incubation")
         sip = float(r.get("sip_multiplier") or 0.0)
         if inc:
@@ -2601,6 +3504,7 @@ def _render_stage4_planner(ctx: AppContext) -> None:
         return "0.0x Broken Trend - Hold & Verify GTT"
 
     def _dma_dist(r):
+        from performance import stage4_signals as s4
         cmp_ = r.get("cmp")
         d200 = r.get("dma_200")
         if cmp_ and d200 and d200 > 0:
@@ -2609,6 +3513,8 @@ def _render_stage4_planner(ctx: AppContext) -> None:
         return "N/A"
 
     st.markdown("**Monthly Execution Table**")
+    arows = _dedupe_stage4_rows(arows)
+    _render_cap_tier_audit(arows)
     _all_tickers = [r["security_id"] for r in arows]
     _label_of = {t: f'{_name(t)} ({t})' for t in _all_tickers}
     _label_to_ticker = {v: k for k, v in _label_of.items()}
@@ -2650,6 +3556,12 @@ def _render_stage4_planner(ctx: AppContext) -> None:
             gtt_disp = "N/A"
         disp_rows.append({
             "Stock": _name(r["security_id"]),
+            "Market Weight": (
+                f"{float(r.get('market_weight_pct')) * 100:.1f}%"
+                if r.get("market_weight_pct") is not None else "N/A"
+            ),
+            "Cap Tier": r.get("cap_tier", "Mid/Small"),
+            "Cap Source": r.get("cap_source", "fallback"),
             "CMP": f"{r['cmp']:,.1f}" if r.get("cmp") else "N/A",
             "Stage": stage,
             "Excluded": str(is_excluded),
@@ -2671,6 +3583,8 @@ def _render_stage4_planner(ctx: AppContext) -> None:
             _action = "WARNING_HOLD_VERIFY_GTT"
         csv_rows.append({
             "Stock Ticker": r["security_id"],
+            "Cap Tier": r.get("cap_tier", "Mid/Small"),
+            "Cap Source": r.get("cap_source", "fallback"),
             "Stage": stage,
             "Excluded": str(is_excluded),
             "Action": _action,
@@ -2682,16 +3596,56 @@ def _render_stage4_planner(ctx: AppContext) -> None:
             "Note": "EXCLUDED — DO NOT BUY" if is_excluded else "",
         })
 
+    if disp_rows:
+        _seen_disp = set()
+        _dedup_disp = []
+        for _dr in disp_rows:
+            _raw_s = str(_dr.get('Stock') or '').strip().upper()
+            for _sfx in ('.NS', '.BO', '.NSE', '.BSE'):
+                if _raw_s.endswith(_sfx):
+                    _raw_s = _raw_s[:-len(_sfx)]
+                    break
+            _canon_s = _TICKER_ALIASES.get(_raw_s, _raw_s) if '_TICKER_ALIASES' in globals() else _raw_s
+            if _canon_s and _canon_s in _seen_disp:
+                continue
+            if _canon_s:
+                _seen_disp.add(_canon_s)
+            _dedup_disp.append(_dr)
+        disp_rows = _dedup_disp
     df_disp = pd.DataFrame(disp_rows)
+    _signal_help = (
+        f"Run-up pauses apply above +30% of the 200-DMA. Concentration-trim pauses require "
+        f"AER >= {_trim_aer:.2f}x and the active cap-tier weight threshold: "
+        f"Large {_large_cap_min_trim_w:.0%}/{_large_cap_trim_floor_w:.0%}, "
+        f"Mid/Small {_mid_small_cap_min_trim_w:.0%}/{_mid_small_cap_trim_floor_w:.0%}; "
+        f"cap-tier overrides apply. The {_trim_cooldown_days}-day sell cooldown suppresses "
+        "the trim action but does not restore SIP while the trim signal remains active."
+    )
+    _cap_tier_filter = st.multiselect(
+        "Filter by cap tier",
+        options=["Large", "Mid/Small"],
+        default=["Large", "Mid/Small"],
+        key="s4c_cap_tier_filter",
+    )
+    if _cap_tier_filter:
+        df_disp = df_disp[df_disp["Cap Tier"].isin(_cap_tier_filter)]
+    else:
+        df_disp = df_disp.iloc[0:0]
 
     def _hl(row):
         color = "background-color: #fff3cd; color: #7a5c00" if amber_flags[row.name] else ""
         return [color] * len(row)
 
     try:
-        st.dataframe(df_disp.style.apply(_hl, axis=1), hide_index=True, width="stretch")
+        st.dataframe(
+            df_disp.style.apply(_hl, axis=1), hide_index=True, width="stretch",
+            column_config={"Signal": st.column_config.TextColumn(help=_signal_help)},
+        )
     except Exception:  # noqa: BLE001
-        st.dataframe(df_disp, hide_index=True, width="stretch")
+        st.dataframe(
+            df_disp, hide_index=True, width="stretch",
+            column_config={"Signal": st.column_config.TextColumn(help=_signal_help)},
+        )
     st.caption("Rows highlighted amber are Warning Level or within 10% of the GTT trigger — verify these broker GTT orders before executing.")
 
     # ---- incubation rows in CSV export ------------------------------------
@@ -2714,7 +3668,8 @@ def _render_stage4_planner(ctx: AppContext) -> None:
 
 
 def _run_stage4_backtest_once(years_val, include_wl, include_closed, md_path, txs_json, holdings_json,
-                              trim_aer=2.20, trim_target_mult=1.40, enable_quarantine_reentry=False):
+                              trim_aer=2.20, trim_target_mult=1.40, enable_quarantine_reentry=False,
+                              rule_overrides=None):
     """Run one walk-forward backtest simulation (uncached entry point)."""
     import json
 
@@ -2722,15 +3677,40 @@ def _run_stage4_backtest_once(years_val, include_wl, include_closed, md_path, tx
 
     from performance.stage4_backtest import BacktestConfig, run_backtest
 
+    ro = rule_overrides or {}
     cfg = BacktestConfig(
         years=int(years_val),
         include_watchlist=bool(include_wl),
         include_closed_positions=bool(include_closed),
-        base_unit_sip=10000.0,
+        base_unit_sip=float(ro.get("base_unit_sip", 25000.0)),
         max_monthly_ceiling=200000.0,
-        trim_aer=float(trim_aer),
-        trim_target_mult=float(trim_target_mult),
+        trim_aer=float(ro.get("trim_aer", trim_aer)),
+        trim_target_mult=float(ro.get("trim_target_mult", trim_target_mult)),
+        large_cap_min_trim_weight=float(ro.get("large_cap_min_trim_weight", 0.12)),
+        large_cap_trim_target_floor_weight=float(ro.get("large_cap_trim_target_floor_weight", 0.10)),
+        mid_small_cap_min_trim_weight=float(ro.get("mid_small_cap_min_trim_weight", 0.07)),
+        mid_small_cap_trim_target_floor_weight=float(ro.get("mid_small_cap_trim_target_floor_weight", 0.05)),
+        trim_cooldown_days=int(ro.get("trim_cooldown_days", 90)),
+        market_cap_overrides=dict(ro.get("market_cap_overrides") or {}),
         enable_quarantine_reentry=bool(enable_quarantine_reentry),
+        use_dma_filter=bool(ro.get("use_dma_filter", True)),
+        use_dma_entry_filter=ro.get("use_dma_entry_filter"),
+        use_dma_exit_filter=ro.get("use_dma_exit_filter"),
+        crash_freeze_enabled=bool(ro.get("crash_freeze_enabled", True)),
+        incubation_enabled=bool(ro.get("incubation_enabled", True)),
+        sip_sizing_mode=str(ro.get("sip_sizing_mode", "stage4")),
+        winner_pnl_pct=float(ro.get("winner_pnl_pct", 15.0)),
+        loser_cutoff_pct=float(ro.get("loser_cutoff_pct", -10.0)),
+        winner_sip_inr=float(ro.get("winner_sip_inr", 50000.0)),
+        loser_sip_inr=float(ro.get("loser_sip_inr", 0.0)),
+        free_roll_enabled=bool(ro.get("free_roll_enabled", False)),
+        free_roll_gain_pct=float(ro.get("free_roll_gain_pct", 100.0)),
+        free_roll_sell_pct=float(ro.get("free_roll_sell_pct", 0.50)),
+        trim_enabled=bool(ro.get("trim_enabled", True)),
+        laggard_exit_enabled=bool(ro.get("laggard_exit_enabled", True)),
+        stop_loss_enabled=bool(ro.get("stop_loss_enabled", True)),
+        disable_all_sells=bool(ro.get("disable_all_sells", False)),
+        fixed_cost_stop_pct=ro.get("fixed_cost_stop_pct", None),
         market_db_path=md_path,
     )
     txs_loaded = json.loads(txs_json) if txs_json else []
@@ -2745,14 +3725,88 @@ def _run_stage4_backtest_once(years_val, include_wl, include_closed, md_path, tx
 
 @st.cache_data(show_spinner="Running walk-forward backtest...")
 def _run_stage4_backtest_cached(years_val, include_wl, include_closed, md_path, txs_json, holdings_json,
-                                trim_aer=2.20, trim_target_mult=1.40, enable_quarantine_reentry=False):
+                                trim_aer=2.20, trim_target_mult=1.40, enable_quarantine_reentry=False,
+                                trim_enabled=True,
+                                large_cap_min_trim_weight=0.12,
+                                large_cap_trim_target_floor_weight=0.10,
+                                mid_small_cap_min_trim_weight=0.07,
+                                mid_small_cap_trim_target_floor_weight=0.05,
+                                trim_cooldown_days=90,
+                                market_cap_overrides_json="{}",
+                                selected_person_id=None):
     """Cached wrapper around run_backtest() (module-level so st.cache_data persists)."""
+    import json
+
     return _run_stage4_backtest_once(
         years_val, include_wl, include_closed, md_path, txs_json, holdings_json,
         trim_aer=trim_aer, trim_target_mult=trim_target_mult,
         enable_quarantine_reentry=bool(enable_quarantine_reentry),
+        rule_overrides={
+            "trim_enabled": trim_enabled,
+            "large_cap_min_trim_weight": large_cap_min_trim_weight,
+            "large_cap_trim_target_floor_weight": large_cap_trim_target_floor_weight,
+            "mid_small_cap_min_trim_weight": mid_small_cap_min_trim_weight,
+            "mid_small_cap_trim_target_floor_weight": mid_small_cap_trim_target_floor_weight,
+            "trim_cooldown_days": trim_cooldown_days,
+            "market_cap_overrides": json.loads(market_cap_overrides_json or "{}"),
+        },
     )
 
+
+
+
+def _render_rule_comparison_vs_mf(
+    ctx: AppContext,
+    years_int: int,
+    include_closed_bool: bool,
+    q_re_bool: bool,
+) -> None:
+    """Compare trim_aer and trim_target_mult rule presets against canonical MF XIRR."""
+    import pandas as pd
+    from app.mf_ui import get_canonical_mf_summary
+    from performance.stage4_backtest import BacktestConfig, run_backtest
+
+    mf_sum = get_canonical_mf_summary(ctx)
+    mf_xirr_pct = mf_sum.get("xirr")
+    hurdle_pct = float(mf_xirr_pct) if mf_xirr_pct is not None else 17.76
+
+    st.markdown("---")
+    st.markdown("##### Rule Comparison vs. Mutual Fund Hurdle")
+    st.caption(
+        f"Canonical MF XIRR hurdle: {hurdle_pct:.2f}% "
+        f"(Window refs — 3Y: 17.76% | 5Y: 17.91% | 7Y: 19.09%)"
+    )
+
+    rows = []
+    for aer in (0.04, 0.06, 0.08):
+        for mult in (1.5, 2.0, 2.5):
+            r_cfg = BacktestConfig(
+                years=years_int,
+                include_closed_positions=include_closed_bool,
+                trim_aer=aer,
+                trim_target_mult=mult,
+                market_db_path=ctx.market_db_path,
+                enable_quarantine_reentry=q_re_bool,
+            )
+            res = run_backtest(
+                config=r_cfg,
+                market_db_path=ctx.market_db_path,
+                txs=ctx.txs,
+                holdings=ctx.holdings,
+            )
+            sc = res.get("scorecard") or res
+            cagr_val = sc.get("cagr_pct") if isinstance(sc, dict) else None
+            if cagr_val is None and isinstance(sc, dict) and sc.get("cagr") is not None:
+                raw_cagr = float(sc["cagr"])
+                cagr_val = raw_cagr * 100.0 if abs(raw_cagr) <= 1.5 else raw_cagr
+            rows.append({
+                "Trim AER": f"{aer * 100:.1f}%",
+                "Trim Target Mult": f"{mult:.1f}x",
+                "Equity CAGR (%)": f"{float(cagr_val):.2f}%" if cagr_val is not None else "N/A",
+                "MF Hurdle (%)": f"{hurdle_pct:.2f}%",
+                "Spread": f"{(float(cagr_val) - hurdle_pct):+.2f}%" if cagr_val is not None else "N/A",
+            })
+    st.dataframe(pd.DataFrame(rows), use_container_width=True)
 
 def _render_stage4_backtester(ctx: AppContext) -> None:
     """Stage 4E - Strategy Backtester UI (3Y / 4Y / 5Y / 6Y / 7Y).
@@ -2768,6 +3822,7 @@ def _render_stage4_backtester(ctx: AppContext) -> None:
     import plotly.graph_objects as go
 
     from performance import backtest_data as bd
+    from performance import stage4_signals as s4
     from performance.backtest_report import build_backtest_markdown_report
     from performance.stage4_backtest import (
         backtest_cache_dir,
@@ -2811,11 +3866,115 @@ def _render_stage4_backtester(ctx: AppContext) -> None:
         value=False, key="s4e_quarantine_reentry",
         help="Exit -> Quarantine -> Golden-Cross Re-Entry -> Two-Strikes lifecycle for stop-loss exits.",
     )
+    with st.expander("Strategy Rule Permutations (SIP Sizing, Free-Roll, Trim & Stop-Loss)", expanded=False):
+        _dma_col, _cf_col, _inc_col = st.columns(3)
+        with _dma_col:
+            use_dma_entry_filter = st.checkbox("Use DMA Filter — Entry / SIP Sizing", value=True, key="s4_use_dma_entry_filter")
+            use_dma_exit_filter = st.checkbox("Use DMA Filter — Exit / Re-Entry", value=True, key="s4_use_dma_exit_filter")
+            use_dma_filter = bool(use_dma_entry_filter and use_dma_exit_filter)
+        with _cf_col:
+            crash_freeze_enabled = st.checkbox("Crash Freeze (Nifty 500 <= -20%)", value=True, key="s4_crash_freeze")
+        with _inc_col:
+            incubation_enabled = st.checkbox("Incubation Pacing (< ₹1L)", value=True, key="s4_incubation_enabled")
+        p1, p2, p3 = st.columns(3)
+        with p1:
+            sip_mode_ui = st.selectbox(
+                "Monthly SIP Sizing",
+                ["stage4", "equal_sip", "pnl_tiers"],
+                index=0,
+                key="s4e_sip_mode",
+            )
+            base_sip_ui = st.number_input("Base / Equal SIP (INR)", min_value=5000.0, max_value=200000.0, value=25000.0, step=5000.0, key="s4e_base_sip")
+            winner_sip_ui = st.number_input("Winner Tier SIP (INR)", min_value=0.0, max_value=300000.0, value=50000.0, step=5000.0, key="s4e_win_sip")
+        with p2:
+            win_pnl_ui = st.number_input("Winner P&L Threshold (%)", min_value=0.0, max_value=100.0, value=15.0, step=5.0, key="s4e_win_pnl")
+            loser_cut_ui = st.number_input("Loser Cutoff vs Cost (%)", min_value=-80.0, max_value=0.0, value=-10.0, step=5.0, key="s4e_loser_cut")
+            free_roll_ui = st.checkbox("50% Free-Roll at +100% Gain", value=False, key="s4e_free_roll")
+        with p3:
+            trim_en_ui = st.checkbox("Concentration Trim (AER)", value=True, key="s4e_trim_en")
+            laggard_en_ui = st.checkbox("2Y Laggard Exit", value=True, key="s4e_laggard_en")
+            trim_aer_ui = st.number_input("Trim AER Threshold", min_value=1.20, max_value=5.00, value=2.50, step=0.10, key="s4e_trim_aer")
+            stop_en_ui = st.checkbox("Stop-Loss Enabled", value=True, key="s4e_stop_en")
+            disable_sells_ui = st.checkbox("Disable All Sells (Zero Sells)", value=False, key="s4e_no_sells")
+            fixed_stop_ui = st.selectbox("Stop-Loss Mode", ["index_gtt", "fixed_25_cost"], index=0, key="s4e_stop_mode")
+        t1, t2, t3 = st.columns(3)
+        with t1:
+            large_cap_min_trim_weight_ui = st.slider(
+                "Large-Cap Min Weight (%)",
+                min_value=0, max_value=30, value=12, step=1,
+                key="s4e_large_cap_min_trim_w", disabled=not trim_en_ui,
+            )
+        with t2:
+            large_cap_trim_floor_weight_ui = st.slider(
+                "Large-Cap Target Floor (%)",
+                min_value=0, max_value=25, value=10, step=1,
+                key="s4e_large_cap_trim_floor_w", disabled=not trim_en_ui,
+            )
+        with t3:
+            mid_small_cap_min_trim_weight_ui = st.slider(
+                "Mid/Small Min Weight (%)",
+                min_value=0, max_value=30, value=7, step=1,
+                key="s4e_mid_small_cap_min_trim_w", disabled=not trim_en_ui,
+            )
+        t4, t5 = st.columns(2)
+        with t4:
+            mid_small_cap_trim_floor_weight_ui = st.slider(
+                "Mid/Small Target Floor (%)",
+                min_value=0, max_value=25, value=5, step=1,
+                key="s4e_mid_small_cap_trim_floor_w", disabled=not trim_en_ui,
+            )
+        with t5:
+            trim_cooldown_days_ui = st.number_input(
+                "Trim Cooldown Days",
+                min_value=0, max_value=365, value=90, step=1,
+                key="s4e_trim_cd", disabled=not trim_en_ui,
+            )
+        st.caption(
+            "Cap classification uses the local AMFI/disclosed-holdings cache when available; "
+            "manual overrides take precedence, and unresolved classifications use the Mid/Small slab."
+        )
+    try:
+        market_cap_overrides_ui = _stage4_cap_tier_overrides("", ctx.holdings)
+    except ValueError as exc:
+        st.error(f"Invalid market-cap override: {exc}")
+        return
+    rule_overrides_ui = {
+        "use_dma_filter": bool(use_dma_filter),
+        "use_dma_entry_filter": bool(use_dma_entry_filter),
+        "use_dma_exit_filter": bool(use_dma_exit_filter),
+        "crash_freeze_enabled": bool(crash_freeze_enabled),
+        "incubation_enabled": bool(incubation_enabled),
+        "sip_sizing_mode": sip_mode_ui,
+        "base_unit_sip": float(base_sip_ui),
+        "winner_sip_inr": float(winner_sip_ui),
+        "loser_sip_inr": 0.0,
+        "winner_pnl_pct": float(win_pnl_ui),
+        "loser_cutoff_pct": float(loser_cut_ui),
+        "free_roll_enabled": bool(free_roll_ui),
+        "free_roll_gain_pct": 100.0,
+        "free_roll_sell_pct": 0.50,
+        "trim_enabled": bool(trim_en_ui),
+        "laggard_exit_enabled": bool(laggard_en_ui),
+        "trim_aer": float(trim_aer_ui),
+        "trim_target_mult": 1.60,
+        "large_cap_min_trim_weight": float(large_cap_min_trim_weight_ui) / 100.0,
+        "large_cap_trim_target_floor_weight": float(large_cap_trim_floor_weight_ui) / 100.0,
+        "mid_small_cap_min_trim_weight": float(mid_small_cap_min_trim_weight_ui) / 100.0,
+        "mid_small_cap_trim_target_floor_weight": float(mid_small_cap_trim_floor_weight_ui) / 100.0,
+        "trim_cooldown_days": int(trim_cooldown_days_ui),
+        "market_cap_overrides": market_cap_overrides_ui,
+        "stop_loss_enabled": bool(stop_en_ui),
+        "disable_all_sells": bool(disable_sells_ui),
+        "fixed_cost_stop_pct": -25.0 if fixed_stop_ui == "fixed_25_cost" else None,
+    }
 
     txs = ctx.txs
     holdings = ctx.holdings
     market_db = ctx.market_db_path
     person_id = getattr(ctx.filters, "person_id", None)
+    profile_name = getattr(ctx.filters, "person_name", None) or "All (Combined)"
+    person_str = str(person_id) if person_id is not None else "all"
+    report_state_key = f"backtest_ai_report_{person_str}"
     if not txs:
         st.info("No equity transactions available.")
         return
@@ -2833,11 +3992,20 @@ def _render_stage4_backtester(ctx: AppContext) -> None:
     cache_dir = backtest_cache_dir()
 
     @st.cache_data(ttl=60)
-    def _cached_data_signature(market_db_path: str | None, txs_json_str: str) -> str:
+    def _cached_data_signature(
+        market_db_path: str | None,
+        txs_json_str: str,
+        selected_person_id: int | None,
+    ) -> str:
         txs_list = json.loads(txs_json_str) if txs_json_str else []
-        return compute_backtest_data_signature(market_db_path, txs_list)
+        signature = compute_backtest_data_signature(market_db_path, txs_list)
+        if selected_person_id is None:
+            return signature
+        return hashlib.sha256(
+            f"{selected_person_id}:{signature}".encode()
+        ).hexdigest()
 
-    data_signature = _cached_data_signature(market_db, txs_json)
+    data_signature = _cached_data_signature(market_db, txs_json, person_id)
     cached_base, cached_base_meta = load_backtest_cache(
         cache_dir,
         person_id=person_id,
@@ -2845,6 +4013,13 @@ def _render_stage4_backtester(ctx: AppContext) -> None:
         compare_watchlist=False,
         include_closed=include_closed_bool,
         enable_quarantine_reentry=bool(q_re),
+        trim_enabled=rule_overrides_ui["trim_enabled"],
+        large_cap_min_trim_weight=rule_overrides_ui["large_cap_min_trim_weight"],
+        large_cap_trim_target_floor_weight=rule_overrides_ui["large_cap_trim_target_floor_weight"],
+        mid_small_cap_min_trim_weight=rule_overrides_ui["mid_small_cap_min_trim_weight"],
+        mid_small_cap_trim_target_floor_weight=rule_overrides_ui["mid_small_cap_trim_target_floor_weight"],
+        trim_cooldown_days=rule_overrides_ui["trim_cooldown_days"],
+        market_cap_overrides=market_cap_overrides_ui,
     )
     cached_wl = None
     if compare_wl:
@@ -2855,6 +4030,13 @@ def _render_stage4_backtester(ctx: AppContext) -> None:
             compare_watchlist=True,
             include_closed=include_closed_bool,
             enable_quarantine_reentry=bool(q_re),
+            trim_enabled=rule_overrides_ui["trim_enabled"],
+            large_cap_min_trim_weight=rule_overrides_ui["large_cap_min_trim_weight"],
+            large_cap_trim_target_floor_weight=rule_overrides_ui["large_cap_trim_target_floor_weight"],
+            mid_small_cap_min_trim_weight=rule_overrides_ui["mid_small_cap_min_trim_weight"],
+            mid_small_cap_trim_target_floor_weight=rule_overrides_ui["mid_small_cap_trim_target_floor_weight"],
+            trim_cooldown_days=rule_overrides_ui["trim_cooldown_days"],
+            market_cap_overrides=market_cap_overrides_ui,
         )
 
     res_main = None
@@ -2878,6 +4060,8 @@ def _render_stage4_backtester(ctx: AppContext) -> None:
         if not run_btn:
             should_run = False
 
+    if export_btn and res_main is None:
+        st.warning("No cached backtest found for the current settings — click **Run Backtest** first, then click **Export AI Report**.")
     if not run_btn:
         if res_main is None:
             st.info("Configure the controls above and click **Run Backtest** to simulate.")
@@ -2891,44 +4075,108 @@ def _render_stage4_backtester(ctx: AppContext) -> None:
             from pathlib import Path
 
             cache_dir = backtest_cache_dir()
-            person_id = getattr(ctx.filters, "person_id", None) or getattr(ctx.filters, "person_id", None) or ""
-            person_str = str(person_id) if person_id else "unknown"
             today_str = _dt.datetime.now().strftime("%Y-%m-%d")
-            out_path = Path(cache_dir) / f"backtest_ai_report_{person_str}_{today_str}.md"
+            _ro_tag = rule_overrides_ui or {}
+            _mode_tag = "zero_sell" if _ro_tag.get("disable_all_sells") else str(_ro_tag.get("sip_sizing_mode", "stage4"))
+            out_path = Path(cache_dir) / f"backtest_ai_report_{person_str}_{_mode_tag}_{today_str}.md"
 
             # Ensure all 5 horizons are cached
             horizons = [3, 4, 5, 6, 7]
             results_by_horizon = {}
             meta = {"generated_at": _dt.datetime.now().astimezone().isoformat(),
-                    "profile": person_str,
+                    "profile": profile_name,
+                    "person_id": person_id,
                     "compare_watchlist": False,
                     "include_closed": include_closed_bool,
-                    "price_cache_date": str(cache_dir)}
+                    "price_cache_date": str(cache_dir),
+                    "trim_settings": {
+                        "enabled": rule_overrides_ui["trim_enabled"],
+                        "trim_aer": rule_overrides_ui["trim_aer"],
+                        "large_cap_min_trim_weight": rule_overrides_ui["large_cap_min_trim_weight"],
+                        "large_cap_trim_target_floor_weight": rule_overrides_ui["large_cap_trim_target_floor_weight"],
+                        "mid_small_cap_min_trim_weight": rule_overrides_ui["mid_small_cap_min_trim_weight"],
+                        "mid_small_cap_trim_target_floor_weight": rule_overrides_ui["mid_small_cap_trim_target_floor_weight"],
+                        "trim_cooldown_days": rule_overrides_ui["trim_cooldown_days"],
+                        "market_cap_source": (
+                            "manual override > local AMFI/disclosed-holdings cache "
+                            "> Mid/Small fallback"
+                        ),
+                        "market_cap_overrides": market_cap_overrides_ui,
+                    }}
 
             with st.status("Generating AI Backtest Report...", expanded=True) as status:
                 for h in horizons:
                     st.write(f"Loading/running {h}Y...")
-                    cached, _ = load_backtest_cache(
-                        cache_dir, person_id=person_id, years=h,
-                        compare_watchlist=False, include_closed=include_closed_bool,
-                        enable_quarantine_reentry=bool(q_re),
+                    ro = rule_overrides_ui or {}
+                    has_custom_overrides = bool(
+                        ro.get("disable_all_sells", False)
+                        or ro.get("sip_sizing_mode", "stage4") != "stage4"
+                        or not ro.get("trim_enabled", True)
+                        or not ro.get("laggard_exit_enabled", True)
+                        or not ro.get("stop_loss_enabled", True)
+                        or ro.get("free_roll_enabled", False)
+                        or ro.get("fixed_cost_stop_pct") is not None
+                        or float(ro.get("large_cap_min_trim_weight", 0.12)) != 0.12
+                        or float(ro.get("large_cap_trim_target_floor_weight", 0.10)) != 0.10
+                        or float(ro.get("mid_small_cap_min_trim_weight", 0.07)) != 0.07
+                        or float(ro.get("mid_small_cap_trim_target_floor_weight", 0.05)) != 0.05
+                        or bool(ro.get("market_cap_overrides"))
+                        or int(ro.get("trim_cooldown_days", 90)) != 90
                     )
+                    cached = None
+                    if not has_custom_overrides:
+                        cached, _ = load_backtest_cache(
+                            cache_dir, person_id=person_id, years=h,
+                            compare_watchlist=False, include_closed=include_closed_bool,
+                            enable_quarantine_reentry=bool(q_re),
+                            trim_enabled=bool(ro.get("trim_enabled", True)),
+                            large_cap_min_trim_weight=float(ro.get("large_cap_min_trim_weight", 0.12)),
+                            large_cap_trim_target_floor_weight=float(ro.get("large_cap_trim_target_floor_weight", 0.10)),
+                            mid_small_cap_min_trim_weight=float(ro.get("mid_small_cap_min_trim_weight", 0.07)),
+                            mid_small_cap_trim_target_floor_weight=float(ro.get("mid_small_cap_trim_target_floor_weight", 0.05)),
+                            trim_cooldown_days=int(ro.get("trim_cooldown_days", 90)),
+                            market_cap_overrides=dict(ro.get("market_cap_overrides") or {}),
+                        )
                     if cached is not None:
                         results_by_horizon[h] = cached
                     else:
-                        # Run and cache the missing horizon
+                        # Run horizon with active UI rule overrides
                         try:
-                            from performance.stage4_backtest import run_backtest as _run
+                            from performance.stage4_backtest import BacktestConfig as _BtCfg, run_backtest as _run
 
-                            cfg = type("_Cfg", (), {"years": h, "include_watchlist": True,
-                                                    "include_closed_positions": True,
-                                                    "base_unit_sip": 10000.0,
-                                                    "max_monthly_ceiling": 200000.0,
-                                                    "trim_aer": 1.85,
-                                                    "trim_target_mult": 1.0,
-                                                    "enable_quarantine_reentry": bool(q_re),
-                                                    "market_db_path": ctx.market_db_path,
-                                                    "start_date": None})()
+                            _mode = str(ro.get("sip_sizing_mode", "stage4"))
+                            _base_sip = float(ro.get("base_unit_sip", 25000.0))
+                            cfg = _BtCfg(
+                                years=h,
+                                include_watchlist=False,
+                                include_closed_positions=bool(include_closed_bool),
+                                base_unit_sip=_base_sip,
+                                max_monthly_ceiling=200000.0,
+                                trim_aer=float(ro.get("trim_aer", 2.50)),
+                                trim_target_mult=float(ro.get("trim_target_mult", 1.60)),
+                                large_cap_min_trim_weight=float(ro.get("large_cap_min_trim_weight", 0.12)),
+                                large_cap_trim_target_floor_weight=float(ro.get("large_cap_trim_target_floor_weight", 0.10)),
+                                mid_small_cap_min_trim_weight=float(ro.get("mid_small_cap_min_trim_weight", 0.07)),
+                                mid_small_cap_trim_target_floor_weight=float(ro.get("mid_small_cap_trim_target_floor_weight", 0.05)),
+                                trim_cooldown_days=int(ro.get("trim_cooldown_days", 90)),
+                                market_cap_overrides=dict(ro.get("market_cap_overrides") or {}),
+                                enable_quarantine_reentry=bool(q_re),
+                                sip_sizing_mode=_mode,
+                                winner_pnl_pct=float(ro.get("winner_pnl_pct", 15.0)),
+                                loser_cutoff_pct=float(ro.get("loser_cutoff_pct", -10.0)),
+                                winner_sip_inr=float(ro.get("winner_sip_inr", 50000.0)),
+                                loser_sip_inr=float(ro.get("loser_sip_inr", 0.0)),
+                                free_roll_enabled=bool(ro.get("free_roll_enabled", False)),
+                                free_roll_gain_pct=float(ro.get("free_roll_gain_pct", 100.0)),
+                                free_roll_sell_pct=float(ro.get("free_roll_sell_pct", 0.50)),
+                                trim_enabled=bool(ro.get("trim_enabled", True)),
+                                laggard_exit_enabled=bool(ro.get("laggard_exit_enabled", True)),
+                                stop_loss_enabled=bool(ro.get("stop_loss_enabled", True)),
+                                disable_all_sells=bool(ro.get("disable_all_sells", False)),
+                                fixed_cost_stop_pct=ro.get("fixed_cost_stop_pct", None),
+                                market_db_path=ctx.market_db_path,
+                                start_date=None,
+                            )
                             res = _run(cfg, ctx.market_db_path, ctx.txs, None)
                             results_by_horizon[h] = res
                         except (ValueError, KeyError, TypeError) as e:
@@ -2937,6 +4185,35 @@ def _render_stage4_backtester(ctx: AppContext) -> None:
                 # Also ensure metadata has the right compare_watchlist value
                 if compare_wl:
                     meta["compare_watchlist"] = True
+
+                cap_tickers = set()
+                for horizon_result in results_by_horizon.values():
+                    universe = (horizon_result or {}).get("universe") or {}
+                    cap_tickers.update(
+                        str(ticker).strip().upper()
+                        for ticker in (universe.get("sim_tickers") or [])
+                        if str(ticker).strip()
+                    )
+                cap_counts = {
+                    "override": 0, "AMFI": 0, "cache": 0, "fallback": 0,
+                }
+                report_holdings_by_id = _stage4_holdings_index(ctx.holdings)
+                for ticker in sorted(cap_tickers):
+                    ticker_holding = report_holdings_by_id.get(
+                        ticker, report_holdings_by_id.get(_strip_exchange(ticker), {})
+                    )
+                    classification = s4.resolve_cap_tier_classification(
+                        ticker_holding or ticker, symbol=ticker,
+                        isin=str(ticker_holding.get("isin") or ticker_holding.get("ISIN") or ""),
+                        manual_overrides=market_cap_overrides_ui,
+                        large_cap_min_trim_weight=rule_overrides_ui["large_cap_min_trim_weight"],
+                        large_cap_trim_target_floor_weight=rule_overrides_ui["large_cap_trim_target_floor_weight"],
+                        mid_small_cap_min_trim_weight=rule_overrides_ui["mid_small_cap_min_trim_weight"],
+                        mid_small_cap_trim_target_floor_weight=rule_overrides_ui["mid_small_cap_trim_target_floor_weight"],
+                    )
+                    cap_counts[classification["cap_source"]] += 1
+                meta["trim_settings"]["classification_counts"] = cap_counts
+                meta["trim_settings"]["classified_ticker_count"] = len(cap_tickers)
 
                 # Generate the markdown report
                 st.write("Generating Markdown report...")
@@ -2948,7 +4225,7 @@ def _render_stage4_backtester(ctx: AppContext) -> None:
                 status.update(label="AI Report generated", state="complete")
 
             # Store in session state for persistent download button across reruns
-            st.session_state["backtest_ai_report"] = {
+            st.session_state[report_state_key] = {
                 "markdown": report_md,
                 "filename": out_path.name,
                 "path": str(out_path),
@@ -2960,13 +4237,14 @@ def _render_stage4_backtester(ctx: AppContext) -> None:
             st.error(f"Export failed: {exc}")
 
     # Render download button from session state (persists across Streamlit reruns)
-    if "backtest_ai_report" in st.session_state:
-        _report = st.session_state["backtest_ai_report"]
+    if report_state_key in st.session_state:
+        _report = st.session_state[report_state_key]
         st.download_button(
             label="Download AI Report (.md)",
             data=_report["markdown"],
             file_name=_report["filename"],
             mime="text/markdown",
+            key=f"s4e_download_report_{person_str}",
         )
 
     if cache_stale:
@@ -2975,9 +4253,84 @@ def _render_stage4_backtester(ctx: AppContext) -> None:
     if should_run:
         with st.spinner("Simulating base portfolio..."):
             try:
+                selected_presets = st.multiselect(
+                    "Options to Compare Against 12.30% MF Benchmark",
+                    [
+                        "Zero-Sell Equal SIP (Current UI)",
+                        "P&L Winners + 50% Free-Roll (No Trim)",
+                        "Active Stage 4 Reference",
+                    ],
+                    default=[
+                        "Zero-Sell Equal SIP (Current UI)",
+                        "P&L Winners + 50% Free-Roll (No Trim)",
+                        "Active Stage 4 Reference",
+                    ],
+                    key="s4e_selected_presets",
+                )
+                if st.button("Compare Selected Strategy Options", key="s4e_batch_run"):
+                    import pandas as pd
+                    preset_map = {
+                        "Zero-Sell Equal SIP (Current UI)": {
+                            **rule_overrides_ui,
+                            "sip_sizing_mode": "equal_sip",
+                            "base_unit_sip": float(base_sip_ui),
+                            "free_roll_enabled": False,
+                            "trim_enabled": False,
+                            "laggard_exit_enabled": False,
+                            "stop_loss_enabled": False,
+                            "disable_all_sells": True,
+                        },
+                        "P&L Winners + 50% Free-Roll (No Trim)": {
+                            **rule_overrides_ui,
+                            "sip_sizing_mode": "pnl_tiers",
+                            "base_unit_sip": float(base_sip_ui),
+                            "winner_sip_inr": float(winner_sip_ui),
+                            "loser_sip_inr": 0.0,
+                            "winner_pnl_pct": float(win_pnl_ui),
+                            "loser_cutoff_pct": float(loser_cut_ui),
+                            "free_roll_enabled": True,
+                            "free_roll_gain_pct": 100.0,
+                            "free_roll_sell_pct": 0.50,
+                            "trim_enabled": False,
+                            "laggard_exit_enabled": True,
+                            "stop_loss_enabled": True,
+                            "disable_all_sells": False,
+                        },
+                        "Active Stage 4 Reference": {
+                            "sip_sizing_mode": "stage4",
+                            "base_unit_sip": float(base_sip_ui),
+                            "free_roll_enabled": False,
+                            "trim_enabled": True,
+                            "trim_aer": 2.50,
+                            "trim_target_mult": 1.60,
+                            "laggard_exit_enabled": True,
+                            "stop_loss_enabled": True,
+                            "disable_all_sells": False,
+                        },
+                    }
+                    batch_rows = []
+                    for pname in selected_presets:
+                        ov = preset_map.get(pname, rule_overrides_ui)
+                        r_out = _run_stage4_backtest_once(
+                            int(years), False, include_closed, market_db, txs_json, holdings_json,
+                            enable_quarantine_reentry=bool(q_re), rule_overrides=ov,
+                        )
+                        sc = (r_out or {}).get("scorecard") or {}
+                        pt_xirr = sc.get("post_tax_xirr_pct")
+                        batch_rows.append({
+                            "Option": pname,
+                            "Post-Tax XIRR (%)": round(float(pt_xirr), 2) if pt_xirr is not None else None,
+                            "Spread vs 12.30% MF (pp)": round(float(pt_xirr) - 12.30, 2) if pt_xirr is not None else None,
+                            "Final Net Value (₹)": round(float(sc.get("final_net_value") or 0.0), 0),
+                            "Taxes Paid (₹)": round(float(sc.get("taxes_paid") or 0.0), 0),
+                            "Max DD (%)": round(float(sc.get("max_drawdown_pct") or 0.0), 2),
+                            "Trades": int(sc.get("trade_count") or 0),
+                        })
+                    if batch_rows:
+                        st.dataframe(pd.DataFrame(batch_rows), use_container_width=True, hide_index=True)
                 res_main = _run_stage4_backtest_once(
                     int(years), False, include_closed, market_db, txs_json, holdings_json,
-                    enable_quarantine_reentry=bool(q_re))
+                    enable_quarantine_reentry=bool(q_re), rule_overrides=rule_overrides_ui)
             except Exception as e:  # noqa: BLE001
                 st.error(f"Backtest unavailable: {e}")
                 return
@@ -2991,6 +4344,13 @@ def _render_stage4_backtester(ctx: AppContext) -> None:
             include_closed=include_closed_bool,
             data_signature=data_signature,
             enable_quarantine_reentry=bool(q_re),
+            trim_enabled=rule_overrides_ui["trim_enabled"],
+            large_cap_min_trim_weight=rule_overrides_ui["large_cap_min_trim_weight"],
+            large_cap_trim_target_floor_weight=rule_overrides_ui["large_cap_trim_target_floor_weight"],
+            mid_small_cap_min_trim_weight=rule_overrides_ui["mid_small_cap_min_trim_weight"],
+            mid_small_cap_trim_target_floor_weight=rule_overrides_ui["mid_small_cap_trim_target_floor_weight"],
+            trim_cooldown_days=rule_overrides_ui["trim_cooldown_days"],
+            market_cap_overrides=market_cap_overrides_ui,
         )
         res_wl = None
 
@@ -2999,7 +4359,7 @@ def _render_stage4_backtester(ctx: AppContext) -> None:
                 try:
                     res_wl = _run_stage4_backtest_once(
                         int(years), True, include_closed, market_db, txs_json, holdings_json,
-                        enable_quarantine_reentry=bool(q_re))
+                        enable_quarantine_reentry=bool(q_re), rule_overrides=rule_overrides_ui)
                 except Exception as e:  # noqa: BLE001
                     st.error(f"Watchlist comparison unavailable: {e}")
                     return
@@ -3013,6 +4373,13 @@ def _render_stage4_backtester(ctx: AppContext) -> None:
                 include_closed=include_closed_bool,
                 data_signature=data_signature,
                 enable_quarantine_reentry=bool(q_re),
+                trim_enabled=rule_overrides_ui["trim_enabled"],
+                large_cap_min_trim_weight=rule_overrides_ui["large_cap_min_trim_weight"],
+                large_cap_trim_target_floor_weight=rule_overrides_ui["large_cap_trim_target_floor_weight"],
+                mid_small_cap_min_trim_weight=rule_overrides_ui["mid_small_cap_min_trim_weight"],
+                mid_small_cap_trim_target_floor_weight=rule_overrides_ui["mid_small_cap_trim_target_floor_weight"],
+                trim_cooldown_days=rule_overrides_ui["trim_cooldown_days"],
+                market_cap_overrides=market_cap_overrides_ui,
             )
 
     skipped = res_main.get("universe", {}).get("skipped_tickers", [])
@@ -3053,7 +4420,7 @@ def _render_stage4_backtester(ctx: AppContext) -> None:
     fig.add_trace(
         go.Scatter(
             x=port_dates, y=port_values,
-            name="Stage 4 (2.20x Trim)",
+            name=f"Stage 4 ({float(locals().get('trim_aer_ui', locals().get('trim_aer', 2.20))):.2f}x Trim)",
             line={"width": 2, "color": "#1f77b4"},
         )
     )
@@ -3180,7 +4547,7 @@ def _render_stage4_backtester(ctx: AppContext) -> None:
             "Sell / Trim Trades": sc.get("trade_count", b.get("trade_count", 0)),
         }
 
-    sc_rows.append(_sc_row("Stage 4 (2.20x Trim)", res_main))
+    sc_rows.append(_sc_row(f"Stage 4 ({float(locals().get('trim_aer_ui', locals().get('trim_aer', 2.20))):.2f}x Trim)", res_main))
     if res_wl:
         sc_rows.append(_sc_row("Stage 4 Engine (+Watchlist)", res_wl))
     # Reference row: the user's real-life Direct Equity ledger over the same window.
@@ -3328,7 +4695,7 @@ def _render_stage4_backtester(ctx: AppContext) -> None:
         cy_rows = []
         for y in all_years:
             label = cy_index.get(y, str(y))
-            row = {"Year": label, "Stage 4 (2.20x Trim) (%)": cy.get(label)}
+            row = {"Year": label, f"Stage 4 ({float(locals().get('trim_aer_ui', locals().get('trim_aer', 2.20))):.2f}x Trim) (%)": cy.get(label)}
             if res_wl:
                 wl_label = cy_wl_index.get(y, label)
                 row["Stage 4 Engine (+Watchlist) (%)"] = cy_wl.get(wl_label)
@@ -3366,9 +4733,198 @@ def _render_stage4_backtester(ctx: AppContext) -> None:
             st.info("No attribution data available.")
 
 
+    _render_rule_comparison_vs_mf(ctx, years_int, include_closed_bool, bool(q_re))
+def _render_held_and_sold_equity_returns(ctx: AppContext) -> None:
+    """Dedicated Direct Equity tab for currently held and sold-off position returns."""
+    from collections import defaultdict
+    from datetime import date as _d
+
+    import pandas as pd
+
+    from accounting.fifo import get_fifo_lots
+    from performance import equity_analytics as ea
+
+    try:
+        from app.pages.portfolio import security_name as _sec_name
+    except Exception:  # noqa: BLE001
+        def _sec_name(sid, txs, holdings):
+            for t in reversed(txs or []):
+                if str(t.get("isin") or "").strip().upper() == sid and t.get("security_name"):
+                    return str(t["security_name"])
+            return sid
+
+    f = ctx.filters
+    txs = ctx.txs or []
+    holdings = ctx.holdings
+    end = f.end_date or _d.today()
+    end = end if isinstance(end, _d) else _d.fromisoformat(str(end)[:10])
+    start = f.start_date
+    if start is None:
+        start = _d(2000, 1, 1)
+    elif not isinstance(start, _d):
+        start = _d.fromisoformat(str(start)[:10])
+
+    def _idx(d):
+        try:
+            from market_data.prices import get_index_tri
+
+            return get_index_tri("NIFTY50TRI", str(d)[:10], db_path=ctx.market_db_path)
+        except Exception:  # noqa: BLE001
+            return None
+
+    lots = get_fifo_lots(txs, ctx.corporate_actions, as_of_date=end)
+    agg = defaultdict(lambda: [0.0, 0.0])
+    for lot in lots:
+        agg[lot["isin"]][0] += float(lot["qty"])
+        agg[lot["isin"]][1] += float(lot["cost"])
+
+    sector_map = {}
+    if holdings is not None and not getattr(holdings, "empty", True) and "isin" in holdings.columns:
+        for _, rr in holdings.iterrows():
+            sector_map[str(rr.get("isin") or "").strip().upper()] = rr.get("sector")
+
+    def _cmp(sid):
+        try:
+            p = ctx.pl(sid, end)
+        except Exception:  # noqa: BLE001
+            return None
+        return float(p) if p is not None else None
+
+    current_isins = [i for i, v in agg.items() if v[0] > 1e-6]
+    total_mv = 0.0
+    cur = {}
+    for sid in current_isins:
+        q = agg[sid][0]
+        cmp = _cmp(sid)
+        cv = (q * cmp) if cmp is not None else None
+        cur[sid] = (q, cmp, cv)
+        if cv:
+            total_mv += cv
+
+    current_rows = []
+    for sid in sorted(current_isins):
+        q, cmp, cv = cur[sid]
+        cost = agg[sid][1]
+        sx = ea.stock_xirr(txs, ctx.dividend_flows, sid, start, end,
+                           terminal_value=cv, terminal_date=end)
+        stwr = ea.stock_twr(txs, ctx.pl, sid, start, end)
+        flows = ea.stock_flows(txs, ctx.dividend_flows, sid, start, end)
+        bx = ea.benchmark_xirr_for_flows(flows, _idx, start, end)
+        al = ea.alpha(sx, bx)
+        weight = (cv / total_mv * 100.0) if (cv and total_mv > 0) else None
+        current_rows.append({
+            "Stock": _sec_name(sid, txs, holdings),
+            "Sector": sector_map.get(sid) or "",
+            "Invested": round(cost, 2),
+            "Current": round(cv, 2) if cv is not None else None,
+            "Gain": (round(cv - cost, 2) if cv is not None else None),
+            "Weight %": (None if weight is None else round(weight, 2)),
+            "Stock XIRR %": (None if sx is None else round(sx * 100.0, 2)),
+            "Stock TWR %": (None if stwr is None else round(stwr * 100.0, 2)),
+            "Alpha %": (None if al is None else round(al * 100.0, 2)),
+        })
+
+    sold_isins = set()
+    for t in txs:
+        if str(t.get("buy_sell") or "").strip().upper() == "SELL":
+            sid = str(t.get("isin") or "").strip().upper()
+            if sid:
+                sold_isins.add(sid)
+    exited_isins = [sid for sid in sold_isins if agg.get(sid, [0.0, 0.0])[0] <= 1e-6]
+
+    exited_rows = []
+    for sid in sorted(exited_isins):
+        buys, sells = [], []
+        for t in txs:
+            if str(t.get("isin") or "").strip().upper() != sid:
+                continue
+            try:
+                dd = ea._to_date(ea._tx_date(t))
+            except (TypeError, ValueError):
+                continue
+            amt = abs(float(t.get("net_amount") or 0.0))
+            side = str(t.get("buy_sell") or "").strip().upper()
+            if side in ("BUY", "OPENING", "OPEN", "OPENING_POSITION"):
+                buys.append((dd, amt))
+            elif side == "SELL":
+                sells.append((dd, amt))
+        if not buys or not sells:
+            continue
+        first_buy = min(d for d, _ in buys)
+        final_sell = max(d for d, _ in sells)
+        if final_sell < first_buy:
+            continue
+        deployed = sum(a for _, a in buys)
+        exit_val = sum(a for _, a in sells)
+        pnl = exit_val - deployed
+        pnl_pct = (pnl / deployed * 100.0) if deployed else None
+        rx = ea.stock_xirr(txs, ctx.dividend_flows, sid, first_buy, final_sell)
+        exited_rows.append({
+            "Stock": _sec_name(sid, txs, holdings),
+            "Sector": sector_map.get(sid) or "",
+            "Holding Period": f"{first_buy} to {final_sell}",
+            "Deployed": round(deployed, 2),
+            "Exit Value": round(exit_val, 2),
+            "P&L": round(pnl, 2),
+            "P&L %": (None if pnl_pct is None else round(pnl_pct, 2)),
+            "Realized XIRR %": (None if rx is None else round(rx * 100.0, 2)),
+        })
+
+    st.markdown("#### Currently Held Equities")
+    ui.safe_dataframe(
+        pd.DataFrame(current_rows),
+        key="eq_tab_held_returns",
+        empty_message="No currently held equity positions.",
+    )
+
+    st.markdown("#### Sold Equities")
+    ui.safe_dataframe(
+        pd.DataFrame(exited_rows),
+        key="eq_tab_sold_returns",
+        empty_message="No sold equity positions.",
+    )
+
+
 def render(ctx: AppContext) -> None:
     f = ctx.filters
     st.markdown("### Direct Equity")
+    people = _load_direct_equity_people(ctx.xirr_db_path)
+    name_counts: dict[str, int] = {}
+    for _person_id, name in people:
+        name_counts[name] = name_counts.get(name, 0) + 1
+    labels_by_id = {
+        person_id: (
+            name
+            if name_counts[name] == 1 and name != "All (Combined)"
+            else f"{name} ({person_id})"
+        )
+        for person_id, name in people
+    }
+    profiles = {"All (Combined)": None}
+    profiles.update({labels_by_id[person_id]: (person_id, name) for person_id, name in people})
+    profile_options = list(profiles)
+    default_profile = "All (Combined)"
+    previous_person_id = st.session_state.get("direct_equity_person_id")
+    if previous_person_id is not None:
+        for option, profile in profiles.items():
+            if isinstance(profile, tuple) and profile[0] == previous_person_id:
+                default_profile = option
+                break
+    if st.session_state.get("direct_equity_profile") not in profile_options:
+        st.session_state["direct_equity_profile"] = default_profile
+    selected_profile = st.radio(
+        "Profile / Person",
+        profile_options,
+        horizontal=True,
+        key="direct_equity_profile",
+    )
+    selected_profile_data = profiles[selected_profile]
+    if selected_profile_data is None:
+        selected_person_id = None
+        selected_profile_name = "All (Combined)"
+    else:
+        selected_person_id, selected_profile_name = selected_profile_data
+    st.session_state["direct_equity_person_id"] = selected_person_id
     st.caption(
         "Monthly Direct Equity Decision Engine - action cards, SIP planner, "
         "sector guardrails and walk-forward backtester."
@@ -3377,16 +4933,21 @@ def render(ctx: AppContext) -> None:
         st.info("Select Direct Equity in the sidebar Asset type filter to view this page.")
         return
 
+    direct_equity_ctx = _direct_equity_profile_context(
+        ctx, selected_person_id, selected_profile_name
+    )
     tab_action, tab_sector, tab_backtest = st.tabs([
         "Monthly Action & SIP Engine",
-        "Sector & Concentration",
+        "Return and sector concentration",
         "Strategy Backtester (3Y / 4Y / 5Y / 6Y / 7Y)",
     ])
     with tab_action:
-        _render_stage4_action_center(ctx)
+        _render_stage4_action_center(direct_equity_ctx)
         st.divider()
-        _render_stage4_planner(ctx)
+        _render_stage4_planner(direct_equity_ctx)
     with tab_sector:
-        _render_sector_breakdowns(ctx)
+        _render_sector_breakdowns(direct_equity_ctx)
+        st.divider()
+        _render_stock_attribution(direct_equity_ctx)
     with tab_backtest:
-        _render_stage4_backtester(ctx)
+        _render_stage4_backtester(direct_equity_ctx)

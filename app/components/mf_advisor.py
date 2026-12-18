@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import date
 import json
 import os
 import time
-from pathlib import Path
 import urllib.error
 import urllib.request
+from datetime import date
+from pathlib import Path
 
 import streamlit as st
 
@@ -327,9 +327,9 @@ def _call_llm(
 def build_mf_advisor_context(ctx: AppContext) -> str:
     """Aggregate live metrics across Tabs 1, 2, 3, and 4 into a structured snapshot."""
     from app.pages import holdings_research as hr
-    from app.pages.portfolio import _blended_xirr
+    from src.mf.personal_performance import compute_mf_xirr
 
-    rows, nav_by_scheme, gains_by_code, total_cost, total_mv, mf_txs = hr._scheme_rows(ctx)
+    rows, nav_by_scheme, _gains_by_code, total_cost, total_mv, mf_txs = hr._scheme_rows(ctx)
     if not rows:
         return "No Mutual Fund holdings or transactions available for the selected scope."
 
@@ -349,34 +349,26 @@ def build_mf_advisor_context(ctx: AppContext) -> str:
         if float(r.get("units") or 0) <= 0.01
     ]
 
-    # Compute Active Open-Lot XIRR & Lifetime Pooled XIRR directly from cashflows
-    active_codes = {str(r.get("scheme_code") or "").strip().upper() for r in active_rows}
-    active_flows: list[tuple[str, float]] = []
-    all_flows: list[tuple[str, float]] = []
-    for t in (mf_txs or []):
-        d = str(t.get("trade_date") or "")[:10]
-        if not d:
-            continue
-        side = str(t.get("side") or "").strip().upper().replace(" ", "_")
-        amt = abs(float(t.get("amount") or 0))
-        if amt <= 0:
-            continue
-        tcode = str(t.get("scheme_code") or "").strip().upper()
-        if any(k in side for k in ("PURCHASE", "SIP", "SWITCH_IN", "STP_IN", "MERGER_IN", "BUY")):
-            flow = (d, -amt)
-        elif any(k in side for k in ("REDEMP", "SWITCH_OUT", "STP_OUT", "MERGER_OUT", "SWP", "SELL", "DIVIDEND", "IDCW", "PAYOUT")):
-            flow = (d, amt)
-        else:
-            continue
-        all_flows.append(flow)
-        if tcode in active_codes:
-            active_flows.append(flow)
-
-    active_mv_pairs = [(as_of_date.isoformat(), float(r.get("market_value") or 0)) for r in active_rows]
-    active_xirr_raw = _blended_xirr(active_mv_pairs, active_flows) if active_mv_pairs else None
-    pooled_xirr_raw = _blended_xirr(active_mv_pairs, all_flows) if (active_mv_pairs or all_flows) else None
-    active_xirr = hr.annualize_pct(active_xirr_raw) if active_xirr_raw is not None else None
-    pooled_xirr = hr.annualize_pct(pooled_xirr_raw) if pooled_xirr_raw is not None else None
+    active_xirr = compute_mf_xirr(
+        mf_txs,
+        {},
+        person_id=ctx.filters.person_id,
+        include_closed=False,
+        as_of_date=as_of_date,
+        include_switches=True,
+        include_charges=False,
+        total_value_override=total_mv,
+    ).get("xirr_pct")
+    pooled_xirr = compute_mf_xirr(
+        mf_txs,
+        {},
+        person_id=ctx.filters.person_id,
+        include_closed=True,
+        as_of_date=as_of_date,
+        include_switches=True,
+        include_charges=False,
+        total_value_override=total_mv,
+    ).get("xirr_pct")
 
     # Look-through exposure (exact same functions driving Tab 1 Donut Charts)
     lt_data = None

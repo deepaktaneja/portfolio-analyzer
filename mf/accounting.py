@@ -5,7 +5,6 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from models.mf import MFTransaction
-from src.xirr import annualize_pct, compute_xirr
 
 TOL = 1e-9
 
@@ -161,24 +160,30 @@ def calculate_fund_xirr(transactions: list[MFTransaction], end_date: str, nav_at
     if not transactions:
         return {"xirr": None, "annualized": None, "cashflows": [], "reason": "no_transactions"}
     nav_val = nav_at_end or Decimal(0)
-    flows = build_fund_cashflows(transactions, end_date, nav_val)
-    if len(flows) < 2:
-        return {"xirr": None, "annualized": None, "cashflows": flows, "reason": "insufficient_flows"}
-    has_neg = any(a < 0 for _, a, _ in flows)
-    has_pos = any(a > 0 for _, a, _ in flows)
-    if not (has_neg and has_pos):
-        return {"xirr": None, "annualized": None, "cashflows": flows, "reason": "missing_opposite_sign"}
-    try:
-        xv = compute_xirr([(d, a) for d, a, _label in flows])
-    except Exception:  # noqa: BLE001
-        return {"xirr": None, "annualized": None, "cashflows": flows, "reason": "solver_failed"}
-    if xv is None:
-        return {"xirr": None, "annualized": None, "cashflows": flows, "reason": "no_solution"}
-    try:
-        ann = annualize_pct(xv)
-    except Exception:  # noqa: BLE001
-        ann = None
-    return {"xirr": float(xv), "annualized": ann, "cashflows": flows, "reason": None}
+    from src.mf.personal_performance import compute_mf_xirr
+
+    result = compute_mf_xirr(
+        transactions,
+        {
+            sid: [(end_date, float(nav_val))]
+            for sid in {_sid_r(t) for t in transactions}
+            if sid
+        },
+        person_id=None,
+        include_closed=True,
+        as_of_date=end_date,
+        include_switches=True,
+        include_charges=False,
+    )
+    return {
+        "xirr": result["xirr"],
+        "annualized": result["xirr_pct"],
+        "cashflows": [
+            (day, Decimal(str(amount)), label)
+            for day, amount, label in result["cashflows_labeled"]
+        ],
+        "reason": result["reason"],
+    }
 
 
 def calculate_portfolio_mf_xirr(portfolio_transactions: list[MFTransaction], end_date: str, nav_data_by_scheme: dict[str, Decimal]) -> dict:
@@ -187,41 +192,29 @@ def calculate_portfolio_mf_xirr(portfolio_transactions: list[MFTransaction], end
     (Stage 11 audit fix: previous version omitted redemptions from holdings and
     mis-signed IDCW, overstating terminal value and understating returns.)
     """
-    all_flows: list[tuple] = []
-    for t in portfolio_transactions or []:
-        d = _date_r(t)
-        if not d:
-            continue
-        side = _side_r(t)
-        amt = _amount_r(t)
-        if side in BUY_SIDES:
-            all_flows.append((d, -amt, "buy"))
-        elif side in SELL_SIDES:
-            all_flows.append((d, amt, "sell"))
-        elif side in DIVIDEND_SIDES:
-            all_flows.append((d, amt, "dividend"))
-    holdings = build_folio_units(portfolio_transactions)
-    for sid, units in holdings.items():
-        nav = _dec(nav_data_by_scheme.get(sid, Decimal(0)))
-        if units > 0 and nav > 0:
-            all_flows.append((end_date, units * nav, "terminal_value"))
-    if len(all_flows) < 2:
-        return {"xirr": None, "annualized": None, "cashflows": all_flows, "reason": "insufficient_flows"}
-    has_neg = any(a < 0 for _, a, _ in all_flows)
-    has_pos = any(a > 0 for _, a, _ in all_flows)
-    if not (has_neg and has_pos):
-        return {"xirr": None, "annualized": None, "cashflows": all_flows, "reason": "missing_opposite_sign"}
-    try:
-        xv = compute_xirr([(d, a) for d, a, _label in all_flows])
-    except Exception:  # noqa: BLE001
-        return {"xirr": None, "annualized": None, "cashflows": all_flows, "reason": "solver_failed"}
-    if xv is None:
-        return {"xirr": None, "annualized": None, "cashflows": all_flows, "reason": "no_solution"}
-    try:
-        ann = annualize_pct(xv)
-    except Exception:  # noqa: BLE001
-        ann = None
-    return {"xirr": float(xv), "annualized": ann, "cashflows": all_flows, "reason": None}
+    from src.mf.personal_performance import compute_mf_xirr
+
+    result = compute_mf_xirr(
+        portfolio_transactions,
+        {
+            str(sid): [(end_date, float(_dec(nav)))]
+            for sid, nav in (nav_data_by_scheme or {}).items()
+        },
+        person_id=None,
+        include_closed=True,
+        as_of_date=end_date,
+        include_switches=True,
+        include_charges=False,
+    )
+    return {
+        "xirr": result["xirr"],
+        "annualized": result["xirr_pct"],
+        "cashflows": [
+            (day, Decimal(str(amount)), label)
+            for day, amount, label in result["cashflows_labeled"]
+        ],
+        "reason": result["reason"],
+    }
 
 
 def calculate_invested_amount(transactions: list[MFTransaction]) -> Decimal:

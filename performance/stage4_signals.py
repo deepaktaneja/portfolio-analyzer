@@ -19,13 +19,17 @@ functions do the rest.
 """
 from __future__ import annotations
 
+import csv
+import json
 import math
 import os
 import sqlite3
 import statistics
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from itertools import pairwise
+from pathlib import Path
 from typing import Any
 
 from performance import backtest_data as bd
@@ -52,6 +56,15 @@ TRIM_AER = 2.20
 TRIM_MIN_MARKET_VALUE = 200000.0
 TRIM_MIN_XIRR = 0.25
 TRIM_TARGET_MULT = 1.40
+TRIM_LARGE_CAP_MIN_WEIGHT = 0.12
+TRIM_LARGE_CAP_TARGET_FLOOR_WEIGHT = 0.10
+TRIM_MID_SMALL_CAP_MIN_WEIGHT = 0.07
+TRIM_MID_SMALL_CAP_TARGET_FLOOR_WEIGHT = 0.05
+TRIM_COOLDOWN_DAYS = 90        # 90-day cooldown after any Sell
+CAP_TIER_OVERRIDES_PATH = Path(__file__).resolve().parents[1] / "config" / "cap_tier_overrides.json"
+# Legacy flat-rule defaults for callers that still pass the old keyword args.
+TRIM_MIN_WEIGHT = TRIM_LARGE_CAP_MIN_WEIGHT
+TRIM_TARGET_FLOOR_WEIGHT = TRIM_LARGE_CAP_TARGET_FLOOR_WEIGHT
 
 INCUBATION_MAX_INVESTED = 100000.0     # below this => incubating
 INCUBATION_MAX_DAYS = 180               # or under 180 days since first buy => incubating
@@ -61,7 +74,7 @@ MIN_PRICE_HISTORY_DAY = 200   # fewer than this many trading days => missing pri
 INCUBATION_GTT_MULT = 0.60             # incubation GTT = 40% catastrophe circuit breaker
 GTT_BUFFER_WARN = 0.10                 # warn when within 10% of GTT trigger
 
-MAX_SINGLE_STOCK_WEIGHT_PCT = 0.08     # over-allocated freeze target (8% market weight)
+MAX_SINGLE_STOCK_WEIGHT_PCT = 0.08     # legacy compatibility value; not a SIP pause gate
 SIP_GRANULARITY = 5000.0               # round all SIPs to exact multiples of Rs 5,000
 TRAILING_PEAK_MULT = 2.00              # activate trailing peak floor only after a +100% (2.0x) rally
 TRAILING_STOP_MULT = 1.50              # trailing stop width = 1.50 x annual vol
@@ -75,8 +88,7 @@ SIP_PULLBACK_AER_MAX = 1.30            # Lane 1 2.5x requires AER < 1.30
 SIP_LANE1_MULT = 2.50                  # Lane 1 double-down SIP multiplier
 SIP_PULLBACK_WINNER_MARGIN = 0.10      # 2.0x requires XIRR > benchmark + 10%
 SIP_BROKEN_TREND_AER = 0.85            # AER < 0.85 => Lane 4 broken-trend 0.0x warning
-SIP_OVERALLOC_AER = 1.25               # AER >= 1.25 => Lane 3 over-allocation freeze (RELIND at 1.26x)
-MAX_SINGLE_STOCK_SIP = 35000.0         # per-stock monthly SIP cap (Rs, in 5k multiples)
+MAX_SINGLE_STOCK_SIP = 65000.0         # per-stock monthly SIP cap (Rs, in 5k multiples)
 BASE_UNIT_SIP = 10000.0                # Base Unit SIP (Rs); natural lane SIP = multiplier * base unit
 
 # Smart New-Stock Incubation Pacing (invested_cost < INCUBATION_MAX_INVESTED)
@@ -115,8 +127,10 @@ class StockInput:
     market_value: float | None = None
     xirr: float | None = None
     holding_start_date: date | None = None
+    market_cap_bucket: str | None = None
     price_series: list[float] = field(default_factory=list)
     price_dates: list = field(default_factory=list)
+    isin: str | None = None
 
     @property
     def cmp(self) -> float | None:
@@ -185,6 +199,233 @@ def _safe_div(num, den):
     if den == 0:
         return None
     return num / den
+
+
+def normalize_market_cap_bucket(value: str | None) -> str | None:
+    """Normalize supported cap labels to one of the AMFI buckets."""
+    label = str(value or "").strip().lower().replace("_", " ")
+    if label in {"large", "large cap"}:
+        return "Large Cap"
+    if label in {"mid", "mid cap"}:
+        return "Mid Cap"
+    if label in {"small", "small cap"}:
+        return "Small Cap"
+    return None
+
+
+def _market_cap_override_key(value: str | None) -> str:
+    key = str(value or "").strip().upper()
+    if key.startswith(("SYM:", "ISIN:")):
+        key = key.split(":", 1)[1]
+    for suffix in (".NS", ".BO", ".NSE", ".BSE"):
+        if key.endswith(suffix):
+            return key[:-len(suffix)]
+    return key
+
+
+def _normalize_cap_tier(value: str | None) -> str | None:
+    bucket = normalize_market_cap_bucket(value)
+    if bucket == "Large Cap":
+        return "Large"
+    if bucket in {"Mid Cap", "Small Cap"} or str(value or "").strip().lower() in {
+        "mid/small", "mid / small", "mid-small",
+    }:
+        return "Mid/Small"
+    return None
+
+
+@lru_cache(maxsize=8)
+def _read_cap_tier_overrides(
+    path: str, modified_ns: int, file_size: int
+) -> dict[str, str]:
+    del modified_ns, file_size
+    override_path = Path(path)
+    if not override_path.is_file():
+        return {}
+    data = json.loads(override_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{override_path} must contain a JSON object.")  # noqa: TRY004
+    overrides = {}
+    for identifier, value in data.items():
+        tier = _normalize_cap_tier(value)
+        if not str(identifier).strip() or tier is None:
+            raise ValueError(
+                f"Invalid cap-tier override for {identifier!r} in {override_path}."
+            )
+        overrides[_market_cap_override_key(identifier)] = tier
+    return overrides
+
+
+def load_cap_tier_overrides() -> dict[str, str]:
+    """Load validated ticker/ISIN overrides from the repo-level JSON file."""
+    path = CAP_TIER_OVERRIDES_PATH
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return {}
+    return dict(_read_cap_tier_overrides(str(path), stat.st_mtime_ns, stat.st_size))
+
+
+def save_cap_tier_overrides(overrides: dict[str, str]) -> None:
+    """Persist validated cap-tier overrides without touching any database."""
+    normalized = {}
+    for identifier, value in (overrides or {}).items():
+        key = _market_cap_override_key(identifier)
+        tier = _normalize_cap_tier(value)
+        if not key or tier is None:
+            raise ValueError(f"Invalid cap-tier override: {identifier!r}={value!r}.")
+        normalized[key] = tier
+    path = CAP_TIER_OVERRIDES_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_suffix(path.suffix + ".tmp")
+    temp_path.write_text(
+        json.dumps(dict(sorted(normalized.items())), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    temp_path.replace(path)
+    _read_cap_tier_overrides.cache_clear()
+
+
+@lru_cache(maxsize=4)
+def _read_local_amfi_cap_csv(path: str, modified_ns: int, file_size: int) -> dict[str, str]:
+    del modified_ns, file_size
+    lookup = {}
+    csv_path = Path(path)
+    if not csv_path.is_file():
+        return lookup
+    with csv_path.open(newline="", encoding="utf-8-sig") as cap_file:
+        for row in csv.DictReader(cap_file):
+            isin = str(row.get("ISIN") or "").strip().upper()
+            bucket = normalize_market_cap_bucket(row.get("Category"))
+            if isin and bucket:
+                lookup[isin] = bucket
+    return lookup
+
+
+def _local_amfi_cap_lookup() -> dict[str, str]:
+    path = Path(__file__).resolve().parents[1] / "data" / "mf" / "amfi_market_cap.csv"
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return {}
+    return _read_local_amfi_cap_csv(str(path), stat.st_mtime_ns, stat.st_size)
+
+
+def resolve_cap_tier_classification(
+    holding: str | dict[str, Any],
+    symbol: str | None = None,
+    isin: str | None = None,
+    manual_overrides: dict[str, str] | None = None,
+    large_cap_min_trim_weight: float = TRIM_LARGE_CAP_MIN_WEIGHT,
+    large_cap_trim_target_floor_weight: float = TRIM_LARGE_CAP_TARGET_FLOOR_WEIGHT,
+    mid_small_cap_min_trim_weight: float = TRIM_MID_SMALL_CAP_MIN_WEIGHT,
+    mid_small_cap_trim_target_floor_weight: float = TRIM_MID_SMALL_CAP_TARGET_FLOOR_WEIGHT,
+) -> dict[str, str]:
+    """Resolve the 2-slab cap tier, provenance, and active trim slab for a holding."""
+    record = holding if isinstance(holding, dict) else {}
+    security_id = (
+        str(record.get("security_id") or record.get("Stock") or record.get("stock") or "")
+        if record else str(holding or "")
+    )
+    resolved_symbol = symbol or str(
+        record.get("symbol") or record.get("ticker") or record.get("nse_ticker")
+        or record.get("canonical_ticker") or ""
+    )
+    resolved_isin = isin or str(record.get("isin") or record.get("ISIN") or "")
+    identifiers = [
+        _market_cap_override_key(value)
+        for value in (resolved_isin, security_id, resolved_symbol)
+        if value
+    ]
+
+    overrides = load_cap_tier_overrides()
+    for key, value in (manual_overrides or {}).items():
+        tier = _normalize_cap_tier(value)
+        if tier:
+            overrides[_market_cap_override_key(key)] = tier
+    for identifier in identifiers:
+        if identifier in overrides:
+            cap_tier, cap_source = overrides[identifier], "override"
+            break
+    else:
+        amfi_lookup = _local_amfi_cap_lookup()
+        amfi_bucket = next(
+            (amfi_lookup[key] for key in identifiers if key in amfi_lookup), None
+        )
+        if amfi_bucket:
+            cap_tier, cap_source = _normalize_cap_tier(amfi_bucket), "AMFI"
+        else:
+            from src.mf.lookthrough import holding_market_cap_bucket
+
+            cache_holding = dict(record)
+            cache_holding.update({
+                "isin": resolved_isin or security_id,
+                "stock_isin": resolved_isin or security_id,
+                "ticker": resolved_symbol,
+                "symbol": resolved_symbol,
+            })
+            cached_bucket = holding_market_cap_bucket(cache_holding)
+            cap_tier = _normalize_cap_tier(cached_bucket)
+            cap_source = "cache" if cap_tier else "fallback"
+            if cap_tier is None:
+                cap_tier = "Mid/Small"
+
+    if cap_tier == "Large":
+        min_weight = large_cap_min_trim_weight
+        floor_weight = large_cap_trim_target_floor_weight
+    else:
+        min_weight = mid_small_cap_min_trim_weight
+        floor_weight = mid_small_cap_trim_target_floor_weight
+    return {
+        "cap_tier": cap_tier,
+        "cap_source": cap_source,
+        "active_trim_slab": f"{float(min_weight) * 100:g}%/{float(floor_weight) * 100:g}%",
+    }
+
+
+def resolve_market_cap_bucket(
+    security_id: str,
+    symbol: str | None = None,
+    manual_overrides: dict[str, str] | None = None,
+) -> str | None:
+    """Resolve a security's legacy cap bucket through the shared 2-slab helper."""
+    classification = resolve_cap_tier_classification(
+        security_id, symbol, manual_overrides=manual_overrides
+    )
+    return "Large Cap" if classification["cap_tier"] == "Large" else "Mid Cap"
+
+
+def _compute_trim_target(
+    market_value: float, cost_weight: float, total_market_value: float,
+    trim_target_mult: float, trim_target_floor_weight: float,
+) -> float:
+    """Compute the trim target rupee amount (to SELL), floored so we don't cut
+    below ``trim_target_floor_weight`` of total market value.
+
+    The target sell amount is ``mkt_value - (trim_target_mult * cost_weight *
+    total_market_value)`` (excess above 1.40x cost weight).  But the resulting
+    post-trim market weight must not go below ``trim_target_floor_weight``,
+    i.e. we keep at least ``floor * total_market_value`` and sell only the
+    excess over that keep floor.
+    """
+    # Desired keep value without floor: trim_target_mult x cost weight x total MV
+    keep_value = trim_target_mult * cost_weight * total_market_value
+    # Floor: keep at least trim_target_floor_weight of total market value
+    min_keep_value = trim_target_floor_weight * total_market_value
+    # Post-trim keep value = max of the two (don't cut below floor)
+    keep_value = max(keep_value, min_keep_value)
+    # Sell amount = current MV - keep value
+    target = market_value - keep_value
+    return target if target is not None and target > 0 else 0.0
+
+
+def _compute_trim_shares(target_rupees: float, cmp: float) -> int:
+    """Compute ``sell_qty`` from ``target_rupees / cmp``, strictly positive."""
+    if target_rupees is not None and cmp is not None and cmp > 0:
+        shares = math.floor(target_rupees / cmp)
+        return max(0, shares)  # ensure non-negative
+    return 0
+
 
 
 def _sma(values, window) -> float | None:
@@ -398,7 +639,15 @@ def evaluate_signal(stock: StockInput, metrics: dict, portfolioTotals: Portfolio
                     as_of_date=None, trim_aer: float = TRIM_AER,
                     min_market_value: float = TRIM_MIN_MARKET_VALUE,
                     excluded_tickers: set[str] | None = None,
-                    trim_target_mult: float = TRIM_TARGET_MULT) -> SignalResult:
+                    trim_target_mult: float = TRIM_TARGET_MULT,
+                    min_trim_weight: float | None = None,
+                    trim_target_floor_weight: float | None = None,
+                    large_cap_min_trim_weight: float = TRIM_LARGE_CAP_MIN_WEIGHT,
+                    large_cap_trim_target_floor_weight: float = TRIM_LARGE_CAP_TARGET_FLOOR_WEIGHT,
+                    mid_small_cap_min_trim_weight: float = TRIM_MID_SMALL_CAP_MIN_WEIGHT,
+                    mid_small_cap_trim_target_floor_weight: float = TRIM_MID_SMALL_CAP_TARGET_FLOOR_WEIGHT,
+                    trim_cooldown_days: int = TRIM_COOLDOWN_DAYS,
+                    recent_sell_dates: dict[str, date] | None = None) -> SignalResult:
     """Apply the four signal rules in strict priority order for one stock.
 
     ``trim_aer`` and ``min_market_value`` override the CONCENTRATION_TRIM
@@ -413,11 +662,11 @@ def evaluate_signal(stock: StockInput, metrics: dict, portfolioTotals: Portfolio
     sid = stock.security_id
 
     def _result(signal_type, priority, action, sell_pct=0.0,
-                target=None, shares=None, reason=""):
+                target=None, shares=None, reason="", extra_metrics=None):
         return SignalResult(
             security_id=sid, signal_type=signal_type, priority=priority, action=action,
             sell_pct=sell_pct, target_sell_rupees=target, shares_to_sell=shares,
-            reason=reason, metrics=metrics,
+            reason=reason, metrics={**metrics, **(extra_metrics or {})},
         )
 
     # Priority 1 -- HARD_STOP_LOSS --------------------------------------------
@@ -434,19 +683,77 @@ def evaluate_signal(stock: StockInput, metrics: dict, portfolioTotals: Portfolio
                            reason="HARD_STOP_LOSS: " + why)
 
     # Priority 3 -- CONCENTRATION_TRIM ----------------------------------------
-    if (aer is not None and aer >= trim_aer
-            and stock.market_value is not None and stock.market_value >= min_market_value
-            and stock.xirr is not None and stock.xirr > TRIM_MIN_XIRR):
-        target = None
-        shares = None
-        if cost_weight is not None and cmp is not None and cmp > 0:
-            target = stock.market_value - (
-                trim_target_mult * cost_weight * portfolioTotals.total_market_value
+    # Fire only when AER and market weight meet the resolved market-cap slab.
+    mkt_weight = _safe_div(stock.market_value, portfolioTotals.total_market_value)
+    if normalize_market_cap_bucket(stock.market_cap_bucket) == "Large Cap":
+        slab_min_trim_weight = large_cap_min_trim_weight
+        slab_floor_weight = large_cap_trim_target_floor_weight
+    else:
+        slab_min_trim_weight = mid_small_cap_min_trim_weight
+        slab_floor_weight = mid_small_cap_trim_target_floor_weight
+    # Keep explicit legacy callers working while new controls use both slabs.
+    if min_trim_weight is not None:
+        slab_min_trim_weight = min_trim_weight
+    if trim_target_floor_weight is not None:
+        slab_floor_weight = trim_target_floor_weight
+    # Post-trim cooldown: suppress if a recent Sell exists within trim_cooldown_days.
+    _cooldown_reason: str | None = None
+    if recent_sell_dates is not None:
+        _last_sell = next(
+            (
+                recent_sell_dates[key]
+                for identifier in (stock.security_id, stock.symbol, stock.isin)
+                for key in (
+                    identifier,
+                    str(identifier).strip().upper() if identifier else "",
+                )
+                if key and key in recent_sell_dates
+            ),
+            None,
+        )
+    else:
+        _last_sell = None
+    if _last_sell is not None and as_of_date is not None:
+        _days_since = (as_of_date - _last_sell).days
+        if 0 <= _days_since <= trim_cooldown_days:
+            _cooldown_reason = (
+                f"Trim cooldown active — last sell on {_last_sell.isoformat()} "
+                f"({_days_since} days ago)"
             )
-            shares = math.floor(target / cmp) if target is not None and target > 0 else 0
-        return _result(CONCENTRATION_TRIM, 3, "TRIM_TO_1.25X_COST_WEIGHT", 0.0,
-                       target=target, shares=shares,
-                       reason="CONCENTRATION_TRIM: AER>=" + f"{trim_aer:.2f}" + ", big winner, overweight")
+    if (aer is not None and aer >= trim_aer
+            and mkt_weight is not None and mkt_weight >= slab_min_trim_weight
+            and stock.xirr is not None and stock.xirr > TRIM_MIN_XIRR
+            and _cooldown_reason is None):
+        # Compute trim target, floored so we don't slash a multi-bagger down to 3.7%
+        target = _compute_trim_target(
+            market_value=stock.market_value,
+            cost_weight=cost_weight,
+            total_market_value=portfolioTotals.total_market_value,
+            trim_target_mult=trim_target_mult,
+            trim_target_floor_weight=slab_floor_weight,
+        )
+        shares = _compute_trim_shares(target, cmp)
+        if shares > 0:
+            reason = (f"CONCENTRATION_TRIM: AER>={trim_aer:.2f}, "
+                      f"mkt_weight={mkt_weight:.2%}>={slab_min_trim_weight:.2%}, "
+                      f"trim to floor {slab_floor_weight:.0%}")
+            return _result(CONCENTRATION_TRIM, 3, "TRIM_TO_FLOOR", 0.0,
+                           target=target, shares=shares,
+                           reason=reason)
+    # Cooldown-suppressed CONCENTRATION_TRIM: all conditions met but a recent
+    # Sell within the cooldown window prevents trimming.
+    if (_cooldown_reason is not None
+            and aer is not None and aer >= trim_aer
+            and mkt_weight is not None and mkt_weight >= slab_min_trim_weight
+            and stock.xirr is not None and stock.xirr > TRIM_MIN_XIRR):
+        return _result(CONCENTRATION_TRIM, 3, "TRIM_COOLDOWN_SUPPRESSED", 0.0,
+                       target=None, shares=0,
+                       reason=_cooldown_reason,
+                       extra_metrics={
+                           "trim_cooldown_remaining_days": max(
+                               0, int(trim_cooldown_days - _days_since)
+                           )
+                       })
 
     # Priority 4 -- LAGGARD_EXIT ----------------------------------------------
     held = _held_days(stock, as_of_date)
@@ -565,15 +872,15 @@ def compute_sip_multiplier(stock: StockInput, metrics: dict, benchmarkXIRR: floa
     # Force zero SIP for excluded tickers so they don't consume budget or get buy signals.
     if excluded_tickers is not None and stock.security_id.strip().upper() in excluded_tickers:
         return 0.0
-    """Return the monthly SIP multiplier (0.0 / 1.0 / 2.0) for a graduated stock.
+    """Return the monthly SIP multiplier (0.0 / 1.0 / 2.5) for a graduated stock.
 
     Four-lane ladder keyed off dma200_distance_pct = (CMP - 200-DMA) / 200-DMA:
-    - Lane 3 (0.0x) Run-Up / Over-Allocated Freeze: distance > +30% OR AER >= 1.35
-      (let winners run; warning_level stays False).
+    - Lane 3 (0.0x) Run-Up Freeze: distance > +30% (let winners run).
     - Lane 4 (0.0x) Broken Trend: CMP < 200-DMA OR AER < 0.85 (warning_level True).
-    - Lane 1 (2.0x) Resting Winner: XIRR > benchmark + 10% AND 0% <= distance <= 15%
-      AND AER < 1.25.
-    - Lane 2 (1.0x) Cruising Stock: 0% <= distance <= 30% AND 0.85 <= AER < 1.35.
+    - Lane 1 (2.5x) Resting Winner: XIRR > benchmark + 10% AND 0% <= distance <= 15%
+      AND AER < 1.30.
+    - Lane 2 (1.0x) Cruising Stock: 0% <= distance <= 30% AND AER >= 0.85.
+      Eligible concentration trims pause SIPs separately in :func:`evaluate_signals`.
     Incubating stocks are locked at 1.0x by :func:`evaluate_signals` (not here).
     """
     if frozen:
@@ -590,8 +897,9 @@ def compute_sip_multiplier(stock: StockInput, metrics: dict, benchmarkXIRR: floa
         return 0.0
     dma200_distance = (float(cmp) - float(dma_long)) / float(dma_long)
 
-    # Lane 3 -- Run-Up / Over-Allocated Freeze (dma200 > +30% OR AER >= 1.35)
-    if dma200_distance > SIP_RUN_UP_DMA_DISTANCE or aer >= SIP_OVERALLOC_AER:
+    # Lane 3 -- Run-Up Freeze (dma200 > +30%); concentration trims are handled
+    # separately by evaluate_signals using the configured trim and cap-tier rules.
+    if dma200_distance > SIP_RUN_UP_DMA_DISTANCE:
         return 0.0
     # 0.0x -- Broken Trend (Warning Level): below 200-DMA or AER collapsed
     if dma200_distance < 0.0 or aer < SIP_BROKEN_TREND_AER:
@@ -604,13 +912,13 @@ def compute_sip_multiplier(stock: StockInput, metrics: dict, benchmarkXIRR: floa
         return 2.5
     # 1.0x -- Steady Uptrend Accumulation
     if (0.0 <= dma200_distance <= SIP_RUN_UP_DMA_DISTANCE
-            and SIP_BROKEN_TREND_AER <= aer < SIP_OVERALLOC_AER):
+            and aer >= SIP_BROKEN_TREND_AER):
         return 1.0
     return 0.0
 
 
 
-def incubation_starter_sip(metrics: dict, base_unit_sip: float = 10000.0, max_single_stock_sip: float = 35000.0) -> dict:
+def incubation_starter_sip(metrics: dict, base_unit_sip: float = 10000.0, max_single_stock_sip: float = MAX_SINGLE_STOCK_SIP) -> dict:
     # Starter monthly SIP for an incubating (< Rs 1,00,000) stock: Tier A/B/C.
     dma_short = metrics.get("dma_50")
     dma_long = metrics.get("dma_200")
@@ -657,7 +965,16 @@ def evaluate_signals(stocks, portfolioTotals: PortfolioTotals,
                      min_market_value: float = TRIM_MIN_MARKET_VALUE,
                      max_stock_weight_pct: float = MAX_SINGLE_STOCK_WEIGHT_PCT,
                      excluded_tickers: set[str] | None = None,
-                     trim_target_mult: float = TRIM_TARGET_MULT) -> list[dict]:
+                     trim_target_mult: float = TRIM_TARGET_MULT,
+                     use_dma_entry_filter: bool = True,
+                     min_trim_weight: float | None = None,
+                     trim_target_floor_weight: float | None = None,
+                     large_cap_min_trim_weight: float = TRIM_LARGE_CAP_MIN_WEIGHT,
+                     large_cap_trim_target_floor_weight: float = TRIM_LARGE_CAP_TARGET_FLOOR_WEIGHT,
+                     mid_small_cap_min_trim_weight: float = TRIM_MID_SMALL_CAP_MIN_WEIGHT,
+                     mid_small_cap_trim_target_floor_weight: float = TRIM_MID_SMALL_CAP_TARGET_FLOOR_WEIGHT,
+                     trim_cooldown_days: int = TRIM_COOLDOWN_DAYS,
+                     recent_sell_dates: dict[str, date] | None = None) -> list[dict]:
     """Evaluate every stock and return enriched, priority-annotated rows."""
     rows: list[dict] = []
     for stock in stocks or []:
@@ -667,8 +984,19 @@ def evaluate_signals(stocks, portfolioTotals: PortfolioTotals,
         sig = evaluate_signal(stock, metrics, portfolioTotals, as_of_date,
                               trim_aer=trim_aer, min_market_value=min_market_value,
                               excluded_tickers=excluded_tickers,
-                              trim_target_mult=trim_target_mult)
-        frozen = sig.signal_type in FROZEN_SIGNALS
+                              trim_target_mult=trim_target_mult,
+                              min_trim_weight=min_trim_weight,
+                              trim_target_floor_weight=trim_target_floor_weight,
+                              large_cap_min_trim_weight=large_cap_min_trim_weight,
+                              large_cap_trim_target_floor_weight=large_cap_trim_target_floor_weight,
+                              mid_small_cap_min_trim_weight=mid_small_cap_min_trim_weight,
+                              mid_small_cap_trim_target_floor_weight=mid_small_cap_trim_target_floor_weight,
+                              trim_cooldown_days=trim_cooldown_days,
+                              recent_sell_dates=recent_sell_dates)
+        is_trim_pause = (
+            sig.signal_type == CONCENTRATION_TRIM and not metrics.get("incubation")
+        )
+        frozen = sig.signal_type in FROZEN_SIGNALS or is_trim_pause
         sip = compute_sip_multiplier(stock, metrics, benchmarkXIRR, frozen=frozen,
                                      max_stock_weight_pct=max_stock_weight_pct,
                                      excluded_tickers=excluded_tickers)
@@ -693,17 +1021,13 @@ def evaluate_signals(stocks, portfolioTotals: PortfolioTotals,
             str(stock.holding_start_date) if stock.holding_start_date else None
         )
         row["is_bottom_laggard"] = False
-        # Warning Level: graduated, not hard-stopped, NOT a run-up / over-allocated
-        # hold-winners pause, and either frozen at 0.0x (broken trend) OR within
-        # GTT_BUFFER_WARN of the GTT stop. HARD_STOP_LOSS, the 0.0x Run-Up Freeze
-        # (dma200_distance > +30%) and the Over-Allocated Freeze (AER >= 1.35) all
-        # keep warning_level False.
+        # Warning Level excludes hard stops and deliberate hold-winner pauses.
         buf = row.get("gtt_buffer_pct")
         is_hard_stop = sig.signal_type == HARD_STOP_LOSS
         aer_m = metrics.get("aer")
         dma_dist = metrics.get("dma200_distance_pct")
         run_up = dma_dist is not None and dma_dist > SIP_RUN_UP_DMA_DISTANCE
-        over_allocated = (aer_m is not None and aer_m >= SIP_OVERALLOC_AER)
+        over_allocated = is_trim_pause
         row["run_up_freeze"] = bool((not metrics.get("incubation")) and run_up)
         row["over_allocated"] = bool((not metrics.get("incubation")) and over_allocated)
         pause_hold = row["run_up_freeze"] or row["over_allocated"]
@@ -730,10 +1054,13 @@ def evaluate_signals(stocks, portfolioTotals: PortfolioTotals,
                 sip_reason = f"Broken Trend (price below 200-DMA: {float(dma_dist) * 100:.1f}%)"
             elif aer_m is not None and float(aer_m) < SIP_BROKEN_TREND_AER:
                 sip_reason = f"Broken Trend (AER {float(aer_m):.2f}x < {SIP_BROKEN_TREND_AER:.2f}x)"
+            elif over_allocated:
+                sip_reason = (
+                    f"Concentration Trim Pause (AER {float(aer_m):.2f}x >= "
+                    f"{trim_aer:.2f}x; cap-tier weight/cooldown criteria met)"
+                )
             elif run_up:
                 sip_reason = "Run-Up Freeze (>30% above 200-DMA)"
-            elif over_allocated:
-                sip_reason = f"Over-Allocated Freeze (AER {float(aer_m):.2f}x >= {SIP_OVERALLOC_AER:.2f}x)"
             else:
                 sip_reason = "SIP paused (0.0x) – Gate / freeze"
         elif sip == 2.5:
@@ -879,7 +1206,7 @@ def import_watchlist_price_history(sid, csv_bytes):
     return {"prices": [], "days": 0, "missing": True}
 
 
-def compute_fixed_budget_sip_allocation(active_rows, watchlist_entries, total_deployable_budget=200000.0, max_single_stock_sip=35000.0, granularity=5000.0):
+def compute_fixed_budget_sip_allocation(active_rows, watchlist_entries, total_deployable_budget=200000.0, max_single_stock_sip=MAX_SINGLE_STOCK_SIP, granularity=5000.0):
     """Allocate the fixed monthly cash-flow pool so total outflows never exceed ``total_deployable_budget``.
 
     Steps

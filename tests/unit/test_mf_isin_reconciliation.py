@@ -156,6 +156,10 @@ def test_legacy_banner_uses_section_one_canonical_values(monkeypatch):
     from app.pages import holdings_research as hr
 
     monkeypatch.setattr("app.mf_ui.get_mf_context", lambda ctx: {"has_mf_data": True})
+    monkeypatch.setattr(
+        "app.pages.portfolio._mf_scope",
+        lambda ctx: ({"has_mf_data": True}, {}, [], "data/mf"),
+    )
     monkeypatch.setattr(hr, "_scheme_rows", lambda ctx: (
         [], {}, {}, 59_00_000.0, 9_34_00_000.0, [],
     ))  # total_cost=₹5.90 Cr, total_mv=₹9.34 Cr

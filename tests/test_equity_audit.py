@@ -2,7 +2,8 @@
 
 Covers:
 - All recommended SIPs are exact multiples of Rs 5,000 and sum to the deployable budget.
-- Over-allocated stocks (AER >= 1.25 OR market weight >= 8%) receive Rs 0 SIP.
+- SIP pauses for concentration trims use the configured AER trigger, cap-tier weight
+  slabs, and trim cooldown; elevated AER alone does not pause.
 - gtt_stop_loss_price switches from Cost Floor to Trailing Peak Floor once the
   52-week peak >= 2.00 x avg_buy_price (+100% rally).
 """
@@ -56,10 +57,10 @@ def _stock(sid, *, series, invested, avg, mv, xirr=0.10, start=date(2020, 1, 1))
     )
 
 
-def test_over_allocated_receives_zero_sip_and_no_warning():
-    # AER = (mv/totalMV)/(cost/totalCost) = (300k/1M)/(100k/1M) = 3.0 -> over-allocated
+def test_trim_eligible_over_allocated_stock_receives_zero_sip_and_no_warning():
+    # AER = 3.0 and market weight = 30%; the active trim signal pauses SIP.
     flat = [100.0] * 260
-    stock = _stock("OVER", series=flat, invested=100000.0, avg=100.0, mv=300000.0)
+    stock = _stock("OVER", series=flat, invested=100000.0, avg=100.0, mv=300000.0, xirr=0.50)
     totals = s4.PortfolioTotals(total_invested_cost=1e6, total_market_value=1e6)
     rows = s4.evaluate_signals([stock], totals, 0.12, as_of_date=date(2026, 11, 17))
     r = rows[0]
@@ -71,16 +72,16 @@ def test_over_allocated_receives_zero_sip_and_no_warning():
     assert alloc["rows"][0]["recommended_sip_rupees"] == 0.0
 
 
-def test_over_allocated_via_aer():
-    # AER >= 1.35 (Market Weight >= 1.35 x Cost Weight) -> frozen; no fixed weight cap
+def test_elevated_aer_below_trim_trigger_does_not_pause_sip():
     flat = [100.0] * 260
-    # cost_w = 0.1, mkt_w = 0.14 -> AER = 1.40
+    # cost_w = 0.1, mkt_w = 0.14 -> AER = 1.40, below the 2.20 trim trigger.
     stock = _stock("HEAVY", series=flat, invested=100000.0, avg=100.0, mv=140000.0)
     totals = s4.PortfolioTotals(total_invested_cost=1e6, total_market_value=1e6)
     rows = s4.evaluate_signals([stock], totals, 0.12, as_of_date=date(2026, 11, 17))
     r = rows[0]
     assert r["aer"] >= 1.35
-    assert r["sip_multiplier"] == 0.0
+    assert r["over_allocated"] is False
+    assert r["sip_multiplier"] == 1.0
     assert r["warning_level"] is False
 
 

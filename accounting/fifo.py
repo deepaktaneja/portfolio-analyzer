@@ -57,7 +57,9 @@ def _is_trade(t):
     return _side(t) in ("BUY", "SELL", "OPENING", "OPEN", "OPENING_POSITION")
 
 def _action_date(a):
-    return a.effective_date or a.record_date or a.ex_date
+    if isinstance(a, dict):
+        return a.get("effective_date") or a.get("record_date") or a.get("ex_date") or a.get("date")
+    return getattr(a, "effective_date", None) or getattr(a, "record_date", None) or getattr(a, "ex_date", None) or getattr(a, "date", None)
 
 
 def _build_events(transactions, actions):
@@ -111,12 +113,29 @@ def get_fifo_lots(transactions, actions=None, security_id=None, as_of_date=None)
                     remaining -= take
         else:
             a = obj
-            sid = a.security_id.strip().upper()
-            if security_id is not None and sid != str(security_id).strip().upper() and a.successor_id != str(security_id).strip().upper():
+            sid = str((a.get("security_id") or a.get("isin") or "") if isinstance(a, dict) else (getattr(a, "security_id", "") or "")).strip().upper()
+            succ = str((a.get("successor_id") or "") if isinstance(a, dict) else (getattr(a, "successor_id", "") or "")).strip().upper()
+            target_sid = str(security_id).strip().upper() if security_id is not None else None
+            if target_sid is not None and sid != target_sid and succ != target_sid:
                 continue
-            from corporate_actions.engine import _apply_action
+            from corporate_actions.engine import CorporateAction, _apply_action
+            if isinstance(a, dict):
+                a_obj = CorporateAction(
+                    security_id=sid,
+                    event_type=str(a.get("event_type") or a.get("type") or ""),
+                    effective_date=a.get("effective_date") or a.get("date"),
+                    record_date=a.get("record_date"),
+                    ex_date=a.get("ex_date"),
+                    ratio=a.get("ratio"),
+                    successor_id=succ or None,
+                    subscribed_quantity=a.get("subscribed_quantity"),
+                    subscription_price=a.get("subscription_price"),
+                    sold_entitlement_quantity=a.get("sold_entitlement_quantity"),
+                )
+            else:
+                a_obj = a
             lots_flat = [l for ls in by_isin.values() for l in ls]
-            _apply_action(lots_flat, a, review)
+            _apply_action(lots_flat, a_obj, review)
     lots = []
     for isin, ls in by_isin.items():
         if security_id is not None and isin != str(security_id).strip().upper():

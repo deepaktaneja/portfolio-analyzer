@@ -78,7 +78,9 @@ def test_parse_orderbook_buy_and_sell(tmp_path):
     assert len(rows) == 2
     buy, sell = rows
     assert buy["buy_sell"] == "BUY"
-    assert buy["isin"] is None
+    # Order-book tickers are auto-resolved to an ISIN (sector_mapping /
+    # existing transactions) when a mapping exists.
+    assert buy["isin"] == "INE716B01029"  # TIPSMUSIC
     assert buy["security"] == "TIPSMUSIC.NS"
     assert buy["trade_date"] == "2026-11-12"
     assert buy["settlement_date"] == "2026-11-12"
@@ -88,6 +90,7 @@ def test_parse_orderbook_buy_and_sell(tmp_path):
     assert buy["order_no"] == "20261112Z500013433"
     assert round(buy["net_amount"], 2) == 4746.0 + 19.64  # gross + brokerage incl. taxes
     assert sell["buy_sell"] == "SELL"
+    assert sell["isin"] == "INE238A01034"  # AXISBANK
     assert sell["security"] == "AXISBANK.NS"
     assert sell["trade_date"] == "2026-11-06"
     assert sell["quantity"] == 30.0
@@ -114,12 +117,32 @@ def test_orderbook_skips_non_executed_rows(tmp_path):
     assert rows[0]["order_no"] == "REF6"
 
 
-def test_orderbook_is_none_and_security_keyed(tmp_path):
-    """isin is None and security carries the ticker; dedup key falls back to security."""
+def test_orderbook_resolves_isin_from_sector_mapping(tmp_path):
+    """A resolvable order-book ticker gets an ISIN; security still carries the ticker."""
     path = _orderbook_csv(tmp_path, [
         '"12-Nov-26","TIPSMUSIC","Buy","6","791","4746","REF1","2026214","Rolling T1","IN302679-33581099","NSE","0","0","0","0","0"',
     ])
     rows = parse_transactions_xls(path)
     assert len(rows) == 1
-    assert rows[0]["isin"] is None
+    assert rows[0]["isin"] == "INE716B01029"  # TIPSMUSIC resolved via sector_mapping
     assert rows[0]["security"] == "TIPSMUSIC.NS"
+
+
+def test_orderbook_unresolved_ticker_keeps_isin_none(tmp_path, monkeypatch):
+    """An unresolvable order-book ticker keeps isin=None and is tracked as unresolved.
+
+    Network fetching is disabled so the test stays offline and deterministic:
+    zzzunresolved exists neither in sector_mapping/transactions nor in an
+    EQUITY_L.csv cache.
+    """
+    monkeypatch.setenv("ICICI_PRICE_FETCH_FALLBACK", "false")
+    from importers.xls import icici_transactions as mod
+    mod.LAST_UNRESOLVED_TICKERS.clear()
+    path = _orderbook_csv(tmp_path, [
+        '"12-Nov-26","ZZZUNRESOLVED","Buy","6","791","4746","REF1","2026214","Rolling T1","IN302679-33581099","NSE","0","0","0","0","0"',
+    ])
+    rows = parse_transactions_xls(path)
+    assert len(rows) == 1
+    assert rows[0]["isin"] is None
+    assert rows[0]["security"] == "ZZZUNRESOLVED.NS"
+    assert "ZZZUNRESOLVED.NS" in mod.LAST_UNRESOLVED_TICKERS

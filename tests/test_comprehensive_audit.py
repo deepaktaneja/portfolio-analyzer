@@ -14,7 +14,7 @@ def test_bottom_up_never_inflates_to_ceiling():
     # 2 x 2.5x winners (25k each) + 3 x 1.0x cruising (10k each) = 80,000, NOT 3,00,000.
     rows = _rows(("W1", 2.5), ("W2", 2.5), ("C1", 1.0), ("C2", 1.0), ("C3", 1.0))
     alloc = s4.compute_bottom_up_sip_allocation(
-        rows, base_unit_sip=10000.0, max_budget_ceiling=300000.0, max_single_stock_sip=35000.0)
+        rows, base_unit_sip=10000.0, max_budget_ceiling=300000.0, max_single_stock_sip=65000.0)
     assert alloc["natural_total_sip"] == 80000.0
     assert alloc["total_allocated"] == 80000.0
     assert alloc["parked_cash"] == 220000.0
@@ -32,13 +32,13 @@ def test_natural_sip_per_lane():
 def test_ceiling_only_scales_down_when_exceeded():
     rows = _rows(*[(f"W{i}", 2.5) for i in range(10)])  # 250,000 natural
     alloc = s4.compute_bottom_up_sip_allocation(
-        rows, base_unit_sip=10000.0, max_budget_ceiling=100000.0, max_single_stock_sip=35000.0)
+        rows, base_unit_sip=10000.0, max_budget_ceiling=100000.0, max_single_stock_sip=65000.0)
     assert alloc["natural_total_sip"] == 250000.0
     assert alloc["scaled_down"] is True
     assert alloc["total_allocated"] <= 100000.0
 
-def test_overallocation_cap_125():
-    # RELIND at 1.26x AER must pause SIP (0.0x); 1.24x still qualifies for 2.5x.
+def test_aer_alone_does_not_pause_sip_below_trim_eligibility():
+    # AER 1.26x is below the configured concentration-trim trigger.
     st = s4.StockInput(security_id="RELIND", symbol="RELIND", quantity=100, avg_buy_price=100.0,
                        invested_cost=10000.0, market_value=12600.0, xirr=0.50,
                        price_series=[100.0] * 260)
@@ -46,7 +46,7 @@ def test_overallocation_cap_125():
             "dma200_distance_pct": 0.111}
     m126 = dict(base); m126["aer"] = 1.26
     m124 = dict(base); m124["aer"] = 1.24
-    assert s4.compute_sip_multiplier(st, m126, 0.12) == 0.0
+    assert s4.compute_sip_multiplier(st, m126, 0.12) == 2.5
     assert s4.compute_sip_multiplier(st, m124, 0.12) == 2.5
 
 def test_watchlist_entries_get_natural_sip():
@@ -1221,7 +1221,7 @@ def test_zero_cost_stock_cannot_pass_lane_two():
                                 total_market_value=1_000_000.0)
     m = s4.analyzeStockSignals(stock, totals, 0.12)
     assert m["aer"] == 1.0  # default applied
-    # Even though 0.85 <= aer < 1.25 and DMA distance is 0, zero-cost is forced 0.0x.
+    # Even though aer >= 0.85 and DMA distance is 0, zero-cost is forced 0.0x.
     metrics = {"cmp": 100.0, "dma_200": 90.0, "aer": m["aer"]}
     assert s4.compute_sip_multiplier(stock, metrics, 0.12) == 0.0
 

@@ -13,6 +13,7 @@ import streamlit as st
 from app.components import ui
 from app.context import AppContext
 from app.shared import fmt_pct, inr, security_name
+from market_data.prices import normalize_security_id
 
 
 def _equity_value(holdings) -> float:
@@ -82,6 +83,53 @@ def _mf_scope(ctx: AppContext):
     return mf, nav_by_scheme, mf_txs, folder
 
 
+
+import sqlite3 as _sqlite3
+from datetime import date as _nav_date
+from pathlib import Path as _nav_Path
+from mf.data import MFDataService as _MFDataService
+from src.mf.personal_performance import nav_on as _nav_on, normalise_nav_series as _normalise_nav_series
+
+_REG_TO_AMFI_CACHE: dict[str, str] | None = None
+_HIST_NAV_SERIES_CACHE: dict[str, list[tuple[_nav_date, float]]] = {}
+
+
+def _get_reg_to_amfi() -> dict[str, str]:
+    global _REG_TO_AMFI_CACHE
+    if _REG_TO_AMFI_CACHE is None:
+        mapping: dict[str, str] = {}
+        db_path = _nav_Path("data/mf_lookthrough.sqlite3")
+        if db_path.exists():
+            try:
+                conn = _sqlite3.connect(db_path)
+                for row in conn.execute("SELECT code, amfi_code FROM amfi_code_map").fetchall():
+                    if row[0] and row[1]:
+                        mapping[str(row[0]).strip()] = str(row[1]).strip()
+                conn.close()
+            except Exception:  # noqa: BLE001
+                mapping = {}
+        _REG_TO_AMFI_CACHE = mapping
+    return _REG_TO_AMFI_CACHE
+
+
+def _hist_nav_at(code: str, end_iso: str, fallback_nav: float | None) -> float | None:
+    amfi_code = _get_reg_to_amfi().get(code, code)
+    if amfi_code not in _HIST_NAV_SERIES_CACHE:
+        try:
+            raw = _MFDataService().cached_nav_history(amfi_code) or []
+            _HIST_NAV_SERIES_CACHE[amfi_code] = _normalise_nav_series(raw)
+        except Exception:  # noqa: BLE001
+            _HIST_NAV_SERIES_CACHE[amfi_code] = []
+    series = _HIST_NAV_SERIES_CACHE[amfi_code]
+    if series:
+        try:
+            val = _nav_on(series, _nav_date.fromisoformat(end_iso[:10]))
+            if val is not None and float(val) > 0:
+                return float(val)
+        except ValueError:
+            pass
+    return float(fallback_nav) if fallback_nav and float(fallback_nav) > 0 else None
+
 def _mf_value_at(mf_txs, nav_by_scheme, as_of) -> float:
     end = str(as_of)[:10]
     units: dict[str, float] = {}
@@ -89,7 +137,7 @@ def _mf_value_at(mf_txs, nav_by_scheme, as_of) -> float:
         d = str(t.get("trade_date") or "")[:10]
         if not d or d > end:
             continue
-        code = str(t.get("scheme_code") or "")
+        code = str(t.get("scheme_code") or "").strip()
         if not code:
             continue
         side = str(t.get("side") or "").upper()
@@ -100,11 +148,12 @@ def _mf_value_at(mf_txs, nav_by_scheme, as_of) -> float:
             units[code] = max(0.0, units.get(code, 0.0) - u)
     val = 0.0
     for code, u in units.items():
-        nav = nav_by_scheme.get(code)
-        if nav and u > 0:
+        if u <= 0:
+            continue
+        nav = _hist_nav_at(code, end, nav_by_scheme.get(code))
+        if nav and nav > 0:
             val += u * nav
     return val
-
 
 def _mf_netflow(mf_txs, ys: str, ye: str) -> float:
     tot = 0.0
@@ -119,25 +168,6 @@ def _mf_netflow(mf_txs, ys: str, ye: str) -> float:
         elif side in _MF_OUT:
             tot -= amt
     return tot
-
-
-def _mf_cashflows(mf_txs, end_date, terminal: float) -> list[tuple[str, float]]:
-    flows: list[tuple[str, float]] = []
-    for t in mf_txs or []:
-        d = str(t.get("trade_date") or "")[:10]
-        if not d:
-            continue
-        side = str(t.get("side") or "").upper()
-        amt = abs(float(t.get("amount") or 0))
-        if amt <= 0:
-            continue
-        if side in _MF_IN:
-            flows.append((d, -amt))
-        elif side in _MF_OUT or side in _MF_DIV:
-            flows.append((d, amt))
-    if terminal and terminal > 0:
-        flows.append((str(end_date)[:10], float(terminal)))
-    return flows
 
 
 def _blended_xirr(equity_flows, mf_flows):
@@ -217,58 +247,86 @@ def _bundle_returns(ctx, mf, mf_txs, nav_by_scheme, start, end):
     except Exception:  # noqa: BLE001, S110
         pass
     try:
-        flows = []
-        mv0 = _mf_value_at(mf_txs, nav_by_scheme, sd)
-        if mv0 > 0:
-            flows.append((str(sd)[:10], -mv0))
-        for t in mf_txs or []:
-            d = str(t.get("trade_date") or "")[:10]
-            if not d or not (str(sd)[:10] <= d <= str(ed)[:10]):
-                continue
-            side = str(t.get("side") or "").upper()
-            amt = abs(float(t.get("amount") or 0))
-            if side in _MF_IN:
-                flows.append((d, -amt))
-            elif side in _MF_OUT or side in _MF_DIV:
-                flows.append((d, amt))
-        mv = _mf_value_at(mf_txs, nav_by_scheme, ed)
-        if mv > 0:
-            flows.append((str(ed)[:10], mv))
-        if flows:
-            res["mf"] = _blended_xirr([], flows)
+        from datetime import date as _d_inc
+        from app.mf_ui import (
+            get_canonical_mf_period_xirr as _get_mf_period,
+            get_canonical_mf_summary as _get_mf_summary_inc,
+        )
+        _sd_inc = sd if isinstance(sd, _d_inc) else _d_inc.fromisoformat(str(sd)[:10])
+        if _sd_inc <= _d_inc(2004, 1, 1):
+            _ms_inc = _get_mf_summary_inc(ctx, as_of_date=ed) or {}
+            if _ms_inc.get("xirr") is not None:
+                res["mf"] = float(_ms_inc["xirr"]) / 100.0
+        if res["mf"] is None:
+            res["mf"] = _get_mf_period(ctx, sd, ed)
     except Exception:  # noqa: BLE001, S110
         pass
     try:
         eres = calculate_portfolio_xirr(ctx.txs, actions=ctx.corporate_actions, dividends=ctx.dividend_flows,
                                         start_date=sd, end_date=ed, price_lookup=ctx.pl,
                                         opening_positions=ctx.opening_positions)
+        from app.mf_ui import get_canonical_mf_period_flows as _get_mf_flows
+        from app.mf_ui import get_canonical_consolidated_xirr as _get_cons_xirr
+        from app.mf_ui import get_canonical_mf_summary as _get_mf_sum
         eflows = eres.get("cashflows") or []
-        mfflows = []
-        mv0 = _mf_value_at(mf_txs, nav_by_scheme, sd)
-        if mv0 > 0:
-            mfflows.append((str(sd)[:10], -mv0))
-        for t in mf_txs or []:
-            d = str(t.get("trade_date") or "")[:10]
-            if not d or not (str(sd)[:10] <= d <= str(ed)[:10]):
-                continue
-            side = str(t.get("side") or "").upper()
-            amt = abs(float(t.get("amount") or 0))
-            if side in _MF_IN:
-                mfflows.append((d, -amt))
-            elif side in _MF_OUT or side in _MF_DIV:
-                mfflows.append((d, amt))
-        mv = _mf_value_at(mf_txs, nav_by_scheme, ed)
-        if mv > 0:
-            mfflows.append((str(ed)[:10], mv))
-        res["consolidated"] = _blended_xirr(eflows, mfflows)
+        mfflows = _get_mf_flows(ctx, sd, ed)
+        from datetime import date as _date_cls
+        _sd_cmp = sd if isinstance(sd, _date_cls) else _date_cls.fromisoformat(str(sd)[:10])
+        _is_inc = _sd_cmp <= _date_cls(2004, 1, 1)
+        _eq_v = 0.0
+        _mf_v = 0.0
+        _mf_x_inc = res.get("mf")
+        if _is_inc:
+            try:
+                from performance.xirr import calculate_portfolio_snapshot as _snap
+                _s = _snap(ctx.txs, price_lookup=ctx.pl, as_of_date=ed,
+                           opening_positions=ctx.opening_positions)
+                _eq_v = float(_s.get("portfolio_value") or 0.0)
+            except Exception:  # noqa: BLE001
+                _eq_v = 0.0
+            _ms = _get_mf_sum(ctx, as_of_date=ed) or {}
+            _mf_v = float(_ms.get("mf_val") or 0.0)
+            if _ms.get("xirr") is not None:
+                _mf_x_inc = float(_ms["xirr"]) / 100.0
+        res["consolidated"] = _get_cons_xirr(
+            ctx,
+            start_date=None if _is_inc else sd,
+            end_date=ed,
+            equity_xirr=res.get("equity"),
+            mf_xirr=_mf_x_inc,
+            equity_val=_eq_v,
+            mf_val=_mf_v,
+            equity_flows=eflows,
+            mf_flows=mfflows,
+            since_inception=_is_inc,
+        )
     except Exception:  # noqa: BLE001, S110
         pass
     for iid, key in (("NIFTY50TRI", "nifty50"), ("NIFTY500TRI", "nifty500")):
         try:
-            a = get_index_tri(iid, str(sd)[:10], db_path=ctx.market_db_path)
-            b = get_index_tri(iid, str(ed)[:10], db_path=ctx.market_db_path)
+            import sqlite3
+            from datetime import date as _d_cls
+            sd_str = str(sd)[:10]
+            ed_str = str(ed)[:10]
+            a = get_index_tri(iid, sd_str, db_path=ctx.market_db_path)
+            eff_days = days
+            if not a and ctx.market_db_path:
+                conn = sqlite3.connect(str(ctx.market_db_path))
+                try:
+                    row = conn.execute(
+                        "SELECT trade_date, COALESCE(level, raw_level) FROM index_tri WHERE index_id = ? AND trade_date >= ? AND trade_date <= ? AND COALESCE(level, raw_level) IS NOT NULL ORDER BY trade_date ASC LIMIT 1",
+                        (iid, sd_str, ed_str),
+                    ).fetchone()
+                finally:
+                    conn.close()
+                if row and row[0] and row[1]:
+                    a = float(row[1])
+                    d0 = _d_cls.fromisoformat(str(row[0])[:10])
+                    d1 = ed if isinstance(ed, _d_cls) else _d_cls.fromisoformat(ed_str)
+                    eff_days = max(1, (d1 - d0).days)
+            b = get_index_tri(iid, ed_str, db_path=ctx.market_db_path)
             if a and b:
-                res[key] = _annualize_ret(float(b) / float(a) - 1.0, days)
+                res[key] = _annualize_ret(float(b) / float(a) - 1.0, eff_days)
         except Exception:  # noqa: BLE001, S110
             pass
     return res
@@ -598,8 +656,18 @@ def _render_holding_attribution(ctx: AppContext, holdings) -> None:
             sector_map[str(rr.get("isin") or "").strip().upper()] = rr.get("sector")
 
     def _cmp(sid):
+        # Isolate candidate generation from ctx.pl lookup exceptions.
+        # Use normalize_security_id to canonicalize the security ID,
+        # then attempt a single price lookup; return None if the price
+        # is genuinely missing rather than masking it via exception loops.
         try:
-            p = ctx.pl(sid, end)
+            canon = normalize_security_id(sid)
+        except Exception:  # noqa: BLE001
+            canon = None
+        if not canon:
+            return None
+        try:
+            p = ctx.pl(canon, end)
         except Exception:  # noqa: BLE001
             return None
         return float(p) if p is not None else None
@@ -709,9 +777,6 @@ def render(ctx: AppContext) -> None:
     _render_risk_metrics(ctx)
     st.divider()
 
-    _render_holding_attribution(ctx, holdings)
-    st.divider()
-
     _render_returns_by_investment_type(ctx, _mf, holdings, _mf_txs, _nav_by_scheme)
 
 
@@ -755,10 +820,10 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
             pass
 
     # ---- Shared canonical MF valuation & cashflows (same engine as Mutual Funds page) ----
-    mf_flow_map: dict[str, float] = {}
     mf_inv_period = 0.0
     mf_val = 0.0
     canon_mf_xirr = None
+    mf_flows: list[tuple] = []
     if f.show_mf:
         try:
             from app.pages.holdings_research import _legacy_summary_values, _scheme_rows
@@ -771,17 +836,6 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
         except Exception:  # noqa: BLE001
             canon_vals = {"has_data": False}
 
-        for t in active_mf_txs or []:
-            d = str(t.get("trade_date") or "")[:10]
-            if not d or (valid and d > str(p_end)[:10]):
-                continue
-            side = str(t.get("side") or "").upper()
-            amt = abs(float(t.get("amount") or 0))
-            if side in _MF_IN:
-                mf_flow_map[d] = mf_flow_map.get(d, 0.0) - amt
-            elif side in _MF_OUT or side in _MF_DIV:
-                mf_flow_map[d] = mf_flow_map.get(d, 0.0) + amt
-
         if (sel == "Since inception" or not valid) and canon_vals.get("has_data"):
             mf_inv_period = float(canon_vals["mf_inv"])
             mf_val = float(canon_vals["mf_val"])
@@ -791,8 +845,11 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
             mf_inv_period = _mf_cost_basis_upto(active_mf_txs, p_end) if valid else float(mf.get("total_invested") or 0)
             mf_val = _mf_value_at(active_mf_txs, nav_by_scheme, p_end) if valid else float(mf.get("total_value") or 0)
         if valid:
-            mf_flow_map[str(p_end)[:10]] = mf_flow_map.get(str(p_end)[:10], 0.0) + mf_val
-    mf_flows = [(d, v) for d, v in sorted(mf_flow_map.items())]
+            from app.mf_ui import get_canonical_mf_period_flows, get_canonical_mf_period_xirr
+
+            mf_flows = get_canonical_mf_period_flows(ctx, p_start, p_end)
+            if sel != "Since inception":
+                canon_mf_xirr = get_canonical_mf_period_xirr(ctx, p_start, p_end)
 
     # ---- Equity cash flows for the period ----
     eflows = []
@@ -819,23 +876,19 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
         except Exception:  # noqa: BLE001
             _eq_xirr = None
 
-    if f.asset_type == "Mutual Funds" and canon_mf_xirr is not None:
-        cons_xirr = canon_mf_xirr
-    elif f.asset_type == "Direct Equity" and _eq_xirr is not None:
-        cons_xirr = _eq_xirr
-    else:
-        # Value-weighted XIRR across active sleeves when both have valid positive XIRRs,
-        # avoiding cross-sleeve cashflow mismatch drag in pooled XIRR.
-        _parts = []
-        if f.show_equity and eq_val > 0 and _eq_xirr is not None:
-            _parts.append((float(eq_val), float(_eq_xirr)))
-        if f.show_mf and mf_val > 0 and canon_mf_xirr is not None:
-            _parts.append((float(mf_val), float(canon_mf_xirr)))
-        _w_tot = sum(w for w, _ in _parts)
-        if _w_tot > 0:
-            cons_xirr = sum(w * x for w, x in _parts) / _w_tot
-        else:
-            cons_xirr = _blended_xirr(eflows, mf_flows)
+    from app.mf_ui import get_canonical_consolidated_xirr as _get_cons_xirr
+    cons_xirr = _get_cons_xirr(
+        ctx,
+        start_date=p_start,
+        end_date=p_end,
+        equity_xirr=_eq_xirr,
+        mf_xirr=canon_mf_xirr,
+        equity_val=eq_val,
+        mf_val=mf_val,
+        equity_flows=eflows,
+        mf_flows=mf_flows,
+        since_inception=(sel == "Since inception"),
+    )
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Total Portfolio Value", inr(total_val))
@@ -844,6 +897,14 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
     c4.metric(xirr_label, fmt_pct(cons_xirr) if cons_xirr is not None else "N/A")
     if valid:
         st.caption(f"Values as of {str(p_end)[:10]} \u00b7 cash-flow-matched XIRR across {scope_desc}.")
+    if f.show_mf:
+        from app.mf_ui import mf_xirr_scope_caption
+
+        st.caption(mf_xirr_scope_caption(
+            f.person_name,
+            True,
+            p_end,
+        ))
 
     if valid and (txs or active_mf_txs):
         from datetime import date as _d
@@ -883,143 +944,217 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
                 first_active = min(active_dates)
                 if first_active > s:
                     s = first_active
-        rows = []
-        for y in range(s.year, e.year + 1):
-            ys, ye = max(_d(y, 1, 1), s), min(_d(y, 12, 31), e)
+        from bisect import bisect_right
+        from datetime import timedelta as _tdelta
+        import sqlite3
+
+        grid_dates: list[_d] = []
+        cur_d = s
+        step_days = 14 if (e - s).days > 730 else 7
+        while cur_d < e:
+            grid_dates.append(cur_d)
+            cur_d = cur_d + _tdelta(days=step_days)
+        if not grid_dates or grid_dates[-1] != e:
+            grid_dates.append(e)
+
+        nav_series_map: dict[str, list[tuple[str, float]]] = {}
+        try:
+            mf_db = Path("data/mf_analytics.sqlite3")
+            mf_codes = sorted({
+                str(t.get("scheme_code") or "")
+                for t in (active_mf_txs or [])
+                if t.get("scheme_code")
+            } | set(nav_by_scheme.keys()))
+            if mf_db.exists() and mf_codes:
+                mconn = sqlite3.connect(str(mf_db))
+                ph = ",".join("?" for _ in mf_codes)
+                mcur = mconn.execute(
+                    f"SELECT scheme_code, as_of_date, nav FROM mf_nav_cache "
+                    f"WHERE scheme_code IN ({ph}) AND nav IS NOT NULL AND nav > 0 "
+                    f"ORDER BY scheme_code, as_of_date",
+                    mf_codes,
+                )
+                for sc_raw, dt_raw, nv_raw in mcur.fetchall():
+                    nav_series_map.setdefault(str(sc_raw), []).append((str(dt_raw)[:10], float(nv_raw)))
+                mconn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+        nav_dates_map = {sc: [pt[0] for pt in pts] for sc, pts in nav_series_map.items()}
+
+        def _mf_hist_val(as_of_dt: _d) -> float:
+            as_str = str(as_of_dt)[:10]
+            units_by_sc: dict[str, float] = {}
+            for mt in (active_mf_txs or []):
+                mtd = str(mt.get("trade_date") or "")[:10]
+                if not mtd or mtd > as_str:
+                    continue
+                sc = str(mt.get("scheme_code") or "")
+                if not sc:
+                    continue
+                u = float(mt.get("units") or 0.0)
+                sd = str(mt.get("side") or "").upper()
+                if sd in ("PURCHASE", "BUY", "SIP", "SWITCH_IN"):
+                    units_by_sc[sc] = units_by_sc.get(sc, 0.0) + abs(u)
+                elif sd in ("REDEMPTION", "SELL", "SWITCH_OUT"):
+                    units_by_sc[sc] = units_by_sc.get(sc, 0.0) - abs(u)
+            tot = 0.0
+            for sc, u in units_by_sc.items():
+                if u <= 1e-6:
+                    continue
+                nv = 0.0
+                pts = nav_series_map.get(sc)
+                if pts:
+                    pos = bisect_right(nav_dates_map[sc], as_str) - 1
+                    nv = float(pts[pos][1]) if pos >= 0 else float(pts[0][1])
+                if nv <= 0:
+                    nv = float(nav_by_scheme.get(sc) or 0.0)
+                tot += u * nv
+            return tot
+
+        xs: list[str] = []
+        eq_vals: list[float] = []
+        mf_vals: list[float] = []
+        pf_vals: list[float] = []
+        for gd in grid_dates:
+            xs.append(str(gd)[:10])
             ev = 0.0
-            eqflow = 0.0
             if f.show_equity and txs:
                 try:
-                    es = calculate_portfolio_snapshot(txs, price_lookup=ctx.pl, as_of_date=ye,
-                                                      opening_positions=ctx.opening_positions)
-                    ev = float(es.get("portfolio_value") or 0)
+                    es = calculate_portfolio_snapshot(
+                        txs, price_lookup=ctx.pl, as_of_date=gd,
+                        opening_positions=ctx.opening_positions,
+                    )
+                    ev = float(es.get("portfolio_value") or 0.0)
                     if ev <= 0:
-                        ev = float(es.get("invested_capital") or 0)
+                        ev = float(es.get("invested_capital") or 0.0)
                 except Exception:  # noqa: BLE001
-                    try:
-                        # Fallback without thread-bound DB lookup if SQLite thread error occurs
-                        es = calculate_portfolio_snapshot(txs, price_lookup=None, as_of_date=ye,
-                                                          opening_positions=ctx.opening_positions)
-                        ev = float(es.get("portfolio_value") or es.get("invested_capital") or 0)
-                    except Exception:  # noqa: BLE001
-                        ev = 0.0
-                for t in txs:
+                    ev = 0.0
+            mv = _mf_hist_val(gd) if f.show_mf else 0.0
+            eq_vals.append(round(ev, 2))
+            mf_vals.append(round(mv, 2))
+            pf_vals.append(round(ev + mv, 2))
+
+        if f.show_mf and mf_vals and mf_vals[-1] > 0 and mf_val > 0 and str(p_end)[:10] == str(e)[:10]:
+            mf_scale = float(mf_val) / float(mf_vals[-1])
+            if abs(mf_scale - 1.0) > 0.01:
+                mf_vals = [round(v * mf_scale, 2) for v in mf_vals]
+                pf_vals = [round(ev + mv, 2) for ev, mv in zip(eq_vals, mf_vals)]
+
+        # Net external cashflows per interval [prev_gd, gd]
+        def _interval_flow(d_from_excl: str, d_to_incl: str) -> float:
+            tot_fl = 0.0
+            if f.show_equity:
+                for t in (txs or []):
                     td = str(t.get("trade_date") or t.get("settlement_date") or "")[:10]
-                    if not td or not (str(ys)[:10] <= td <= str(ye)[:10]):
+                    if not td or td <= d_from_excl or td > d_to_incl:
                         continue
-                    amt = float(t.get("net_amount") or 0)
+                    amt = abs(float(t.get("net_amount") or 0.0))
                     side = str(t.get("buy_sell") or "").upper()
                     if side in ("BUY", "OPENING", "OPEN", "OPENING_POSITION"):
-                        eqflow += amt
+                        tot_fl += amt
                     elif side == "SELL":
-                        eqflow -= amt
-            mv = _mf_value_at(active_mf_txs, nav_by_scheme, ye) if f.show_mf else 0.0
-            mfl = _mf_netflow(active_mf_txs, str(ys)[:10], str(ye)[:10]) if f.show_mf else 0.0
-            r50 = r500 = None
-            a50 = get_index_tri("NIFTY50TRI", str(ys)[:10], db_path=ctx.market_db_path)
-            b50 = get_index_tri("NIFTY50TRI", str(ye)[:10], db_path=ctx.market_db_path)
-            if a50 and b50:
-                r50 = float(b50) / float(a50) - 1.0
-            a500 = get_index_tri("NIFTY500TRI", str(ys)[:10], db_path=ctx.market_db_path)
-            b500 = get_index_tri("NIFTY500TRI", str(ye)[:10], db_path=ctx.market_db_path)
-            if a500 and b500:
-                r500 = float(b500) / float(a500) - 1.0
-            rows.append({"period": str(y), "equity_value": ev, "mf_value": mv,
-                         "portfolio_value": ev + mv, "net_flow": eqflow + mfl,
-                         "nifty50_tri_return": r50, "nifty500_tri_return": r500})
+                        tot_fl -= amt
+            if f.show_mf:
+                for mt in (active_mf_txs or []):
+                    mtd = str(mt.get("trade_date") or "")[:10]
+                    if not mtd or mtd <= d_from_excl or mtd > d_to_incl:
+                        continue
+                    mamt = abs(float(mt.get("amount") or 0.0))
+                    mside = str(mt.get("side") or "").upper()
+                    if mside in _MF_IN:
+                        tot_fl += mamt
+                    elif mside in _MF_OUT or mside in _MF_DIV:
+                        tot_fl -= mamt
+            return tot_fl
 
-        # Reconcile MF curve scale so final point matches canonical MF valuation (avoids duplicate CAS unit inflation)
-        if f.show_mf and rows and rows[-1]["mf_value"] > 0 and mf_val > 0 and str(p_end)[:10] == str(e)[:10]:
-            mf_scale = float(mf_val) / float(rows[-1]["mf_value"])
-            if abs(mf_scale - 1.0) > 0.01:
-                for r in rows:
-                    r["mf_value"] = round(r["mf_value"] * mf_scale, 2)
-                    r["portfolio_value"] = round(r["equity_value"] + r["mf_value"], 2)
+        _tri_cache: dict[tuple[str, str], float | None] = {}
 
-        xs = [str(r.get("period")) for r in rows]
-        pf_vals = []
-        eq_vals = []
-        mf_vals = []
-        for r in rows:
-            v = r.get("portfolio_value")
-            pf_vals.append(float(v) if isinstance(v, (int, float)) else None)
-            eq_vals.append(float(r.get("equity_value") or 0.0))
-            mf_vals.append(float(r.get("mf_value") or 0.0))
+        def _tri_val(idx_name: str, d_str: str):
+            ck = (idx_name, d_str)
+            if ck in _tri_cache:
+                return _tri_cache[ck]
+            try:
+                v = get_index_tri(idx_name, d_str, db_path=ctx.market_db_path)
+                res_v = float(v) if v is not None and float(v) > 0 else None
+            except Exception:  # noqa: BLE001
+                res_v = None
+            _tri_cache[ck] = res_v
+            return res_v
 
-        def _bench_series(key):
-            out = []
-            bench = None
-            for rr in rows:
-                v = rr.get("portfolio_value")
-                try:
-                    f = float(rr.get("net_flow") or 0.0)
-                except (TypeError, ValueError):
-                    f = 0.0
-                rt = rr.get(key)
-                if bench is None:
-                    if isinstance(v, (int, float)) and float(v) > 0:
-                        bench = float(v)
-                    elif f > 0:
-                        bench = (f * (1.0 + float(rt))) if rt is not None else f
-                    out.append(None if bench is None else round(bench, 2))
+        def _bench_units_series(idx_name: str) -> list[float | None]:
+            out: list[float | None] = []
+            bench_val: float | None = None
+            prev_d_str = ""
+            for idx_i, gd in enumerate(grid_dates):
+                ds = str(gd)[:10]
+                lvl = _tri_val(idx_name, ds)
+                if idx_i == 0:
+                    init_fl = _interval_flow("", ds)
+                    if init_fl > 0 and lvl:
+                        bench_val = init_fl
+                        out.append(round(bench_val, 2))
+                    else:
+                        out.append(None)
+                    prev_d_str = ds
                     continue
-                bench = (bench + f) * (1.0 + float(rt)) if rt is not None else bench + f
-                out.append(round(bench, 2))
+
+                prev_lvl = _tri_val(idx_name, prev_d_str)
+                step_fl = _interval_flow(prev_d_str, ds)
+                if bench_val is not None and prev_lvl and lvl and prev_lvl > 0:
+                    bench_val = (bench_val + step_fl) * (lvl / prev_lvl)
+                    if bench_val < 0:
+                        bench_val = 0.0
+                    out.append(round(bench_val, 2))
+                elif bench_val is None and lvl and lvl > 0:
+                    cum_fl = _interval_flow("", ds)
+                    if cum_fl > 0:
+                        bench_val = cum_fl
+                        out.append(round(bench_val, 2))
+                    else:
+                        out.append(None)
+                else:
+                    out.append(None)
+                prev_d_str = ds
             return out
 
-        b50 = _bench_series("nifty50_tri_return")
-        b500 = _bench_series("nifty500_tri_return")
-        has50 = any(v is not None for v in b50)
-        has500 = any(v is not None for v in b500)
-        scale_mode = st.radio(
-            "Chart scale",
-            ["INR Value", "Indexed % Growth"],
-            horizontal=True,
-            key="bench_chart_scale",
-        )
-
-        def _index_series(vals):
-            base = next((float(v) for v in (vals or []) if isinstance(v, (int, float)) and float(v) > 0), None)
-            if not base:
-                return vals
-            return [
-                round((float(v) / base - 1.0) * 100.0, 2) if isinstance(v, (int, float)) and float(v) > 0 else None
-                for v in vals
-            ]
-
-        plot_pf = _index_series(pf_vals) if scale_mode == "Indexed % Growth" else pf_vals
-        plot_mf = _index_series(mf_vals) if scale_mode == "Indexed % Growth" else mf_vals
-        plot_eq = _index_series(eq_vals) if scale_mode == "Indexed % Growth" else eq_vals
-        plot_b50 = _index_series(b50) if scale_mode == "Indexed % Growth" else b50
-        plot_b500 = _index_series(b500) if scale_mode == "Indexed % Growth" else b500
+        b50 = _bench_units_series("NIFTY50TRI")
+        b500 = _bench_units_series("NIFTY500TRI")
+        has50 = any(v is not None and v > 0 for v in b50)
+        has500 = any(v is not None and v > 0 for v in b500)
+        plot_pf = pf_vals
+        plot_mf = mf_vals
+        plot_eq = eq_vals
+        plot_b50 = b50
+        plot_b500 = b500
         fig = go.Figure()
         main_label = "Consolidated (Equity + MF)" if (f.show_equity and f.show_mf) else "My portfolio"
         fig.add_trace(go.Scatter(
             x=xs, y=plot_pf, mode="lines+markers", name=main_label,
-            line=dict(color="#38bdf8", width=3.0), marker=dict(size=6)
+            line=dict(color="#38bdf8", width=3.0), marker=dict(size=4)
         ))
         if f.show_equity and f.show_mf:
             fig.add_trace(go.Scatter(
                 x=xs, y=plot_mf, mode="lines+markers", name="Mutual Funds",
-                line=dict(color="#a855f7", width=2.2), marker=dict(size=5)
+                line=dict(color="#a855f7", width=2.2), marker=dict(size=4)
             ))
             fig.add_trace(go.Scatter(
                 x=xs, y=plot_eq, mode="lines+markers", name="Direct Equity",
-                line=dict(color="#eab308", width=2.2), marker=dict(size=5)
+                line=dict(color="#eab308", width=2.2), marker=dict(size=4)
             ))
         if has500:
             fig.add_trace(go.Scatter(
                 x=xs, y=b500, mode="lines+markers", name="Nifty 500 TRI (same cashflows)",
-                line=dict(color="#f97316", width=2.0), marker=dict(size=4)
+                line=dict(color="#f97316", width=2.0), marker=dict(size=3)
             ))
         if has50:
             fig.add_trace(go.Scatter(
                 x=xs, y=b50, mode="lines+markers", name="Nifty 50 TRI (same cashflows)",
-                line=dict(color="#22c55e", width=2.0, dash="dash"), marker=dict(size=4)
+                line=dict(color="#22c55e", width=2.0, dash="dash"), marker=dict(size=3)
             ))
         fig.update_layout(hovermode="x unified")
         fig.update_layout(title="Portfolio value vs benchmarks (same cashflows invested)",
-                          yaxis={"title": "Return (%)" if scale_mode == "Indexed % Growth" else "Value (INR)"},
+                          yaxis={"title": "Value (INR)"},
                           height=400, legend={"orientation": "h"},
                           margin={"t": 50, "b": 40, "l": 55, "r": 20},
                           plot_bgcolor="rgba(0,0,0,0)")

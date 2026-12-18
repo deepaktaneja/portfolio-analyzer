@@ -76,13 +76,14 @@ def test_hard_stop_guard():
     assert r["signal_type"]==s4.HARD_STOP_LOSS
     assert r["warning_level"] is False and r["sip_multiplier"]==0.0
 
-def test_overalloc_aer():
+def test_elevated_aer_below_trim_trigger_keeps_sip_active():
     st=_stock("OA",series=[100.0]*260,invested=100000.0,avg=100.0,mv=140000.0,xirr=0.20)
     tot=s4.PortfolioTotals(total_invested_cost=1e6,total_market_value=1e6)
     r=s4.evaluate_signals([st],tot,0.12,as_of_date=date(2026,1,1))[0]
-    assert r["aer"]>=1.35 and r["sip_multiplier"]==0.0 and r["warning_level"] is False
+    assert r["aer"]>=1.35 and r["sip_multiplier"]==1.0 and r["warning_level"] is False
+    assert r["over_allocated"] is False
     a=s4.compute_monthly_sip_allocation([r],300000.0)
-    assert a["rows"][0]["recommended_sip_rupees"]==0.0
+    assert a["rows"][0]["recommended_sip_rupees"]>0.0
 
 def test_gtt_floor_switch():
     tot=s4.PortfolioTotals(total_invested_cost=1e6,total_market_value=1e6)
@@ -102,21 +103,21 @@ def test_trim_boundary():
 
 def test_sip_no_cap_and_carry():
     rows=[{"security_id":"A","sip_multiplier":1.0,"cmp":100.0}]
-    res=s4.compute_monthly_sip_allocation(rows,303500.0)
-    assert res["deployable_budget"]==300000.0 and abs(res["carry_forward_cash"]-3500.0)<1e-6
-    assert res["rows"][0]["recommended_sip_rupees"]==300000.0 and res["parked_cash"]==0.0
+    res=s4.compute_monthly_sip_allocation(rows,308500.0)
+    assert res["deployable_budget"]==305000.0 and abs(res["carry_forward_cash"]-3500.0)<1e-6
+    assert res["rows"][0]["recommended_sip_rupees"]==305000.0 and res["parked_cash"]==0.0
 
 
 # ===== G3 SIP 5000 rounding + 25000 cap + park =====
 def test_sip_cap_and_park():
     rows=[{"security_id":"A","sip_multiplier":2.5,"cmp":100.0},{"security_id":"B","sip_multiplier":1.0,"cmp":50.0},{"security_id":"C","sip_multiplier":1.0,"cmp":200.0}]
-    res=s4.compute_monthly_sip_allocation(rows,300000.0,max_single_stock_sip=35000.0)
+    res=s4.compute_monthly_sip_allocation(rows,300000.0,max_single_stock_sip=65000.0)
     tot=0.0
     for r in res["rows"]:
         s=r["recommended_sip_rupees"]
-        assert s%5000==0 and s<=35000.0
+        assert s%5000==0 and s<=65000.0
         tot+=s
-    assert res["parked_cash"]==300000.0-tot and res["parked_cash"]==195000.0
+    assert res["parked_cash"]==300000.0-tot and res["parked_cash"]==105000.0
 
 def test_weight_sums():
     st=[_stock("A",series=[100.0]*260,invested=100000.0,avg=100.0,mv=150000.0),_stock("B",series=[100.0]*260,invested=100000.0,avg=100.0,mv=50000.0)]

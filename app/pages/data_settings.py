@@ -7,6 +7,7 @@ Consolidates the former Data Management, Market Data and MF Reconciliation tabs.
 from __future__ import annotations
 
 import os
+import sys
 
 import pandas as pd
 import streamlit as st
@@ -399,30 +400,18 @@ def _render_market_data(ctx: AppContext) -> None:
 
 def _render_mf_data(ctx: AppContext) -> None:
     with st.expander("Mutual Fund Data Import & NAV Sync", expanded=False):
-        st.caption("Import MF Central statements and AMFI/AMC holdings disclosures; sync NAVs from AMFI.")
+        active_person = ctx.filters.person_name or "All people"
+        st.caption(
+            "Import MF Central statements and AMFI/AMC holdings disclosures; sync NAVs from AMFI. "
+            f"Active profile: {active_person}."
+        )
         from pathlib import Path
 
         mf_dir = Path("data/mf")
         mf_dir.mkdir(parents=True, exist_ok=True)
 
-        # Person tagging: route uploads to data/mf/<slug> when a person is chosen
-        # so the sidebar Person filter (get_mf_context) loads the right folder.
-        _people: list[str] = []
-        try:
-            from app.context import _xirr_db
-            from src.people import PersonStore
-
-            _people = [str(p["name"]) for p in PersonStore(_xirr_db()).list_people(active_only=True)]
-        except Exception:  # noqa: BLE001
-            _people = []
-        _opts = ["All people"] + _people
-        _cur_person = getattr(ctx.filters, "person_name", None)
-        _def_idx = _opts.index(_cur_person) if _cur_person in _opts else 0
-        _upload_person = st.selectbox(
-            "Tag uploads to person", _opts, index=_def_idx, key="mf_upload_person",
-            help="Choose a person to store MF statements under data/mf/<person>. "
-                 "Use the sidebar Person filter to view that person's portfolio.",
-        )
+        _upload_person = active_person
+        st.caption("Uploads use the active sidebar profile; change the Person filter before importing for someone else.")
         if _upload_person != "All people":
             target_dir = mf_dir / _person_slug(_upload_person)
         else:
@@ -891,6 +880,7 @@ def render(ctx: AppContext) -> None:
     _render_market_data(ctx)
     st.divider()
     _render_mf_data(ctx)
+    _render_hybrid_baf_disclosure_uploader()
     _render_mf_reconciliation()
     _render_decision_settings()
     _render_rebalancing_settings()
@@ -910,6 +900,8 @@ def _clear_data_caches() -> None:
         st.session_state.pop(k, None)
     for k in list(st.session_state.keys()):
         if str(k).startswith("mf_context"):
+            st.session_state.pop(k, None)
+        elif isinstance(k, tuple) and k and k[0] == "s4c_rows":
             st.session_state.pop(k, None)
 
 
@@ -1077,12 +1069,22 @@ def _render_people(ctx: AppContext) -> None:
         )
         if date_range:
             receipt += " | Trade dates: " + date_range
+        unresolved = s.get("unresolved_tickers") or []
+        if unresolved:
+            receipt += " | ISIN unresolved: " + ", ".join(unresolved)
         if all_ok:
             st.success(receipt, icon="✅")
         elif total_imported > 0:
             st.info(receipt, icon="ℹ️")
         else:
             st.warning(receipt, icon="⚠️")
+        if unresolved:
+            st.warning(
+                "ISIN could not be resolved for: "
+                + ", ".join(unresolved)
+                + " — those rows were imported with isin=None and will not be "
+                  "matched to market prices until mapped manually."
+            )
         # --- Existing detail sections ---
         duplicates = s.get("duplicates") or []
         if duplicates:
@@ -1117,6 +1119,16 @@ def _render_people(ctx: AppContext) -> None:
             st.warning("No files selected for upload.")
             return
         n = len(uploads)
+        # Unresolved tickers surfaced by the parser (e.g. order-book ISIN
+        # resolution). Cleared at the start of every import session.
+        _unresolved_all: list[str] = []
+        _parser_mod = None
+        try:
+            _parser_mod = sys.modules.get(getattr(parser, "__module__", "") or "")
+        except Exception:  # noqa: BLE001
+            _parser_mod = None
+        if _parser_mod is not None:
+            getattr(_parser_mod, "LAST_UNRESOLVED_TICKERS", []).clear()
         progress = st.progress(0.0, text="Starting " + source_kind + " import…")
         reports, parsed = [], []
         for i, uf in enumerate(uploads):
@@ -1132,6 +1144,12 @@ def _render_people(ctx: AppContext) -> None:
                 rep["Status"] = "❌ Error"
                 rep["Note"] = str(e)
                 continue
+            if _parser_mod is not None:
+                _unresolved_all.extend(
+                    t
+                    for t in getattr(_parser_mod, "LAST_UNRESOLVED_TICKERS", []) or []
+                    if t not in _unresolved_all
+                )
             if not all_rows:
                 rep["Status"] = "⏭️ Skipped"
                 rep["Note"] = "No transactions found (scanned/unsupported statement)"
@@ -1205,6 +1223,7 @@ def _render_people(ctx: AppContext) -> None:
             "companies": len(companies),
             "filter_note": filter_note,
             "files": reports,
+            "unresolved_tickers": _unresolved_all,
         }
         st.rerun()
 
@@ -1354,3 +1373,34 @@ def _render_people(ctx: AppContext) -> None:
 
     st.caption("MF statements are uploaded once in the Mutual Fund Data Import section "
                "(Data & Settings → Mutual Fund Data Import & NAV Sync).")
+
+
+def _render_hybrid_baf_disclosure_uploader() -> None:
+    """Allow uploading monthly portfolio disclosures for Aggressive Hybrid & Balanced Advantage funds."""
+    from pathlib import Path
+    from src.mf import lookthrough as lt
+
+    with st.expander("Monthly Disclosures · Aggressive Hybrid & Balanced Advantage Funds", expanded=False):
+        st.caption(
+            "Upload monthly portfolio disclosure files (.xlsx, .xls, .csv) for Aggressive Hybrid or "
+            "Balanced Advantage funds. Other funds continue using their standard look-through or "
+            "default category allocation."
+        )
+        uploaded_files = st.file_uploader(
+            "Upload monthly disclosure sheets",
+            type=["xlsx", "xls", "csv"],
+            accept_multiple_files=True,
+            key="hybrid_baf_monthly_disclosure_uploader",
+        )
+        if uploaded_files and st.button("Import Uploaded Disclosures", key="import_hybrid_baf_disclosures_btn"):
+            target_dir = Path("data/disclosures")
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for uf in uploaded_files:
+                (target_dir / uf.name).write_bytes(uf.getbuffer())
+            summary = lt.import_monthly_disclosures_from_dir(target_dir)
+            st.cache_data.clear()
+            st.cache_resource.clear()
+            st.success(
+                f"Imported {len(uploaded_files)} file(s): updated {summary.get('schemes', 0)} "
+                f"hybrid/BAF scheme(s) ({summary.get('rows', 0)} holding row(s))."
+            )

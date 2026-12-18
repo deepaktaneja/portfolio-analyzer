@@ -476,6 +476,8 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
         u = (s or "").upper()
         if " - " in u:
             u = u.split(" - ", 1)[1]
+        u = re.sub(r"\(.*?\)", " ", u)
+        u = re.sub(r"[^A-Z0-9]+", " ", u)
         u = re.sub(r"\b(DIRECT|DIR|REGULAR|REG|PLAN|PL|GROWTH|GR|OPTION|FUND|MUTUAL)\b", " ", u)
         return re.sub(r"[^A-Z0-9]", "", u)[:24]
 
@@ -535,6 +537,16 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
 
         if valuation:
             vh = valuation.get(code)
+            if vh is None and len(code) > 2 and code.startswith("H"):
+                vh = valuation.get(code[1:])
+            if vh is None and r_name_key:
+                for v in valuation.values():
+                    if not isinstance(v, dict):
+                        continue
+                    v_name_key = _scheme_key_norm(str(v.get("scheme_name") or ""))
+                    if v_name_key and v_name_key == r_name_key:
+                        vh = v
+                        break
             if vh is None:
                 # Only zero out an absent scheme if its specific folio (or its exact AMC
                 # present in `valuation`, e.g., HDFC) is covered by the loaded valuation snapshot.
@@ -613,7 +625,8 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
             return "Hybrid", "keyword"
         return b, src
 
-    from app.pages.portfolio import _MF_DIV, _MF_IN, _MF_OUT, _blended_xirr
+    from app.pages.portfolio import _MF_DIV, _MF_IN, _MF_OUT
+    from src.mf.personal_performance import compute_mf_xirr
     in_sides = _MF_IN | {"SWITCH_IN", "STP_IN", "MERGER_IN"}
     out_sides = _MF_OUT | _MF_DIV | {"SWITCH_OUT", "STP_OUT", "MERGER_OUT"}
 
@@ -624,32 +637,27 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
         tname = str(t.get("scheme_name") or tcode).strip()
         if not tcode and not tname:
             continue
-        d = str(t.get("trade_date") or "")[:10]
         side = re.sub(r"[\s\-]+", "_", str(t.get("side") or "").strip().upper())
         amt = abs(float(t.get("amount") or 0))
         key = (tcode or tname).upper()
         rec = tx_stats_by_code.setdefault(
             key,
-            {"in": 0.0, "out": 0.0, "flows": [], "name": tname, "cat": t.get("category"), "code": tcode or tname},
+            {"in": 0.0, "out": 0.0, "transactions": [], "name": tname, "cat": t.get("category"), "code": tcode or tname},
         )
         stem_k = _nil_stem(_clean_nil_name(tname))
-        srec = tx_stats_by_stem.setdefault(stem_k, {"in": 0.0, "out": 0.0, "flows": []}) if stem_k else None
+        srec = tx_stats_by_stem.setdefault(stem_k, {"in": 0.0, "out": 0.0, "transactions": []}) if stem_k else None
         if side in in_sides or any(k in side for k in ("PURCHASE", "SIP", "SWITCH_IN", "STP_IN", "MERGER_IN", "BUY", "ALLOT", "SUBS")):
             rec["in"] += amt
+            rec["transactions"].append(t)
             if srec is not None:
                 srec["in"] += amt
-            if d and amt > 0:
-                rec["flows"].append((d, -amt))
-                if srec is not None:
-                    srec["flows"].append((d, -amt))
+                srec["transactions"].append(t)
         elif side in out_sides or any(k in side for k in ("REDEMP", "SWITCH_OUT", "STP_OUT", "MERGER_OUT", "SWP", "SELL", "WITHDRAW", "DIVIDEND", "IDCW", "PAYOUT")):
             rec["out"] += amt
+            rec["transactions"].append(t)
             if srec is not None:
                 srec["out"] += amt
-            if d and amt > 0:
-                rec["flows"].append((d, amt))
-                if srec is not None:
-                    srec["flows"].append((d, amt))
+                srec["transactions"].append(t)
 
     active_rows = [r for r in rows if float(r.get("units") or 0) > 0.01]
     active_codes = {str(r.get("scheme_code") or "").strip().upper() for r in active_rows}
@@ -675,7 +683,7 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
         srec = tx_stats_by_stem.get(stem) if stem in tx_stats_by_stem else st_rec
         in_amt = float(srec["in"]) if srec else 0.0
         out_amt = float(srec["out"]) if srec else 0.0
-        flows = list(srec["flows"]) if srec else []
+        transactions = list(srec["transactions"]) if srec else []
         g_rec = gains_by_code.get(code) or gains_by_code.get(ucode) or {}
         if in_amt == 0.0 and g_rec.get("realized_gain") is not None:
             out_amt = float(g_rec.get("realized_gain") or 0)
@@ -688,7 +696,7 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
             "bucket_source": tbsrc,
             "in": in_amt,
             "out": out_amt,
-            "flows": flows,
+            "transactions": transactions,
         }
 
     exited_rows: list[dict] = []
@@ -696,11 +704,17 @@ def _scheme_rows(ctx: AppContext) -> tuple[list[dict], dict, dict, float, float,
         in_amt = round(grp["in"], 2)
         out_amt = round(grp["out"], 2)
         realized = round(out_amt - in_amt, 2)
-        rxirr_pct = None
-        if len(grp["flows"]) >= 2 and in_amt > 0 and out_amt > 0:
-            res = _blended_xirr([], grp["flows"])
-            if res is not None:
-                rxirr_pct = annualize_pct(res)
+        realized_xirr = compute_mf_xirr(
+            grp["transactions"],
+            {},
+            person_id=None,
+            include_closed=True,
+            as_of_date=date.today(),
+            include_switches=True,
+            include_charges=False,
+            total_value_override=0.0,
+        )
+        rxirr_pct = realized_xirr.get("xirr_pct")
         exited_rows.append({
             "scheme_code": grp["scheme_code"],
             "scheme_name": grp["scheme_name"],
@@ -1035,8 +1049,17 @@ def _compute_lookthrough(ctx: AppContext) -> dict | None:
     codes = [r.get("scheme_code") for r in rows if r.get("scheme_code")]
     if not codes:
         return None
+    scheme_names = {
+        r.get("scheme_code"): (r.get("scheme_name") or "")
+        for r in rows
+        if r.get("scheme_code")
+    }
     try:
-        data = lt.fetch_scheme_allocations(codes)
+        lt.import_monthly_disclosures_from_dir("data/disclosures")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        data = lt.fetch_scheme_allocations(codes, scheme_names=scheme_names)
     except Exception:  # noqa: BLE001
         data = {code: None for code in codes}
     funds: list[dict] = []
@@ -1160,35 +1183,27 @@ def _render_data_health_expander(ctx: AppContext, lt: dict | None) -> None:
             st.caption(f"No live holdings data for: {', '.join(lt['missing'])}")
 
 
-def _portfolio_xirr(mf_txs: list[dict] | None, total_mv: float) -> float | None:
-    """Portfolio money-weighted XIRR from all MF transactions plus the
-    current total market value as a terminal inflow.
+def _portfolio_xirr(
+    mf_txs: list[dict] | None,
+    total_mv: float,
+    *,
+    person_id: int | None = None,
+    as_of_date=None,
+    include_closed: bool = True,
+) -> float | None:
+    """Compatibility wrapper using the shared pooled MF XIRR engine."""
+    from src.mf.personal_performance import compute_mf_xirr
 
-    Returns the XIRR as a percent (annualized), or None.
-    """
-    from app.pages.portfolio import _MF_DIV, _MF_IN, _MF_OUT, _blended_xirr
-    from src.xirr import annualize_pct
-
-    flows: list[tuple[str, float]] = []
-    for t in mf_txs or []:
-        d = str(t.get("trade_date") or "")[:10]
-        if not d:
-            continue
-        side = str(t.get("side") or "").upper()
-        try:
-            amt = abs(float(t.get("amount") or 0))
-        except (TypeError, ValueError):
-            continue
-        if side in (_MF_IN | {"SWITCH_IN", "STP_IN", "MERGER_IN"}):
-            flows.append((d, -amt))
-        elif side in (_MF_OUT | _MF_DIV | {"SWITCH_OUT", "STP_OUT", "MERGER_OUT"}):
-            flows.append((d, amt))
-    if total_mv > 0 and flows:
-        flows.append((date.today().isoformat(), total_mv))
-    res = _blended_xirr([], flows)
-    if res is None:
-        return None
-    return annualize_pct(res)
+    return compute_mf_xirr(
+        mf_txs,
+        {},
+        person_id=person_id,
+        include_closed=include_closed,
+        as_of_date=as_of_date or date.today(),
+        include_switches=True,
+        include_charges=False,
+        total_value_override=total_mv,
+    ).get("xirr_pct")
 
 
 def _group_xirrs(rows: list[dict] | None,
@@ -1229,10 +1244,21 @@ def _render_kpi_strip(ctx: AppContext, rows: list[dict], total_cost: float,
                       mf_txs: list[dict] | None = None,
                       as_of_date: date | None = None) -> None:
     """Section A: net-new active-portfolio KPIs (no duplication with top header)."""
+    from app.mf_ui import mf_xirr_scope_caption
+    from src.mf.personal_performance import compute_mf_xirr
+
     eq_xirr, de_xirr = _group_xirrs(rows, lt)
-    active_codes = {str(r.get("scheme_code")) for r in (rows or []) if float(r.get("units") or 0) > 0.01}
-    active_txs = [t for t in (mf_txs or []) if str(t.get("scheme_code")) in active_codes]
-    active_xirr = _portfolio_xirr(active_txs, total_mv) if active_txs else xirr
+    active_result = compute_mf_xirr(
+        mf_txs,
+        {},
+        person_id=ctx.filters.person_id,
+        include_closed=False,
+        as_of_date=as_of_date or ctx.filters.end_date or date.today(),
+        include_switches=True,
+        include_charges=False,
+        total_value_override=total_mv,
+    )
+    active_xirr = active_result.get("xirr_pct")
     ltcg_free_total = 0.0
     if mf_txs is not None and as_of_date is not None:
         for r in (rows or []):
@@ -1246,7 +1272,9 @@ def _render_kpi_strip(ctx: AppContext, rows: list[dict], total_cost: float,
     c1, c2, c3, c4 = st.columns([1, 1, 1, 1])
     with c1:
         st.metric("Active Holdings XIRR", _format_pct(active_xirr) if active_xirr is not None else "N/A")
-        st.caption("Open-lot active schemes only (excludes 52 exited funds)")
+        st.caption(mf_xirr_scope_caption(
+            ctx.filters.person_name, False, active_result.get("nav_as_of_date")
+        ))
     with c2:
         st.metric("Equity / Debt XIRR",
                   f"{_format_pct(eq_xirr) if eq_xirr is not None else '—'} / {_format_pct(de_xirr) if de_xirr is not None else '—'}")
@@ -1292,12 +1320,11 @@ def _fund_allocation(f: dict) -> dict | None:
     if isinstance(alloc, dict) and alloc:
         return alloc
     if (f.get("equity_pct") is None and f.get("debt_pct") is None
-            and f.get("cash_other_pct") is None):
+           ):
         return None
     return {
         "equity_pct": f.get("equity_pct") or 0.0,
         "debt_pct": f.get("debt_pct") or 0.0,
-        "cash_other_pct": f.get("cash_other_pct") or 0.0,
         "market_cap": {
             "Large Cap": f.get("large_cap_pct") or 0.0,
             "Mid Cap": f.get("mid_cap_pct") or 0.0,
@@ -1317,7 +1344,6 @@ def _lookthrough_alloc_from_total(total: dict | None) -> dict | None:
     return {
         "equity_pct": total.get("equity_pct") or 0.0,
         "debt_pct": total.get("debt_pct") or 0.0,
-        "cash_other_pct": total.get("cash_other_pct") or 0.0,
         "market_cap": {
             "Large Cap": total.get("large_cap_pct") or 0.0,
             "Mid Cap": total.get("mid_cap_pct") or 0.0,
@@ -1505,6 +1531,67 @@ def _render_allocation_charts(ctx: AppContext, lt: dict | None,
                 )
             else:
                 st.caption("No market value data.")
+    if lt is not None:
+        from src.mf import lookthrough as lt_mod
+
+        name_by_code = {
+            str(r.get("scheme_code") or ""): str(r.get("scheme_name") or "")
+            for r in (rows or [])
+            if r.get("scheme_code")
+        }
+        cat_by_code = {
+            str(r.get("scheme_code") or ""): str(r.get("bucket") or r.get("category") or "")
+            for r in (rows or [])
+            if r.get("scheme_code")
+        }
+        fallback_funds: list[str] = []
+        seen_codes: set[str] = set()
+        for f in (lt.get("funds") or []):
+            scode = str(f.get("scheme_code") or "").strip()
+            if not scode or scode in seen_codes:
+                continue
+            seen_codes.add(scode)
+            sname = str(f.get("scheme_name") or name_by_code.get(scode) or scode)
+            scat = str(f.get("category") or cat_by_code.get(scode) or "")
+            if not lt_mod.is_target_hybrid_or_baf(sname, scat):
+                continue
+            src_val = str(f.get("source") or f.get("allocation_source") or "").lower()
+            if not src_val or any(tok in src_val for tok in ("category", "estimate", "default")):
+                fallback_funds.append(f"{sname} ({scode})")
+        if fallback_funds:
+            st.caption(
+                "Note: Monthly portfolio disclosure not found for "
+                + ", ".join(fallback_funds)
+                + " — using default category Equity/Debt allocation."
+            )
+        from datetime import date as _dt_date
+
+        stale_funds: list[str] = []
+        seen_stale: set[str] = set()
+        today_d = _dt_date.today()
+        for f in (lt.get("funds") or []):
+            scode = str(f.get("scheme_code") or "").strip()
+            if not scode or scode in seen_stale:
+                continue
+            seen_stale.add(scode)
+            sname = str(f.get("scheme_name") or name_by_code.get(scode) or scode)
+            scat = str(f.get("category") or cat_by_code.get(scode) or "")
+            if not lt_mod.is_target_hybrid_or_baf(sname, scat):
+                continue
+            raw_dt = str(f.get("as_of_date") or f.get("disclosure_date") or "").strip()[:10]
+            if raw_dt:
+                try:
+                    parsed_d = _dt_date.fromisoformat(raw_dt)
+                    if (today_d - parsed_d).days > 30:
+                        stale_funds.append(f"{sname} ({scode}, as of {raw_dt})")
+                except ValueError:
+                    pass
+        if stale_funds:
+            st.caption(
+                "Note: Monthly portfolio disclosure is older than a month for "
+                + ", ".join(stale_funds)
+                + " — upload a newer file in Data & Settings."
+            )
     s2c1, s2c2 = st.columns([0.5, 0.5])
     with st.container():
         with s2c1:
@@ -1562,9 +1649,15 @@ def _render_section1_allocation(ctx: AppContext) -> None:
             "Import MF statements (and NAVs) in Data & Settings to view this section."
         )
     else:
-        xirr_pct = _portfolio_xirr(mf_txs, total_mv) if mf_txs is not None else None
         _as_of = ctx.filters.end_date if getattr(ctx.filters, "end_date", None) \
             else date.today()
+        xirr_pct = _portfolio_xirr(
+            mf_txs,
+            total_mv,
+            person_id=ctx.filters.person_id,
+            as_of_date=_as_of,
+            include_closed=True,
+        ) if mf_txs is not None else None
         # Section A: net-new active-portfolio KPIs.
         _render_kpi_strip(ctx, rows, total_cost, total_mv, lt, xirr_pct,
                           mf_txs=mf_txs, as_of_date=_as_of)
@@ -1660,7 +1753,7 @@ def _actual_lookthrough_exposure(
             "Small Cap": float(mc.get("Small Cap") or 0.0),
             "International": float(mc.get("International") or 0.0),
             "Debt & Arbitrage": float(tot_alloc.get("debt_pct") or 0.0)
-            + float(tot_alloc.get("cash_other_pct") or 0.0),
+           ,
         }
         s = sum(raw_vals.values())
         if s > 0:
@@ -1691,7 +1784,7 @@ def _actual_lookthrough_exposure(
             mid = float(mc.get("Mid Cap") or 0.0)
             sc = float(mc.get("Small Cap") or 0.0)
             intl = float(mc.get("International") or 0.0)
-            da = float(alloc.get("debt_pct") or 0.0) + float(alloc.get("cash_other_pct") or 0.0)
+            da = float(alloc.get("debt_pct") or 0.0)
             tot_a = lc + mid + sc + intl + da
             if tot_a > 0:
                 exp_mv["Large Cap"] += mv * (lc / tot_a)
@@ -2974,7 +3067,7 @@ def _render_section4_tax_plan(ctx: AppContext) -> None:
                    "(based on FY 2026-27 rules and lot-level holding periods).")
 
 
-def _legacy_summary_values(ctx: AppContext) -> dict:
+def _legacy_summary_values(ctx: AppContext, include_closed: bool = True) -> dict:
     """Canonical MF Value / Invested / Gain / MF XIRR for the top banner."""
     from app.pages.portfolio import _mf_scope
 
@@ -2983,61 +3076,19 @@ def _legacy_summary_values(ctx: AppContext) -> dict:
         return {"mf_val": 0.0, "mf_inv": 0.0, "gain": 0.0, "xirr": None,
                 "has_data": False}
     _rows, _nav2, _gains, total_cost, total_mv, _txs = _scheme_rows(ctx)
-    _active_rows = [
-        r for r in (_rows or [])
-        if float(r.get("units") or 0) > 0.01 and float(r.get("market_value") or 0) > 0
-    ]
-    _active_codes = {str(r.get("scheme_code") or "") for r in _active_rows}
-    _tx_pool = _txs or mf_txs or []
-    _active_txs = [
-        t for t in _tx_pool
-        if str(t.get("scheme_code") or "") in _active_codes
-    ] or list(_tx_pool)
-
-    xirr_pct = None
-    if _active_rows and _active_txs:
-        try:
-            _isin_map = {
-                str(r.get("scheme_code") or ""): str(r.get("isin") or "")
-                for r in _active_rows if r.get("isin")
-            }
-            _raw_map = _load_nav_series_map(list(_active_codes), _isin_map)
-            _series_by = {
-                c: pp_perf.normalise_nav_series(s)
-                for c, s in _raw_map.items()
-            }
-            _perf = pp_perf.personal_performance_summary(
-                _active_rows, _active_txs, _series_by, date.today()
-            )
-            _tot_si = (_perf.get("total") or {}).get("since_inception_xirr")
-            if _tot_si is not None:
-                xirr_pct = round(float(_tot_si) * 100.0, 2)
-        except Exception:
-            xirr_pct = None
-
-    # Fallback to market-value-weighted XIRR across active schemes if summary XIRR is None
-    if xirr_pct is None and _active_rows:
-        _w_sum = 0.0
-        _wv_sum = 0.0
-        for r in _active_rows:
-            _rx = r.get("xirr_pct")
-            _mv = float(r.get("market_value") or 0.0)
-            if _rx is not None and _mv > 0:
-                _wv_sum += float(_rx) * _mv
-                _w_sum += _mv
-        if _w_sum > 0:
-            xirr_pct = round(_wv_sum / _w_sum, 2)
-
-    if xirr_pct is None:
-        xirr_pct = _portfolio_xirr(_active_txs, total_mv) if _active_txs else None
-
-    return {
-        "mf_val": float(total_mv),
-        "mf_inv": float(total_cost),
-        "gain": float(total_mv) - float(total_cost),
-        "xirr": xirr_pct,
-        "has_data": True,
-    }
+    return pp_perf.compute_canonical_mf_summary(
+        rows=_rows,
+        mf_txs=(_txs or mf_txs or []),
+        nav_series_loader=_load_nav_series_map,
+        fallback_portfolio_xirr=_portfolio_xirr,
+        as_of_date=getattr(ctx.filters, "end_date", None) or date.today(),
+        total_cost_override=total_cost,
+        total_mv_override=total_mv,
+        person_id=getattr(ctx.filters, "person_id", None),
+        include_closed=include_closed,
+        include_switches=True,
+        include_charges=False,
+    )
 
 
 def _render_legacy_summary(ctx: AppContext) -> None:
@@ -3059,24 +3110,6 @@ def _render_legacy_summary(ctx: AppContext) -> None:
     if not mf.get("has_mf_data"):
         st.info("Import MF statements + NAVs in Data & Settings to view MF analytics.")
         return
-    try:
-        from app.context import _xirr_db
-        from src.people import PersonStore
-
-        people = PersonStore(_xirr_db()).list_people()
-        person_options = ["All people"] + [str(p["name"]) for p in people]
-    except Exception:  # noqa: BLE001
-        person_options = ["All people"]
-    current_person = st.session_state.get("filter_person", None)
-    if current_person is None:
-        current_person = getattr(ctx.filters, "person_name", None) or "All people"
-    if current_person not in person_options:
-        current_person = "All people"
-    st.selectbox(
-        "Person", person_options,
-        index=person_options.index(current_person),
-        key="mf3_person",
-    )
     opts = _year_options(ctx.txs, mf_txs, f)
     if st.session_state.get("mf3_period") not in opts:
         st.session_state["mf3_period"] = "Since inception"
@@ -3093,8 +3126,10 @@ def _render_legacy_summary(ctx: AppContext) -> None:
     c2.metric("Invested", f"₹{inv / 1e7:.2f} Cr", f"Total Cost: {inr(inv)}")
     c3.metric("Gain", f"{gain / 1e7:+.2f} Cr", f"{inr(gain)} ({gain_pct:+.1f}%)")
     c4.metric("MF XIRR", f"{float(vals['xirr']):.2f}%" if vals["xirr"] is not None else "N/A")
-    st.caption("Canonical FIFO open-lot valuation + pooled money-weighted XIRR "
-               "(same as Section 1 / Section 2), scoped to the selected Person.")
+    from app.mf_ui import mf_xirr_scope_caption
+    st.caption(mf_xirr_scope_caption(
+        ctx.filters.person_name, True, vals.get("nav_as_of_date")
+    ))
 
 
 def _mf_documentation_path() -> Path:
@@ -3449,19 +3484,27 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
             if sch is None:
                 continue
             w = (float(r.get("market_value") or 0) / total_mv * 100.0) if total_mv > 0 else 0.0
+            eff_since_xirr = (
+                sch["since_inception_xirr"]
+                if sch["since_inception_xirr"] is not None
+                else r.get("xirr_pct")
+            )
             row = {
                 "Scheme": r.get("scheme_name") or code,
                 "Bucket": r.get("bucket") or "—",
                 "Weight %": f"{w:.2f}%",
-                "Since Inception XIRR": _fmt_opt_pct(
-                    sch["since_inception_xirr"] if sch["since_inception_xirr"] is not None else r.get("xirr_pct")
-                ),
+                "Since Inception XIRR": _fmt_opt_pct(eff_since_xirr),
             }
             str_code = str(code)
             bench = benchmark_by_scheme.get(str_code) or []
             sch_txs = tx_by.get(str_code, [])
-            bm_xirr, alpha = pp_perf.personal_benchmark_xirr_for_scheme(
+            bm_xirr, _raw_alpha = pp_perf.personal_benchmark_xirr_for_scheme(
                 sch_txs, series_by.get(str_code, []), bench, _as_of)
+            alpha = (
+                round(float(eff_since_xirr) - float(bm_xirr), 2)
+                if (eff_since_xirr is not None and bm_xirr is not None and sch["since_inception_xirr"] is not None)
+                else None
+            )
             row["Benchmark XIRR"] = _fmt_opt_pct(bm_xirr)
             row["Alpha"] = f"{alpha:+.2f}%" if alpha is not None else "—"
             for k in ("1y", "2y", "3y", "5y", "7y"):

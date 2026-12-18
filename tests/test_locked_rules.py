@@ -22,9 +22,8 @@ def test_locked_constants():
     assert s4.TRIM_TARGET_MULT == 1.40
     assert s4.SIP_PULLBACK_AER_MAX == 1.30
     assert s4.SIP_LANE1_MULT == 2.50
-    assert s4.MAX_SINGLE_STOCK_SIP == 35000.0
+    assert s4.MAX_SINGLE_STOCK_SIP == 65000.0
     assert s4.SIP_RUN_UP_DMA_DISTANCE == 0.30
-    assert s4.SIP_OVERALLOC_AER == 1.25
     assert s4.TRAILING_PEAK_MULT == 2.00
     assert s4.TRAILING_STOP_FLOOR == 0.35
 
@@ -39,11 +38,11 @@ def test_trim_threshold_and_reset():
 
 def test_harvested_redeploys_into_lane1_only():
     rows = [{"security_id": "L1", "sip_multiplier": 2.5, "cmp": 100.0}, {"security_id": "L2", "sip_multiplier": 1.0, "cmp": 100.0}]
-    res = s4.compute_monthly_sip_allocation(rows, 0.0, harvested_cash=60000.0, max_single_stock_sip=35000.0)
+    res = s4.compute_monthly_sip_allocation(rows, 0.0, harvested_cash=60000.0, max_single_stock_sip=65000.0)
     alloc = {r["security_id"]: r for r in res["rows"]}
-    assert alloc["L1"]["recommended_sip_rupees"] == 35000.0
+    assert alloc["L1"]["recommended_sip_rupees"] == 60000.0
     assert alloc["L2"]["recommended_sip_rupees"] == 0.0
-    assert res["parked_cash"] == 25000.0
+    assert res["parked_cash"] == 0.0
 
 
 def test_run_up_freeze_still_active():

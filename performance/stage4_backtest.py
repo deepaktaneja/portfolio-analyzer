@@ -48,11 +48,17 @@ from performance.stage4_signals import (
     HARD_STOP_LOSS,
     LAGGARD_EXIT,
     TRIM_AER,
+    TRIM_COOLDOWN_DAYS,
+    TRIM_LARGE_CAP_MIN_WEIGHT,
+    TRIM_LARGE_CAP_TARGET_FLOOR_WEIGHT,
+    TRIM_MID_SMALL_CAP_MIN_WEIGHT,
+    TRIM_MID_SMALL_CAP_TARGET_FLOOR_WEIGHT,
     TRIM_TARGET_MULT,
     PortfolioTotals,
     StockInput,
     compute_bottom_up_sip_allocation,
     evaluate_signals,
+    resolve_market_cap_bucket,
 )
 from src.xirr import compute_xirr
 
@@ -96,6 +102,18 @@ def backtest_cache_key(
     *,
     horizon_years: int | None = None,
     enable_quarantine_reentry: bool = False,
+    use_dma_filter: bool = True,
+    use_dma_entry_filter: bool | None = None,
+    use_dma_exit_filter: bool | None = None,
+    crash_freeze_enabled: bool = True,
+    incubation_enabled: bool = True,
+    trim_enabled: bool = True,
+    large_cap_min_trim_weight: float = TRIM_LARGE_CAP_MIN_WEIGHT,
+    large_cap_trim_target_floor_weight: float = TRIM_LARGE_CAP_TARGET_FLOOR_WEIGHT,
+    mid_small_cap_min_trim_weight: float = TRIM_MID_SMALL_CAP_MIN_WEIGHT,
+    mid_small_cap_trim_target_floor_weight: float = TRIM_MID_SMALL_CAP_TARGET_FLOOR_WEIGHT,
+    trim_cooldown_days: int = TRIM_COOLDOWN_DAYS,
+    market_cap_overrides: dict[str, str] | None = None,
 ) -> str:
     """Build a deterministic cache key from run settings."""
     effective_years = int(horizon_years if horizon_years is not None else years)
@@ -106,6 +124,18 @@ def backtest_cache_key(
             "compare_watchlist": bool(compare_watchlist),
             "include_closed": bool(include_closed),
             "enable_quarantine_reentry": bool(enable_quarantine_reentry),
+            "use_dma_filter": bool(use_dma_filter),
+            "use_dma_entry_filter": bool(use_dma_filter if use_dma_entry_filter is None else use_dma_entry_filter),
+            "use_dma_exit_filter": bool(use_dma_filter if use_dma_exit_filter is None else use_dma_exit_filter),
+            "crash_freeze_enabled": bool(crash_freeze_enabled),
+            "incubation_enabled": bool(incubation_enabled),
+            "trim_enabled": bool(trim_enabled),
+            "large_cap_min_trim_weight": float(large_cap_min_trim_weight),
+            "large_cap_trim_target_floor_weight": float(large_cap_trim_target_floor_weight),
+            "mid_small_cap_min_trim_weight": float(mid_small_cap_min_trim_weight),
+            "mid_small_cap_trim_target_floor_weight": float(mid_small_cap_trim_target_floor_weight),
+            "trim_cooldown_days": int(trim_cooldown_days),
+            "market_cap_overrides": market_cap_overrides or {},
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -158,6 +188,13 @@ def save_backtest_result(
     data_signature: str | None = None,
     saved_at: str | None = None,
     enable_quarantine_reentry: bool = False,
+    trim_enabled: bool = True,
+    large_cap_min_trim_weight: float = TRIM_LARGE_CAP_MIN_WEIGHT,
+    large_cap_trim_target_floor_weight: float = TRIM_LARGE_CAP_TARGET_FLOOR_WEIGHT,
+    mid_small_cap_min_trim_weight: float = TRIM_MID_SMALL_CAP_MIN_WEIGHT,
+    mid_small_cap_trim_target_floor_weight: float = TRIM_MID_SMALL_CAP_TARGET_FLOOR_WEIGHT,
+    trim_cooldown_days: int = TRIM_COOLDOWN_DAYS,
+    market_cap_overrides: dict[str, str] | None = None,
 ) -> Path:
     """Persist a backtest result together with lightweight run metadata."""
     directory = backtest_cache_dir(cache_dir)
@@ -168,6 +205,13 @@ def save_backtest_result(
         compare_watchlist=compare_watchlist,
         include_closed=include_closed,
         enable_quarantine_reentry=enable_quarantine_reentry,
+        trim_enabled=trim_enabled,
+        large_cap_min_trim_weight=large_cap_min_trim_weight,
+        large_cap_trim_target_floor_weight=large_cap_trim_target_floor_weight,
+        mid_small_cap_min_trim_weight=mid_small_cap_min_trim_weight,
+        mid_small_cap_trim_target_floor_weight=mid_small_cap_trim_target_floor_weight,
+        trim_cooldown_days=trim_cooldown_days,
+        market_cap_overrides=market_cap_overrides,
     )
     metadata = {
         "version": BACKTEST_CACHE_VERSION,
@@ -177,6 +221,13 @@ def save_backtest_result(
         "compare_watchlist": bool(compare_watchlist),
         "include_closed": bool(include_closed),
         "enable_quarantine_reentry": bool(enable_quarantine_reentry),
+        "trim_enabled": bool(trim_enabled),
+        "large_cap_min_trim_weight": float(large_cap_min_trim_weight),
+        "large_cap_trim_target_floor_weight": float(large_cap_trim_target_floor_weight),
+        "mid_small_cap_min_trim_weight": float(mid_small_cap_min_trim_weight),
+        "mid_small_cap_trim_target_floor_weight": float(mid_small_cap_trim_target_floor_weight),
+        "trim_cooldown_days": int(trim_cooldown_days),
+        "market_cap_overrides": market_cap_overrides or {},
         "data_signature": data_signature or compute_backtest_data_signature(),
         "saved_at": saved_at or datetime.now().astimezone().isoformat(),
     }
@@ -197,7 +248,14 @@ def load_backtest_cache(
     compare_watchlist: bool = False,
     include_closed: bool = True,
     enable_quarantine_reentry: bool = False,
+    trim_enabled: bool = True,
     data_signature: str | None = None,
+    large_cap_min_trim_weight: float = TRIM_LARGE_CAP_MIN_WEIGHT,
+    large_cap_trim_target_floor_weight: float = TRIM_LARGE_CAP_TARGET_FLOOR_WEIGHT,
+    mid_small_cap_min_trim_weight: float = TRIM_MID_SMALL_CAP_MIN_WEIGHT,
+    mid_small_cap_trim_target_floor_weight: float = TRIM_MID_SMALL_CAP_TARGET_FLOOR_WEIGHT,
+    trim_cooldown_days: int = TRIM_COOLDOWN_DAYS,
+    market_cap_overrides: dict[str, str] | None = None,
 ) -> tuple[dict | None, dict | None]:
     """Load one saved backtest result and its metadata, if present and valid."""
     directory = backtest_cache_dir(cache_dir)
@@ -207,6 +265,13 @@ def load_backtest_cache(
         compare_watchlist=compare_watchlist,
         include_closed=include_closed,
         enable_quarantine_reentry=enable_quarantine_reentry,
+        trim_enabled=trim_enabled,
+        large_cap_min_trim_weight=large_cap_min_trim_weight,
+        large_cap_trim_target_floor_weight=large_cap_trim_target_floor_weight,
+        mid_small_cap_min_trim_weight=mid_small_cap_min_trim_weight,
+        mid_small_cap_trim_target_floor_weight=mid_small_cap_trim_target_floor_weight,
+        trim_cooldown_days=trim_cooldown_days,
+        market_cap_overrides=market_cap_overrides,
     )
     path = directory / f"backtest_{key}.json"
     if not path.is_file():
@@ -237,6 +302,13 @@ def load_backtest_result(
     include_closed: bool = True,
     data_signature: str | None = None,
     enable_quarantine_reentry: bool = False,
+    trim_enabled: bool = True,
+    large_cap_min_trim_weight: float = TRIM_LARGE_CAP_MIN_WEIGHT,
+    large_cap_trim_target_floor_weight: float = TRIM_LARGE_CAP_TARGET_FLOOR_WEIGHT,
+    mid_small_cap_min_trim_weight: float = TRIM_MID_SMALL_CAP_MIN_WEIGHT,
+    mid_small_cap_trim_target_floor_weight: float = TRIM_MID_SMALL_CAP_TARGET_FLOOR_WEIGHT,
+    trim_cooldown_days: int = TRIM_COOLDOWN_DAYS,
+    market_cap_overrides: dict[str, str] | None = None,
 ) -> dict | None:
     """Load a backtest result after validating cache schema and data freshness."""
     result, metadata = load_backtest_cache(
@@ -246,7 +318,14 @@ def load_backtest_result(
         compare_watchlist=compare_watchlist,
         include_closed=include_closed,
         enable_quarantine_reentry=enable_quarantine_reentry,
+        trim_enabled=trim_enabled,
         data_signature=data_signature,
+        large_cap_min_trim_weight=large_cap_min_trim_weight,
+        large_cap_trim_target_floor_weight=large_cap_trim_target_floor_weight,
+        mid_small_cap_min_trim_weight=mid_small_cap_min_trim_weight,
+        mid_small_cap_trim_target_floor_weight=mid_small_cap_trim_target_floor_weight,
+        trim_cooldown_days=trim_cooldown_days,
+        market_cap_overrides=market_cap_overrides,
     )
     if result is None or metadata is None:
         return None
@@ -280,9 +359,35 @@ class BacktestConfig:
     max_monthly_ceiling: float = 200000.0
     trim_aer: float = TRIM_AER
     trim_target_mult: float = TRIM_TARGET_MULT
+    min_trim_weight: float | None = None
+    trim_target_floor_weight: float | None = None
+    large_cap_min_trim_weight: float = TRIM_LARGE_CAP_MIN_WEIGHT
+    large_cap_trim_target_floor_weight: float = TRIM_LARGE_CAP_TARGET_FLOOR_WEIGHT
+    mid_small_cap_min_trim_weight: float = TRIM_MID_SMALL_CAP_MIN_WEIGHT
+    mid_small_cap_trim_target_floor_weight: float = TRIM_MID_SMALL_CAP_TARGET_FLOOR_WEIGHT
+    market_cap_overrides: dict[str, str] = field(default_factory=dict)
+    trim_cooldown_days: int = TRIM_COOLDOWN_DAYS
     market_db_path: str | None = None
     start_date: str | None = None  # optional explicit backtest start (ISO)
     enable_quarantine_reentry: bool = False  # Exit -> Quarantine -> Golden-Cross Re-Entry
+    sip_sizing_mode: str = "stage4"        # "stage4" | "equal_sip" | "pnl_tiers"
+    winner_pnl_pct: float = 15.0           # >= +15% P&L tier threshold
+    loser_cutoff_pct: float = -10.0        # < -10% P&L loser cutoff threshold
+    winner_sip_inr: float = 50000.0        # monthly SIP for winner tier
+    loser_sip_inr: float = 0.0             # monthly SIP for loser tier (< cutoff)
+    free_roll_enabled: bool = False        # sell free_roll_sell_pct once gain >= free_roll_gain_pct
+    free_roll_gain_pct: float = 100.0      # +100% gain threshold for free-roll
+    free_roll_sell_pct: float = 0.50       # 50% shares sold on free-roll
+    trim_enabled: bool = True              # enable AER concentration trim
+    laggard_exit_enabled: bool = True      # enable >=730d / 200-DMA / >=15pp Nifty lag exit
+    stop_loss_enabled: bool = True         # enable GTT / stop-loss exits
+    disable_all_sells: bool = False        # master kill-switch: zero sells (pure buy & hold)
+    fixed_cost_stop_pct: float | None = None  # optional fixed stop vs cost (e.g. -25.0)
+    use_dma_filter: bool = True
+    use_dma_entry_filter: bool | None = None
+    use_dma_exit_filter: bool | None = None
+    crash_freeze_enabled: bool = True
+    incubation_enabled: bool = True
 
     def __post_init__(self):
         try:
@@ -295,6 +400,18 @@ class BacktestConfig:
             self.enable_quarantine_reentry = bool(self.enable_quarantine_reentry)
         except (TypeError, ValueError):
             self.enable_quarantine_reentry = False
+        if self.sip_sizing_mode not in ("stage4", "equal_sip", "pnl_tiers"):
+            self.sip_sizing_mode = "stage4"
+        self.free_roll_enabled = bool(self.free_roll_enabled)
+        self.trim_enabled = bool(self.trim_enabled)
+        self.laggard_exit_enabled = bool(self.laggard_exit_enabled)
+        self.stop_loss_enabled = bool(self.stop_loss_enabled)
+        self.disable_all_sells = bool(self.disable_all_sells)
+        self.use_dma_filter = bool(self.use_dma_filter)
+        self.use_dma_entry_filter = self.use_dma_filter if self.use_dma_entry_filter is None else bool(self.use_dma_entry_filter)
+        self.use_dma_exit_filter = self.use_dma_filter if self.use_dma_exit_filter is None else bool(self.use_dma_exit_filter)
+        self.crash_freeze_enabled = bool(self.crash_freeze_enabled)
+        self.incubation_enabled = bool(self.incubation_enabled)
 
 
 # --------------------------------------------------------------------------- #
@@ -487,9 +604,11 @@ class _StockState:
     ticker: str
     isin: str | None
     first_buy_date: date | None
+    market_cap_bucket: str | None = None
     sources: set = field(default_factory=set)
     lots: list = field(default_factory=list)
     cooldown_until: date | None = None
+    last_sell_date: date | None = None
     frozen: bool = False
     permanent_exited: bool = False  # HARD_STOP_LOSS -> never re-enter for the rest of the run
     activation_date: date | None = None
@@ -503,6 +622,7 @@ class _StockState:
     strike_count: int = 0        # stop-loss exit strikes: 1 -> QUARANTINE, 2 -> DROPPED_TWO_STRIKES
     quarantine: bool = False     # Strike-1: stopped out, awaiting golden-cross re-entry
     dropped_two_strikes: bool = False  # Strike-2: permanently blocked after second stop
+    free_rolled: bool = False      # principal free-roll already executed once
 
     @property
     def qty(self) -> float:
@@ -845,6 +965,8 @@ def _apply_sell(st: _StockState, d: date, price: float, frac: float,
     stats["friction"] += friction
     stats["taxes"] += tax
     gross = st.gross_proceeds - before_gross
+    if gross > 0:
+        st.last_sell_date = d
     if reason:
         _record_sell_stats(stats, reason, gross, friction, tax)
     return net
@@ -929,13 +1051,15 @@ def _build_stock_input(st: _StockState, prices: PriceIndex, d: date) -> StockInp
     return StockInput(
         security_id=st.ticker, symbol=st.ticker, quantity=st.qty,
         avg_buy_price=st.avg, invested_cost=st.cost, market_value=st.qty * cmp,
-        xirr=xirr, holding_start_date=st.start,
+        xirr=xirr, holding_start_date=st.start, market_cap_bucket=st.market_cap_bucket,
         price_series=series, price_dates=prices.dates_upto(st.ticker, d),
+        isin=st.isin,
     )
 
 
 def _laggard_exit_allowed(st: _StockState, row: dict, cmp: float,
-                          prices: PriceIndex, d: date) -> bool:
+                          prices: PriceIndex, d: date,
+                          use_dma_exit_filter: bool = True) -> bool:
     """Stage 4E refinement: exit only true 2-year dead-weight laggards.
 
     Requires ALL of:
@@ -948,7 +1072,7 @@ def _laggard_exit_allowed(st: _StockState, row: dict, cmp: float,
     """
     held_days = (d - st.start).days if st.start is not None else 0
     dma200 = _finite(row.get("dma_200"))
-    if held_days < LAGGARD_EXIT_MIN_HELD_DAYS or not (dma200 and cmp < dma200):
+    if held_days < LAGGARD_EXIT_MIN_HELD_DAYS or (use_dma_exit_filter and not (dma200 and cmp < dma200)):
         return False
     nifty_start_px = _nifty500_price(prices, st.start) if st.start else None
     nifty_now_px = _nifty500_price(prices, d)
@@ -1091,6 +1215,13 @@ def _monthly_step(states, prices: PriceIndex, d: date, cash: float,
         _note_cash_idle(stats, cash, 0, 0.0, 0.0)
         return cash
 
+    for st in active:
+        st.market_cap_bucket = resolve_market_cap_bucket(
+            st.isin or st.ticker,
+            st.ticker,
+            config.market_cap_overrides or {},
+        )
+
     mv = {st.ticker: (prices.price_on(st.ticker, d) or 0.0) for st in active}
     totals = PortfolioTotals(
         total_invested_cost=sum(st.cost for st in active),
@@ -1103,7 +1234,22 @@ def _monthly_step(states, prices: PriceIndex, d: date, cash: float,
 
     rows = evaluate_signals(stocks, totals, benchmark_xirr, as_of_date=d,
                             trim_aer=config.trim_aer,
-                            trim_target_mult=config.trim_target_mult)
+                            trim_target_mult=config.trim_target_mult,
+                            min_trim_weight=config.min_trim_weight,
+                            trim_target_floor_weight=config.trim_target_floor_weight,
+                            large_cap_min_trim_weight=config.large_cap_min_trim_weight,
+                            large_cap_trim_target_floor_weight=config.large_cap_trim_target_floor_weight,
+                            mid_small_cap_min_trim_weight=config.mid_small_cap_min_trim_weight,
+                            mid_small_cap_trim_target_floor_weight=config.mid_small_cap_trim_target_floor_weight,
+                            trim_cooldown_days=config.trim_cooldown_days,
+                            recent_sell_dates={
+                                str(identifier).strip().upper(): st.last_sell_date
+                                for st in active
+                                if st.last_sell_date is not None
+                                for identifier in (st.ticker, st.isin)
+                                if identifier
+                            },
+                            use_dma_entry_filter=config.use_dma_entry_filter)
     by_ticker = {st.ticker: st for st in active}
     row_by_ticker = {r["security_id"]: r for r in rows}
     # Diagnostic: record every evaluated AER for the min/median/max report.
@@ -1167,9 +1313,10 @@ def _monthly_step(states, prices: PriceIndex, d: date, cash: float,
                 nifty_dd = (nifty_peak - nifty_px) / nifty_peak
             else:
                 nifty_dd = 0.0
-            if not (dma200 and cmp < dma200) or (stock_dd - nifty_dd) < 0.25:
+            if (config.use_dma_exit_filter and not (dma200 and cmp < dma200)) or (stock_dd - nifty_dd) < 0.25:
                 continue  # not a stock-specific collapse below 200-DMA -> hold
-            cash += _book_proceeds(_apply_sell(st, d, cmp, 1.0, tax_state, stats, HARD_STOP_LOSS), d, rd)
+            if not config.disable_all_sells and config.stop_loss_enabled:
+                cash += _book_proceeds(_apply_sell(st, d, cmp, 1.0, tax_state, stats, HARD_STOP_LOSS), d, rd)
             # Exit -> Quarantine -> Golden-Cross Re-Entry -> Two-Strikes lifecycle
             # (optional; the locked default keeps the permanent lockout after a
             # HARD_STOP_LOSS so the historical behaviour is 100% preserved).
@@ -1180,11 +1327,18 @@ def _monthly_step(states, prices: PriceIndex, d: date, cash: float,
                 # never re-entered for the rest of the simulation.
                 st.permanent_exited = True
                 st.frozen = True
-        elif sig == CONCENTRATION_TRIM:
+        elif sig == CONCENTRATION_TRIM and config.trim_enabled and not config.disable_all_sells:
             shares = _finite(row.get("shares_to_sell"), 0.0) or 0.0
             if shares > 0:
                 cash += _book_proceeds(_apply_sell(st, d, cmp, min(1.0, shares / st.qty), tax_state, stats, CONCENTRATION_TRIM), d, rd)
-        elif sig == LAGGARD_EXIT:
+        if config.free_roll_enabled and not config.disable_all_sells and not st.free_rolled and st.avg > 0 and st.qty > 1e-9:
+            gain_pct = ((cmp - st.avg) / st.avg) * 100.0
+            if gain_pct >= float(config.free_roll_gain_pct):
+                sell_frac = max(0.0, min(0.95, float(config.free_roll_sell_pct)))
+                if sell_frac > 0:
+                    cash += _book_proceeds(_apply_sell(st, d, cmp, sell_frac, tax_state, stats, CONCENTRATION_TRIM), d, rd)
+                    st.free_rolled = True
+        elif sig == LAGGARD_EXIT and config.laggard_exit_enabled and not config.disable_all_sells:
             # Market crash freeze (Exp #8 diagnostic): during a >=20% Nifty 500
             # drawdown the defensive laggard exits pause for this review month.
             if crash_freeze:
@@ -1193,7 +1347,7 @@ def _monthly_step(states, prices: PriceIndex, d: date, cash: float,
             # Refined rule: only exit when held >= 730 days, below the 200-DMA,
             # AND lagging Nifty 500 by >= 15pp over the holding period. Anything
             # younger (normal 12-month consolidation) is held.
-            if not _laggard_exit_allowed(st, row, cmp, prices, d):
+            if not _laggard_exit_allowed(st, row, cmp, prices, d, use_dma_exit_filter=config.use_dma_exit_filter):
                 continue
             cash += _book_proceeds(_apply_sell(st, d, cmp, 1.0, tax_state, stats, LAGGARD_EXIT), d, rd)
             st.cooldown_until = d + timedelta(days=COOLDOWN_DAYS)
@@ -1207,13 +1361,24 @@ def _monthly_step(states, prices: PriceIndex, d: date, cash: float,
     # BEFORE the bottom-up SIP buys below, so proceeds freed this month are
     # redeployed into in-month eligible SIPs by the same review.
     for row in rows:
+        if not config.stop_loss_enabled or config.disable_all_sells:
+            break
         st = by_ticker.get(row["security_id"])
         if st is None or st.qty <= 1e-9 or st.frozen or st.permanent_exited:
             continue
+        cmp_gtt = _finite(row.get("cmp"))
+        if cmp_gtt is None or cmp_gtt <= 0:
+            continue
+        if config.fixed_cost_stop_pct is not None and st.avg > 0:
+            pnl_vs_cost_pct = ((cmp_gtt - st.avg) / st.avg) * 100.0
+            if pnl_vs_cost_pct <= float(config.fixed_cost_stop_pct):
+                cash += _book_proceeds(_apply_sell(st, d, cmp_gtt, 1.0, tax_state, stats, GTT_STOP_LOSS), d, rd)
+                st.cooldown_until = d + timedelta(days=COOLDOWN_DAYS)
+                st.frozen = True
+                continue
         if st.gtt is None:
             continue
-        cmp_gtt = _finite(row.get("cmp"))
-        if cmp_gtt is None or cmp_gtt <= 0 or cmp_gtt > st.gtt:
+        if cmp_gtt > st.gtt:
             continue  # trailing stop not yet breached at the monthly review
         if crash_freeze:
             cf["suppressed_gtt"] = int(cf.get("suppressed_gtt") or 0) + 1
@@ -1266,10 +1431,39 @@ def _monthly_step(states, prices: PriceIndex, d: date, cash: float,
         # leaving it stranded at base_unit_sip (e.g. ₹10k) when few stocks
         # are eligible. effective_base_unit = max(base_unit_sip, budget / total_mult).
         scaled_base = max(config.base_unit_sip, budget / weight_sum)
-    alloc = compute_bottom_up_sip_allocation(
-        sip_rows, base_unit_sip=scaled_base,
-        max_budget_ceiling=budget,
-        max_single_stock_sip=max_single_cap if budget > 0 else None)
+    if config.sip_sizing_mode in ("equal_sip", "pnl_tiers") and budget > 0:
+        raw_targets = {}
+        for r in sip_rows:
+            tid = r["security_id"]
+            st_obj = by_ticker.get(tid)
+            cmp_now = _finite(r.get("cmp"))
+            if st_obj is None or st_obj.frozen or st_obj.permanent_exited or st_obj.quarantine or st_obj.dropped_two_strikes:
+                raw_targets[tid] = 0.0
+                continue
+            if config.sip_sizing_mode == "equal_sip":
+                raw_targets[tid] = float(config.base_unit_sip)
+            else:
+                pnl_pct = (((cmp_now - st_obj.avg) / st_obj.avg) * 100.0) if (cmp_now and st_obj.avg > 0) else 0.0
+                if pnl_pct >= float(config.winner_pnl_pct):
+                    raw_targets[tid] = float(config.winner_sip_inr)
+                elif pnl_pct < float(config.loser_cutoff_pct):
+                    raw_targets[tid] = float(config.loser_sip_inr)
+                else:
+                    raw_targets[tid] = float(config.base_unit_sip)
+        tot_raw = sum(raw_targets.values())
+        scale_f = min(1.0, budget / tot_raw) if tot_raw > 0 else 0.0
+        alloc = {
+            "rows": [
+                {"security_id": tid, "recommended_sip_rupees": amt * scale_f}
+                for tid, amt in raw_targets.items()
+                if amt * scale_f > 0
+            ]
+        }
+    else:
+        alloc = compute_bottom_up_sip_allocation(
+            sip_rows, base_unit_sip=scaled_base,
+            max_budget_ceiling=budget,
+            max_single_stock_sip=max_single_cap if budget > 0 else None)
 
     # Undeployed cash stays parked as plain cash (0.0% yield); every buy deducts from it.
     for ar in alloc.get("rows", []):
@@ -1287,7 +1481,7 @@ def _monthly_step(states, prices: PriceIndex, d: date, cash: float,
         if st.permanent_exited:
             continue  # permanent lockout after HARD_STOP_LOSS — never re-enter
         # Confirmed golden-cross uptrend reclaim: CMP > 200-DMA AND 50-DMA > 200-DMA.
-        golden_cross = bool(dma200 and dma50 and px > dma200 and dma50 > dma200)
+        golden_cross = True if not config.use_dma_exit_filter else bool(dma200 and dma50 and px > dma200 and dma50 > dma200)
         if st.quarantine and st.cooldown_until is not None and d > st.cooldown_until and golden_cross:
             # Mechanical re-entry (Exit -> Quarantine -> Golden-Cross Re-Entry):
             # a QUARANTINEd ticker becomes SIP-eligible again on a monthly review
@@ -1339,7 +1533,30 @@ def _config_dict(config: BacktestConfig) -> dict:
         "max_monthly_ceiling": float(config.max_monthly_ceiling),
         "trim_aer": float(config.trim_aer),
         "trim_target_mult": float(config.trim_target_mult),
+        "min_trim_weight": config.min_trim_weight,
+        "trim_target_floor_weight": config.trim_target_floor_weight,
+        "large_cap_min_trim_weight": float(config.large_cap_min_trim_weight),
+        "large_cap_trim_target_floor_weight": float(config.large_cap_trim_target_floor_weight),
+        "mid_small_cap_min_trim_weight": float(config.mid_small_cap_min_trim_weight),
+        "mid_small_cap_trim_target_floor_weight": float(config.mid_small_cap_trim_target_floor_weight),
+        "market_cap_overrides": dict(config.market_cap_overrides or {}),
+        "trim_cooldown_days": int(config.trim_cooldown_days),
         "enable_quarantine_reentry": bool(getattr(config, "enable_quarantine_reentry", False)),
+        "use_dma_filter": bool(getattr(config, "use_dma_filter", True)),
+        "use_dma_entry_filter": bool(getattr(config, "use_dma_entry_filter", getattr(config, "use_dma_filter", True))),
+        "use_dma_exit_filter": bool(getattr(config, "use_dma_exit_filter", getattr(config, "use_dma_filter", True))),
+        "crash_freeze_enabled": bool(getattr(config, "crash_freeze_enabled", True)),
+        "incubation_enabled": bool(getattr(config, "incubation_enabled", True)),
+        "sip_sizing_mode": getattr(config, "sip_sizing_mode", "stage4"),
+        "winner_tier_sip": float(getattr(config, "winner_tier_sip", 50000.0)),
+        "winner_pnl_pct": float(getattr(config, "winner_pnl_pct", 15.0)),
+        "loser_cutoff_pct": float(getattr(config, "loser_cutoff_pct", -10.0)),
+        "free_roll_enabled": bool(getattr(config, "free_roll_enabled", False)),
+        "concentration_trim_enabled": bool(config.trim_enabled),
+        "laggard_exit_enabled": bool(getattr(config, "laggard_exit_enabled", True)),
+        "stop_loss_enabled": bool(getattr(config, "stop_loss_enabled", True)),
+        "stop_loss_mode": getattr(config, "stop_loss_mode", "index_gtt"),
+        "disable_all_sells": bool(getattr(config, "disable_all_sells", False)),
     }
 
 

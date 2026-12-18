@@ -117,6 +117,13 @@ def _ensure_source_column(conn) -> None:
         conn.execute("ALTER TABLE mf_scheme_allocation ADD COLUMN source TEXT")
 
 
+def _ensure_cash_other_column(conn) -> None:
+    """Add the cash/other allocation column to older cache databases."""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(mf_scheme_allocation)").fetchall()]
+    if "cash_other_pct" not in cols:
+        conn.execute("ALTER TABLE mf_scheme_allocation ADD COLUMN cash_other_pct REAL")
+
+
 def _holding_text(holding: dict) -> str:
     parts: list[str] = []
     for key in ("sector", "stock_name", "name", "market_cap", "market_cap_bucket"):
@@ -274,7 +281,7 @@ def scheme_allocation_from_holdings(holdings) -> dict:
 _API_ALLOC_KEYS = {
     "equity_pct": ("equity_pct", "equityPct", "equity", "equity_percent"),
     "debt_pct": ("debt_pct", "debtPct", "debt", "debt_percent"),
-    "cash_other_pct": ("cash_pct", "cashOtherPct", "cash_other", "cash_other_pct"),
+    "cash_other_pct": ("cash_other_pct", "cash_pct", "cashPct", "cash", "cash_percent"),
 }
 
 
@@ -353,11 +360,12 @@ def _cap_split_for_equity_category(text: str) -> dict[str, float]:
 
 def _category_allocation(equity_pct: float, debt_pct: float,
                         caps: dict[str, float]) -> dict:
-    total = equity_pct + debt_pct
+    cash_other_pct = 0.0
+    total = equity_pct + debt_pct + cash_other_pct
     return {
         "equity_pct": round(equity_pct, 2),
         "debt_pct": round(debt_pct, 2),
-        "cash_other_pct": 0.0,
+        "cash_other_pct": cash_other_pct,
         "market_cap": {b: round(caps.get(b, 0.0), 2) for b in MARKET_CAP_BUCKETS},
         "total_pct": round(total, 2),
     }
@@ -528,6 +536,7 @@ class SchemeAllocationCache:
         for stmt in SCHEMA:
             self._conn.execute(stmt)
         _ensure_source_column(self._conn)
+        _ensure_cash_other_column(self._conn)
         self._conn.commit()
 
     def close(self) -> None:
@@ -546,7 +555,7 @@ class SchemeAllocationCache:
                 as_of,
                 allocation.get("equity_pct") or 0.0,
                 allocation.get("debt_pct") or 0.0,
-                allocation.get("cash_other_pct") or 0.0,
+                allocation.get("cash_other_pct"),
                 src,
             ),
         )
@@ -571,7 +580,6 @@ class SchemeAllocationCache:
                 ),
             )
         self._conn.commit()
-
     def load_scheme(self, scheme_code: str) -> dict | None:
         rows = self._conn.execute(
             "SELECT as_of_date, equity_pct, debt_pct, cash_other_pct, source "
@@ -605,7 +613,10 @@ class SchemeAllocationCache:
         allocation = {
             "equity_pct": best[1] or 0.0,
             "debt_pct": best[2] or 0.0,
-            "cash_other_pct": best[3] or 0.0,
+            "cash_other_pct": (
+                best[3] if best[3] is not None
+                else max(0.0, 100.0 - float(best[1] or 0.0) - float(best[2] or 0.0))
+            ),
         }
         # Recompute the market-cap breakdown from the stored constituents
         # so the Large/Mid/Small/International look-through survives the
@@ -1047,7 +1058,8 @@ def _fetch_from_public_holdings_api(scheme_code: str,
 
 
 def fetch_scheme_allocations(scheme_codes, cache: SchemeAllocationCache | None = None,
-                              loader=None, force_refresh: bool = False) -> dict[str, dict | None]:
+                              loader=None, force_refresh: bool = False,
+                              scheme_names: dict[str, str] | None = None) -> dict[str, dict | None]:
     """Fetch (and cache) look-through records for the given scheme codes.
 
     Returns ``{scheme_code: record | None}``; ``None`` marks a scheme
@@ -1078,8 +1090,12 @@ def fetch_scheme_allocations(scheme_codes, cache: SchemeAllocationCache | None =
             continue
         # Bridge ICICI/AMC product codes to 6-digit AMFI scheme codes so
         # the public holdings API (which expects AMFI codes) can be used.
-        amfi_code = resolve_amfi_scheme_code(
-            code, meta.get("scheme_name") or meta.get("name"))
+        hint_name = (
+            (scheme_names or {}).get(code)
+            or meta.get("scheme_name")
+            or meta.get("name")
+        )
+        amfi_code = resolve_amfi_scheme_code(code, hint_name)
         if not _is_amfi_scheme_code(amfi_code):
             amfi_code = code
         rec = None if force_refresh else cache.load_scheme(amfi_code)
@@ -1096,11 +1112,344 @@ def fetch_scheme_allocations(scheme_codes, cache: SchemeAllocationCache | None =
             raw.setdefault("source", SOURCE_AMFI)
             if raw.get("source") is None:
                 raw["source"] = SOURCE_AMFI
-            if raw.get("source") != SOURCE_API:
-                # Loader-sourced records are persisted under the
-                # (resolved) AMFI scheme code, matching the cache
-                # lookups above.
-                cache.save_scheme(amfi_code, raw)
+            # Persist both API-sourced and local disclosure records under the
+            # canonical AMFI scheme code so they survive restarts and obey
+            # the monthly staleness window.
+            cache.save_scheme(amfi_code, raw)
             rec = raw
         out[code] = rec
     return out
+
+
+
+
+def is_target_hybrid_or_baf(name: str | None = None, category: str | None = None) -> bool:
+    """Return True only for Aggressive Hybrid or Balanced Advantage / Dynamic Asset Allocation funds."""
+    blob = f"{name or ''} {category or ''}".lower()
+    if any(k in blob for k in ("arbitrage", "liquid", "overnight", "money market", "gilt", "corporate bond", "short duration", "medium duration", "dynamic bond", "credit risk", "floater", "banking & psu")):
+        return False
+    return any(
+        k in blob
+        for k in (
+            "balanced advantage",
+            "dynamic asset allocation",
+            "aggressive hybrid",
+            "equity & debt",
+            "equity and debt",
+        )
+    )
+
+def _allocation_from_sheet_rows(df_clean, wt_col, val_col, isin_col, name_col, holdings):
+    """Compute realistic equity_pct and debt_pct (including cash/TREPS) from AMC section rows."""
+    import re
+
+    def _extract_pct_from_row(row) -> float | None:
+        if wt_col:
+            v = _to_float(row.get(wt_col))
+            if v is not None and 0 < v <= 100.0:
+                return v * 100.0 if v <= 1.0 else v
+        vals = [
+            str(c).strip() for c in row.tolist()
+            if str(c).strip() and str(c).strip().lower() != "nan" and str(c).strip() != "|"
+        ]
+        # Prefer explicit percentage (> 1.0 and <= 100.0) if present among trailing numeric cells
+        pct_candidates: list[float] = []
+        dec_candidates: list[float] = []
+        for cell in vals:
+            fv = _to_float(cell)
+            if fv is not None:
+                if 1.0 < fv <= 100.0:
+                    pct_candidates.append(fv)
+                elif 0.0 < fv <= 1.0:
+                    dec_candidates.append(fv * 100.0)
+        if pct_candidates:
+            return pct_candidates[-1]
+        if dec_candidates:
+            return dec_candidates[-1]
+        return None
+
+    eq_val = None
+    debt_val = None
+    cash_val = 0.0
+    section = None  # "equity" | "debt"
+
+    for _, row in df_clean.iterrows():
+        cells = [
+            str(c).strip() for c in row.tolist()
+            if str(c).strip() and str(c).strip().lower() != "nan" and str(c).strip() != "|"
+        ]
+        if not cells:
+            continue
+        label = cells[0].lower()
+        row_text = " ".join(cells).lower()
+        pct = _extract_pct_from_row(row)
+
+        if "equity & equity related" in row_text and len(row_text) < 90:
+            section = "equity"
+            if pct is not None and 15.0 <= pct <= 90.0:
+                eq_val = pct
+            continue
+
+        if ("debt instruments" in row_text or "securitized debt" in row_text or "government securities" in row_text) and len(row_text) < 90:
+            if "debt instruments" in label:
+                section = "debt"
+                if pct is not None and 1.0 <= pct <= 80.0:
+                    debt_val = max(debt_val or 0.0, pct)
+            elif section == "debt" and pct is not None and 0.0 < pct <= 80.0:
+                debt_val = max(debt_val or 0.0, pct)
+            continue
+
+        if label == "total" and pct is not None:
+            if section == "equity" and 15.0 <= pct <= 90.0:
+                eq_val = max(eq_val or 0.0, pct)
+            elif section == "debt" and 1.0 <= pct <= 80.0:
+                debt_val = max(debt_val or 0.0, pct)
+            continue
+
+        if any(k in row_text for k in ("treps", "reverse repo", "cash margin", "net current assets")) and len(row_text) < 100:
+            if pct is not None and -15.0 <= pct <= 60.0:
+                cash_val += max(0.0, pct)
+
+    if eq_val is not None or debt_val is not None:
+        eq_f = float(eq_val or 0.0)
+        debt_f = float(debt_val or 0.0)
+        rem = max(0.0, 100.0 - eq_f - debt_f)
+        cash_f = cash_val if (0.0 < cash_val <= rem + 2.0) else rem
+        tot = eq_f + debt_f + cash_f
+        if tot > 100.0:
+            scale = 100.0 / tot
+            eq_f *= scale
+            debt_f *= scale
+            cash_f *= scale
+        all_debt = debt_f + cash_f
+        if eq_f + all_debt > 100.0 and (eq_f + all_debt) > 0:
+            scale = 100.0 / (eq_f + all_debt)
+            eq_f *= scale
+            all_debt *= scale
+        total_d = round(max(0.0, 100.0 - eq_f), 4) if eq_f > 0 else round(debt_f + cash_f, 4)
+        debt_total = round(max(0.0, 100.0 - eq_f), 4) if eq_f > 0 else round(min(100.0, debt_f + cash_f), 4)
+        return {
+            "equity_pct": round(eq_f, 4),
+            "debt_pct": debt_total,
+        }
+
+    return scheme_allocation_from_holdings(holdings)
+
+def import_monthly_disclosures_from_dir(
+    disclosure_dir: str | Path = "data/disclosures",
+    cache: SchemeAllocationCache | None = None,
+    as_of_date: str | None = None,
+) -> dict[str, int]:
+    """Import official AMFI / AMC monthly portfolio Excel or CSV files into SchemeAllocationCache.
+
+    Scoped strictly to Aggressive Hybrid and Balanced Advantage / Dynamic Asset Allocation schemes.
+    Supports AMC layouts with title rows, ISIN + Market Value (Rs. in Lacs.) or weight columns,
+    and dates such as ``30-Nov-2026`` or ``YYYY-MM-DD``.
+    """
+    import re
+    import pandas as pd
+
+    month_map = {
+        "jan": "01", "feb": "02", "mar": "03", "apr": "04",
+        "may": "05", "jun": "06", "jul": "07", "aug": "08",
+        "sep": "09", "oct": "10", "nov": "11", "dec": "12",
+    }
+
+    def _infer_date(text: str) -> str:
+        m = re.search(r"(20\d{2}[-_]\d{2}[-_]\d{2})", text)
+        if m:
+            return m.group(1).replace("_", "-")
+        m_dmy = re.search(r"(\d{1,2})[-\s]([A-Za-z]{3})[-\s](20\d{2})", text)
+        if m_dmy:
+            dd = m_dmy.group(1).zfill(2)
+            mm = month_map.get(m_dmy.group(2).lower(), "01")
+            return f"{m_dmy.group(3)}-{mm}-{dd}"
+        m_ym = re.search(r"(20\d{2})[-_](\d{2})", text)
+        if m_ym:
+            return f"{m_ym.group(1)}-{m_ym.group(2)}-28"
+        return as_of_date or pd.Timestamp.today().strftime("%Y-%m-%d")
+
+    base = Path(disclosure_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    cache = cache or SchemeAllocationCache()
+    files = sorted(
+        p for p in base.rglob("*")
+        if p.is_file() and p.suffix.lower() in {".xlsx", ".xls", ".csv"}
+    )
+    imported_schemes = 0
+    imported_rows = 0
+
+    for fpath in files:
+        file_date = _infer_date(fpath.name)
+        sheets: dict[str, pd.DataFrame] = {}
+        try:
+            if fpath.suffix.lower() == ".csv":
+                sheets[fpath.stem] = pd.read_csv(fpath, header=None)
+            else:
+                for sname in pd.ExcelFile(fpath).sheet_names:
+                    sheets[sname] = pd.read_excel(fpath, sheet_name=sname, header=None)
+        except Exception:  # noqa: BLE001
+            continue
+
+        for sname, df in sheets.items():
+            if df is None or df.empty or "derivative" in sname.lower():
+                continue
+
+            header_idx = None
+            for idx in range(min(25, len(df))):
+                row_vals = [str(v).strip().lower() for v in df.iloc[idx].tolist()]
+                has_isin_or_name = any("isin" in v or "instrument" in v or "company" in v for v in row_vals)
+                has_val_or_wt = any(
+                    any(tok in v for tok in ("nav", "weight", "market", "value", "exposure", "%"))
+                    for v in row_vals
+                )
+                if has_isin_or_name and has_val_or_wt:
+                    header_idx = idx
+                    break
+            if header_idx is None:
+                continue
+
+            top_texts: list[str] = []
+            for r_i in range(header_idx):
+                for cell in df.iloc[r_i].tolist():
+                    s = str(cell).strip()
+                    if s and s.lower() != "nan" and s != "|":
+                        top_texts.append(s)
+            title_blob = " ".join(top_texts)
+            sheet_date = _infer_date(f"{title_blob} {fpath.name}")
+            eff_date = sheet_date or file_date
+
+            icici_sheet_hints = {
+                "e&df": "ICICI Prudential Equity & Debt Fund",
+                "baf": "ICICI Prudential Balanced Advantage Fund",
+            }
+            clean_scheme_name = icici_sheet_hints.get(sname.strip().lower(), "")
+            if not clean_scheme_name:
+                # Pick the first unique title cell mentioning Fund / Scheme
+                seen_t: list[str] = []
+                for t in top_texts:
+                    if t not in seen_t:
+                        seen_t.append(t)
+                for t in seen_t:
+                    if any(w in t.lower() for w in ("fund", "advantage", "hybrid", "equity & debt")):
+                        # Strip parenthetical subtitles like "(An open ended ...)"
+                        clean_scheme_name = re.sub(r"\s*\([^)]*\)", "", t).strip()
+                        break
+            if not clean_scheme_name:
+                clean_scheme_name = f"{title_blob} {sname}".strip()
+
+            if not is_target_hybrid_or_baf(clean_scheme_name, title_blob):
+                continue
+
+            amfi_code = resolve_amfi_scheme_code(clean_scheme_name, clean_scheme_name)
+            if not _is_amfi_scheme_code(amfi_code):
+                # Fallback lookup by canonical scheme name substring
+                known_map = {
+                    "hdfc balanced advantage fund": "118968",
+                    "icici prudential equity & debt fund": "120251",
+                    "icici prudential balanced advantage fund": "120377",
+                }
+                for k_name, k_code in known_map.items():
+                    if k_name in clean_scheme_name.lower():
+                        amfi_code = k_code
+                        break
+            if not _is_amfi_scheme_code(amfi_code):
+                continue
+
+            raw_cols = [str(c).strip() for c in df.iloc[header_idx].tolist()]
+            df_clean = df.iloc[header_idx + 1:].copy()
+            # Deduplicate column names if needed
+            seen_cols: dict[str, int] = {}
+            uniq_cols: list[str] = []
+            for c in raw_cols:
+                base_c = c if c and c.lower() != "nan" else "col"
+                cnt = seen_cols.get(base_c, 0) + 1
+                seen_cols[base_c] = cnt
+                uniq_cols.append(base_c if cnt == 1 else f"{base_c}_{cnt}")
+            df_clean.columns = uniq_cols
+
+            cols_l = {c.lower(): c for c in df_clean.columns}
+            isin_col = next((c for k, c in cols_l.items() if "isin" in k), None)
+            name_col = next(
+                (c for k, c in cols_l.items() if any(w in k for w in ("instrument", "company", "issuer", "name"))),
+                None,
+            )
+            wt_col = next(
+                (c for k, c in cols_l.items() if any(w in k for w in ("% to nav", "% of nav", "weight", "% to net"))),
+                None,
+            )
+            val_col = next(
+                (c for k, c in cols_l.items() if any(w in k for w in ("market", "fair value", "exposure"))),
+                None,
+            )
+            if wt_col is None and val_col is None:
+                continue
+
+            holdings = []
+            for _, row in df_clean.iterrows():
+                vals = [str(v).strip() for v in row.tolist() if str(v).strip() and str(v).strip().lower() != "nan" and str(v).strip() != "|"]
+                if not vals:
+                    continue
+                isin_val = str(row.get(isin_col) or "").strip() if isin_col else ""
+                if isin_val == "|":
+                    isin_val = ""
+                inst_val = str(row.get(name_col) or "").strip() if name_col else ""
+                # Skip section headers like "EQUITY & EQUITY RELATED" or totals
+                if not isin_val and not inst_val:
+                    continue
+                if inst_val.lower().startswith(("total", "net current assets", "grand total")):
+                    continue
+
+                wt_num = _to_float(row.get(wt_col)) if wt_col else None
+                val_num = _to_float(row.get(val_col)) if val_col else None
+
+                # If ICICI sheet has weight in trailing numeric column when wt_col wasn't named "% to nav"
+                if wt_num is None and val_num is not None:
+                    # Look for a small decimal/pct float after val_num in the row
+                    for v in reversed(vals):
+                        fv = _to_float(v)
+                        if fv is not None and fv != val_num and 0 < fv <= 100:
+                            wt_num = fv
+                            break
+
+                if wt_num is not None and wt_num > 0:
+                    weight_pct = wt_num * 100.0 if wt_num <= 1.0 else wt_num
+                elif val_num is not None and val_num > 0:
+                    weight_pct = val_num
+                else:
+                    continue
+
+                if not isin_val and not inst_val:
+                    continue
+                clean_isin = isin_val.upper() if re.match(r"^[A-Z]{2}[A-Z0-9]{10}$", isin_val.upper()) else ""
+                if not clean_isin:
+                    continue
+                clean_isin = isin_val.upper() if re.match(r"^[A-Z]{2}[A-Z0-9]{10}$", isin_val.upper()) else ""
+                if not clean_isin:
+                    continue
+                holdings.append({
+                    "stock_isin": clean_isin,
+                    "stock_name": inst_val or clean_isin,
+                    "weight_pct": round(float(weight_pct), 6),
+                })
+
+            if not holdings:
+                continue
+            total_w = sum(h["weight_pct"] for h in holdings)
+            if total_w > 0 and abs(total_w - 100.0) > 5.0 and total_w > 100.0:
+                for h in holdings:
+                    h["weight_pct"] = round((h["weight_pct"] / total_w) * 100.0, 6)
+
+            alloc = _allocation_from_sheet_rows(df_clean, wt_col, val_col, isin_col, name_col, holdings)
+            rec = {
+                "scheme_code": amfi_code,
+                "as_of_date": eff_date,
+                "allocation": alloc,
+                "constituents": holdings,
+                "source": SOURCE_AMFI,
+            }
+            cache.save_scheme(amfi_code, rec)
+            imported_schemes += 1
+            imported_rows += len(holdings)
+
+    return {"files": len(files), "schemes": imported_schemes, "rows": imported_rows}

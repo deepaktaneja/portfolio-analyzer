@@ -108,8 +108,34 @@ def test_cache_roundtrip(tmp_path):
     assert loaded is not None
     assert loaded["allocation"]["equity_pct"] == 60.0
     assert loaded["allocation"]["debt_pct"] == 40.0
+    assert loaded["allocation"]["cash_other_pct"] == 0.0
     assert len(loaded["constituents"]) == 2
     assert loaded["constituents"][0]["symbol"] == "INE1"
+
+
+def test_cache_migrates_legacy_allocation_table(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE mf_scheme_allocation ("
+            "scheme_code TEXT NOT NULL, as_of_date TEXT, equity_pct REAL, "
+            "debt_pct REAL, PRIMARY KEY (scheme_code, as_of_date))"
+        )
+        conn.execute(
+            "INSERT INTO mf_scheme_allocation "
+            "(scheme_code, as_of_date, equity_pct, debt_pct) VALUES (?, ?, ?, ?)",
+            ("LEGACY", "2026-01-31", 70.0, 28.0),
+        )
+
+    cache = lt.SchemeAllocationCache(db_path=str(db_path))
+    loaded = cache.load_scheme("LEGACY")
+    cache.close()
+
+    assert loaded is not None
+    assert loaded["allocation"]["cash_other_pct"] == 2.0
+    assert loaded["source"] == lt.SOURCE_AMFI
 
 
 def test_fetch_scheme_allocations_with_loader(tmp_path, monkeypatch):

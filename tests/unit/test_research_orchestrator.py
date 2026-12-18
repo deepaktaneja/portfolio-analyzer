@@ -5,19 +5,17 @@ and research report generation pipeline using mocked LLM and MCP.
 """
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
-import pytest
-
-from research.llm import LLMClient, sanitise_mcp_content, LLMResult
+from research.llm import LLMClient, LLMResult, sanitise_mcp_content
 from research.orchestrator import (
+    DEFAULT_ARGS,
+    TOOL_DOMAINS,
     ResearchContext,
     ResearchOrchestrator,
-    TOOL_DOMAINS,
-    DEFAULT_ARGS,
 )
-
 
 # ---------------------------------------------------------------------------
 # LLM client tests
@@ -32,7 +30,12 @@ def test_llm_sanitisa_content():
 
 def test_llm_client_default_provider_none():
     """LLMClient defaults to provider='none' when no API keys configured."""
-    client = LLMClient()
+    client = LLMClient(settings=SimpleNamespace(
+        gemini_api_key=None,
+        openrouter_api_key=None,
+        llm_temperature=0.1,
+        llm_max_tokens=4000,
+    ))
     result = client.generate("system prompt", "user prompt")
     assert result.provider == "none"
     assert result.text == ""

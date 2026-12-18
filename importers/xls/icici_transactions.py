@@ -1,9 +1,15 @@
 """ICICI portfolio transaction-history importer (XLS/XLSX/TSV/CSV)."""
 from __future__ import annotations
 
+import csv
 import os
 import re
+import sqlite3
+import time
+import urllib.error
+import urllib.request
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -29,6 +35,241 @@ COLUMN_ALIASES = {
 }
 
 ISIN_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}\d$")
+
+# ---------------------------------------------------------------------------
+# Automatic ISIN resolution for order-book (ISIN-less) CSV imports
+# ---------------------------------------------------------------------------
+# Resolution order (see :func:`resolve_isin_for_ticker`):
+#   a) local ``sector_mapping`` then existing non-null ``transactions``;
+#   b) cached NSE ``EQUITY_L.csv`` (SYMBOL -> ISIN NUMBER), refreshed
+#      periodically with a safe offline fallback;
+#   c) repo ``market_data.prices`` alias lookup, then optional yfinance.
+# ---------------------------------------------------------------------------
+
+EQUITY_L_CSV = Path(os.environ.get("ISIN_EQUITY_L_CSV", "data/EQUITY_L.csv"))
+EQUITY_L_URL = "https://www.nseindia.com/content/equities/EQUITY_L.csv"
+try:
+    EQUITY_REFRESH_HOURS = int(os.environ.get("ISIN_EQUITY_REFRESH_HOURS", "24") or 24)
+except (TypeError, ValueError):
+    EQUITY_REFRESH_HOURS = 24
+MARKET_DB = os.environ.get("ISIN_MARKET_DB", "data/market_data.sqlite3")
+
+_EQUITY_CACHE: dict = {"mapping": {}, "loaded_at": 0.0, "path": str(EQUITY_L_CSV)}
+LAST_UNRESOLVED_TICKERS: list[str] = []
+_ISIN_DB_CACHE: dict[str, tuple[dict[str, str], float]] = {}
+
+
+def _ticker_variants(ticker: str) -> list[str]:
+    """Return the full ticker and its ``.NS``/``.BO``-stripped base, deduped."""
+    t = str(ticker or "").strip().upper()
+    if not t:
+        return []
+    base = re.sub(r"\.(NS|BO)$", "", t)
+    out: list[str] = []
+    for cand in (t, base):
+        if cand and cand not in out:
+            out.append(cand)
+    return out
+
+
+def _add_unresolved(ticker: str) -> None:
+    t = str(ticker or "").strip().upper()
+    if t and t not in LAST_UNRESOLVED_TICKERS:
+        LAST_UNRESOLVED_TICKERS.append(t)
+
+
+def _parse_equity_csv(path: Path) -> dict[str, str]:
+    """Parse an NSE EQUITY_L.csv into ``{SYMBOL: ISIN NUMBER}``."""
+    mapping: dict[str, str] = {}
+    with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+        reader = csv.DictReader(fh)
+        norm = {(h or "").strip().lower().replace(" ", ""): h for h in (reader.fieldnames or [])}
+        sym_col = norm.get("symbol") or norm.get("symbolofcompany")
+        isin_col = norm.get("isinnumber")
+        if not sym_col or not isin_col:
+            return mapping
+        for row in reader:
+            sym = (row.get(sym_col) or "").strip().upper()
+            isin = (row.get(isin_col) or "").strip().upper()
+            if sym and isin and ISIN_RE.match(isin):
+                mapping.setdefault(sym, isin)
+    return mapping
+
+
+def _fetch_equity_csv() -> dict[str, str] | None:
+    """Download a fresh EQUITY_L.csv from NSE; returns the mapping or ``None``.
+
+    Any network/HTTP failure returns ``None`` so callers fall back to the
+    existing cached file (offline operation) instead of failing the import.
+    """
+    import tempfile
+
+    req = urllib.request.Request(
+        EQUITY_L_URL,
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) PortfolioAnalyzer/1.0",
+            "Accept": "text/csv,application/csv,text/plain,*/*",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        if getattr(resp, "status", 200) != 200:
+            return None
+        data = resp.read()
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix="equity_l_", suffix=".csv")
+    try:
+        with os.fdopen(tmp_fd, "wb") as fh:
+            fh.write(data)
+        mapping = _parse_equity_csv(Path(tmp_path))
+        if not mapping:
+            return None
+        path = Path(_EQUITY_CACHE["path"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(tmp_path, path)  # atomic replace
+        return mapping
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def _load_equity_csv(force: bool = False) -> dict[str, str]:
+    """Return the cached SYMBOL->ISIN mapping, refreshing it when stale.
+
+    A refresh re-downloads from NSE; when that fails the existing cache file
+    (if any) is kept, so offline operation never breaks imports.
+    """
+    now = time.time()
+    path = Path(_EQUITY_CACHE["path"])
+    exists = path.exists()
+    stale = force or (not exists) or (
+        exists and (now - path.stat().st_mtime) > EQUITY_REFRESH_HOURS * 3600
+    )
+    mapping: dict[str, str] = dict(_EQUITY_CACHE["mapping"])
+    if exists and not force:
+        try:
+            mapping = _parse_equity_csv(path)
+        except Exception:  # noqa: BLE001
+            mapping = dict(_EQUITY_CACHE["mapping"])
+    if stale:
+        try:
+            fetched = _fetch_equity_csv()
+        except Exception:  # noqa: BLE001
+            fetched = None
+        if fetched:
+            mapping = fetched
+    _EQUITY_CACHE.update(mapping=mapping, loaded_at=now)
+    return mapping
+
+
+def _db_symbol_isin_map(db_path: str) -> dict[str, str]:
+    """``symbol -> isin`` built from ``sector_mapping`` then ``transactions``.
+
+    ``sector_mapping`` is authoritative; existing non-null transaction rows act
+    as a secondary reference (most recent row wins). Cached per ``db_path`` for
+    5 minutes so repeated lookups during one import stay cheap and fresh.
+    """
+    entry = _ISIN_DB_CACHE.get(db_path)
+    if entry and time.time() - entry[1] < 300:
+        return entry[0]
+    mapping: dict[str, str] = {}
+    try:
+        con = sqlite3.connect(db_path)
+        try:
+            cur = con.cursor()
+            try:
+                for isin, symbol in cur.execute(
+                    "SELECT isin, symbol FROM sector_mapping "
+                    "WHERE symbol IS NOT NULL AND TRIM(symbol) != ''"
+                ):
+                    if not isin:
+                        continue
+                    for v in _ticker_variants(symbol):
+                        mapping.setdefault(v, str(isin).strip().upper())
+            except sqlite3.OperationalError:  # table missing
+                pass
+            try:
+                for isin, security in cur.execute(
+                    "SELECT isin, security FROM transactions "
+                    "WHERE isin IS NOT NULL AND TRIM(isin) != '' "
+                    "AND security IS NOT NULL AND TRIM(security) != '' "
+                    "ORDER BY id DESC"
+                ):
+                    if not isin:
+                        continue
+                    isin = str(isin).strip().upper()
+                    for v in _ticker_variants(security):
+                        mapping.setdefault(v, isin)
+            except sqlite3.OperationalError:  # table missing
+                pass
+        finally:
+            con.close()
+    except sqlite3.Error:
+        pass
+    _ISIN_DB_CACHE[db_path] = (mapping, time.time())
+    return mapping
+
+
+def _resolve_via_market_data(ticker: str) -> str | None:
+    """Fallback (c): repo ``market_data.prices`` alias lookup, then yfinance."""
+    try:
+        from market_data.prices import normalize_security_id  # lazy: repo module
+
+        ident = normalize_security_id(ticker, db_path=MARKET_DB)
+        if isinstance(ident, dict):
+            isin = str(ident.get("isin") or "").strip().upper()
+            if isin and ISIN_RE.match(isin):
+                return isin
+    # Intentionally swallow and fall through to yfinance when the market-data
+    # alias lookup is unavailable.
+    except Exception:  # noqa: BLE001, S110
+        pass
+    # Optional yfinance lookup (network) only when on-demand fetching is enabled.
+    try:
+        raw = os.environ.get("ICICI_PRICE_FETCH_FALLBACK", "true")
+        if str(raw).strip().lower() in ("0", "false", "no", "off", ""):
+            return None
+        import yfinance as yf  # optional dependency, imported lazily
+
+        base = re.sub(r"\.(NS|BO)$", "", str(ticker or "").strip().upper())
+        info = yf.Ticker(base + ".NS").info or {}
+        isin = str(info.get("isin") or "").strip().upper()
+        if isin and ISIN_RE.match(isin):
+            return isin
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def resolve_isin_for_ticker(ticker: str, db_path: str = "data/xirr.sqlite3") -> str | None:
+    """Resolve a ticker (``RELIANCE`` / ``RELIANCE.NS``) to a 12-char ISIN.
+
+    Fallback order:
+      a) local ``sector_mapping`` then existing non-null ``transactions``;
+      b) cached NSE ``EQUITY_L.csv`` (SYMBOL -> ISIN NUMBER), refreshed
+         periodically with a safe offline fallback;
+      c) repo ``market_data.prices`` alias lookup, then optional yfinance.
+
+    Returns ``None`` when nothing resolves; callers leave ``isin=None``.
+    """
+    variants = _ticker_variants(ticker)
+    if not variants:
+        return None
+    # (a) local DB: sector_mapping, then existing transactions.
+    mapping = _db_symbol_isin_map(db_path)
+    for v in variants:
+        isin = mapping.get(v)
+        if isin and ISIN_RE.match(isin):
+            return isin
+    # (b) NSE EQUITY_L.csv (symbols carry no exchange suffix).
+    equity = _load_equity_csv()
+    base = variants[1] if len(variants) > 1 else variants[0]
+    for v in (base, variants[0]):
+        isin = equity.get(v)
+        if isin and ISIN_RE.match(isin):
+            return isin
+    # (c) repo market-data alias lookup, then optional yfinance.
+    return _resolve_via_market_data(variants[0])
 
 
 def _norm(value: Any) -> str:
@@ -153,6 +394,11 @@ def parse_transactions_xls(path: str) -> list[dict]:
                     exch_upper, f".{exch_upper}" if exch_upper else ".NS"
                 )
                 ticker = ticker + suffix
+            # --- Automatic ISIN resolution (sector_mapping -> transactions ->
+            # --- EQUITY_L.csv -> market_data.prices/yfinance alias lookup) ---
+            isin = resolve_isin_for_ticker(ticker)
+            if isin is None and stock:
+                _add_unresolved(ticker)
             gross = qty * price
             broker = _to_float(rec.get(broker_col)) or 0.0
             fees = broker  # Brokerage Incl. Taxes already absorbs STT/stamp/turnover
@@ -171,7 +417,7 @@ def parse_transactions_xls(path: str) -> list[dict]:
                 exchange=exchange,
                 order_no=order_no,
                 trade_no=None,
-                isin=None,
+                isin=isin,
                 security=ticker,
                 side=side,
                 quantity=qty,
@@ -189,7 +435,7 @@ def parse_transactions_xls(path: str) -> list[dict]:
             rows.append({
                 "settlement_date": tx.settlement_date,
                 "trade_date": tx.trade_date,
-                "isin": None,
+                "isin": isin,
                 "security": tx.security,
                 "buy_sell": tx.side,
                 "quantity": tx.quantity,

@@ -20,7 +20,7 @@ from app.shared import (
     price_lookup_factory,
 )
 
-DEFAULT_MARKET_DB = os.environ.get("ICICI_MARKET_DATA_DB_PATH", "data/market_data.sqlite3")
+DEFAULT_MARKET_DB = os.environ.get("ICICI_MARKET_DATA_DB_PATH", "data/market_data.sqlite3").replace("sqlite:///", "", 1)
 DEFAULT_XIRR_DB = os.environ.get("ICICI_XIRR_DB_PATH", "data/xirr.sqlite3")
 
 ASSET_TYPES = ["All", "Direct Equity", "Mutual Funds"]

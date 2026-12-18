@@ -84,9 +84,8 @@ HARD_STOP_LOSS, CONCENTRATION_TRIM, LAGGARD_EXIT, NO_SIGNAL ("NONE"). Rules are 
 | SIP_LANE1_MULT | 2.50 | Lane 1 multiplier |
 | SIP_PULLBACK_WINNER_MARGIN | 0.10 | 2.0x requires XIRR > benchmark + 10% |
 | SIP_BROKEN_TREND_AER | 0.85 | AER < 0.85 -> broken-trend 0.0x |
-| SIP_OVERALLOC_CAP_125_PCT | 1.25 | AER >= 1.26 -> pause SIP (0.0x) |
-| MAX_SINGLE_STOCK_WEIGHT_PCT | 0.08 | Over-allocated freeze target (8% weight) |
-| SIP_GRANULARITY | 5000.0 | Round SIPs to multiples of Rs 5,000 |
+| Concentration-trim SIP pause | TRIM_AER (default 2.20, configurable to 2.50); Large 12%/10%, Mid/Small 7%/5%; 90-day cooldown | AER alone does not pause; an active CONCENTRATION_TRIM signal pauses SIP |
+| SIP_GRANULARITY | 1000.0 | Round SIPs to multiples of Rs 1,000 |
 
 ---
 
@@ -111,11 +110,11 @@ If incubating:
 For non-incubating holdings, the multiplier is a function of AER, XIRR and dma200_distance_pct:
 
 - **Lane 1 - Conviction double-down (2.50x):** AER < SIP_PULLBACK_AER_MAX (1.30) AND 0% <= dma200_distance_pct <= +15% AND XIRR > benchmark + 10%.
-- **Lane 2 - Healthy cruising (1.0x):** not over-allocated, not broken trend, not run-up frozen.
+- **Lane 2 - Healthy cruising (1.0x):** not broken trend or run-up frozen; active concentration-trim signals pause separately.
 - **Lane 2b - Starter (0.5x):** dma200_distance_pct > SIP_RUN_UP_DMA_DISTANCE (+30% run-up) — incubating only; non-incubating below-200-DMA stocks get 0.0x via Lane 4.
 - **Lane 3 - Run-up freeze (0.0x):** dma200_distance_pct > SIP_RUN_UP_DMA_DISTANCE (30%).
 - **Lane 4 - Broken trend (0.0x):** dma200_distance_pct < 0 (below 200-DMA) OR AER < SIP_BROKEN_TREND_AER (0.85). Non-incubating holdings below 200-DMA already pause SIP at 0.0x; incubating holdings below 200-DMA also pause at 0.0x.
-- **Over-allocation pause (0.0x):** AER >= SIP_OVERALLOC_CAP_125_PCT (1.25) pauses SIP until AER < 1.24.
+- **Concentration-trim pause (0.0x):** follows the configured trim AER and active cap-tier weight slab (including `config/cap_tier_overrides.json`). A 90-day sell cooldown suppresses the trim action but not the pause while the trim signal remains active.
 
 ### Step 3 - Monthly capital deployment (_monthly_step)
 1. evaluate_signals runs on all active holdings -> sip_multiplier per stock.
@@ -149,9 +148,10 @@ Trigger conditions (in evaluate_signal + _monthly_step):
 ### 4.2 CONCENTRATION_TRIM (Priority 3)
 Trigger conditions (all required):
 - AER >= TRIM_AER (2.20).
-- market_value >= TRIM_MIN_MARKET_VALUE (200000.0).
+- Market weight meets the applicable market-cap slab: Large Cap >= 12%; Mid/Small Cap >= 7%. Unknown classifications use the Mid/Small Cap slab.
 - xirr >= TRIM_MIN_XIRR (0.25).
-Effect: partial sell sized to bring the position back to TRIM_TARGET_MULT = 1.40 x the concentration target (fraction = min(1.0, shares / qty)).
+Classification resolves from the AMFI list or cached holding market-cap data; a manual security-ID/ticker override takes precedence.
+Effect: partial sell targets the greater of 1.40 x cost weight or the slab floor (Large Cap 10%; Mid/Small Cap 5%). A sell in the preceding 90 days suppresses a new trim.
 
 ### 4.3 LAGGARD_EXIT (Priority 4, engine-refined)
 Original signal: evaluate_signal flags laggards held over 1 year with sip_multiplier = 0.0.
@@ -197,7 +197,7 @@ The 45%-below-peak auto-liquidation was removed from _intraday_gtt. It previousl
 ### Capital allocation
 - Monthly fresh capital = max(0, real-ledger net buy inflow) from _monthly_net_buy_inflow. Net-sell months inject nothing (no artificial benchmark sell).
 - max_monthly_ceiling governs only the fresh monthly cash injection into `cash`; it does NOT cap redeployment of recycled sell proceeds, which deploy up to the friction-capped available cash (cash / (1 + FRICTION_RATE)).
-- Natural SIP per holding = lane_multiplier x base_unit_sip, floored to SIP_GRANULARITY (Rs 5,000) and capped by MAX_SINGLE_STOCK_SIP.
+- Natural SIP per holding = lane_multiplier x base_unit_sip, floored to SIP_GRANULARITY (Rs 1,000) and capped by MAX_SINGLE_STOCK_SIP.
 
 ### Single-stock cap and sizing
 - The deployable budget is the full available liquid pool (fresh capital + recycled sell proceeds), capped only by friction (cash / (1 + FRICTION_RATE)); the allocator downscales proportionally when the natural total exceeds this budget, then redistributes leftover up to the per-stock cap.
@@ -277,7 +277,7 @@ The 45%-below-peak auto-liquidation was removed from _intraday_gtt. It previousl
 
 ### Hardcoded magic numbers
 - Signals (stage4_signals.py): STOP_LOSS_FLOOR=0.20, STOP_LOSS_CAP=0.45, STOP_LOSS_MULT=1.5, HARD_STOP_MIN_INVESTED=150000.0, HARD_STOP_AER_FLOOR=0.50, TRIM_AER=2.20, TRIM_MIN_MARKET_VALUE=200000.0, TRIM_MIN_XIRR=0.25, TRIM_TARGET_MULT=1.40, INCUBATION_MAX_INVESTED=100000.0, INCUBATION_MAX_DAYS=180, INCUBATION_MAX_AGE_DAYS=365, INCUBATION_GTT_MULT=0.60, GTT_BUFFER_WARN=0.10, TRAILING_PEAK_MULT=2.00, TRAILING_STOP_MULT=1.50, TRAILING_STOP_FLOOR=0.35, TRAILING_STOP_CAP=0.45.
-- SIP lanes: SIP_RUN_UP_DMA_DISTANCE=0.30, SIP_PULLBACK_DMA_DISTANCE_MAX=0.15, SIP_PULLBACK_AER_MAX=1.30, SIP_LANE1_MULT=2.50, SIP_PULLBACK_WINNER_MARGIN=0.10, SIP_BROKEN_TREND_AER=0.85, SIP_OVERALLOC_CAP_125_PCT=1.25, MAX_SINGLE_STOCK_WEIGHT_PCT=0.08, SIP_GRANULARITY=5000.0.
+- SIP lanes: SIP_RUN_UP_DMA_DISTANCE=0.30, SIP_PULLBACK_DMA_DISTANCE_MAX=0.15, SIP_PULLBACK_AER_MAX=1.30, SIP_LANE1_MULT=2.50, SIP_PULLBACK_WINNER_MARGIN=0.10, SIP_BROKEN_TREND_AER=0.85, SIP_GRANULARITY=1000.0. Concentration-trim pauses use TRIM_AER (default 2.20), Large 12%/10% and Mid/Small 7%/5% slabs, cap-tier overrides, and a 90-day cooldown.
 - Backtest engine (stage4_backtest.py): FRICTION_RATE=0.0025, STCG_RATE=0.20, LTCG_RATE=0.125, LTCG_EXEMPTION=125000.0, CASH_RATE_PA=0.0, COOLDOWN_DAYS=90, LAGGARD_EXIT_MIN_HELD_DAYS=730, LAGGARD_EXIT_MIN_NIFTY_LAG=0.15, GTT_STOP_LOSS_MIN_NIFTY_LAG=0.20, LTCG_HOLD_DAYS=365.
 
 ### Incomplete / TODO logic

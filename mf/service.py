@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import date
 
 from mf import analytics, overlap, quality
-from src.xirr import compute_xirr
+from src.mf.personal_performance import compute_mf_xirr
 
 BUY_SIDES = frozenset({"SIP", "PURCHASE", "BUY", "LUMP_SUM", "SUBSCRIPTION",
                        "ALLOTMENT", "BONUS", "GROWTH", "ACCUMULATION", "REINVEST",
@@ -146,23 +146,6 @@ def partition_new_mf_transactions(
     return new_rows, duplicate_rows
 
 
-def _scheme_cashflows(txs: list[dict], terminal_value: float, end_date: str) -> list[tuple[str, float]]:
-    flows: list[tuple[str, float]] = []
-    for t in txs:
-        d = str(t.get("trade_date") or "")[:10]
-        if not d:
-            continue
-        side = str(t.get("side") or "").upper()
-        amt = abs(float(t.get("amount") or t.get("net_amount") or 0))
-        if side in BUY_SIDES:
-            flows.append((d, -amt))
-        elif side in SELL_SIDES or side in DIVIDEND_SIDES:
-            flows.append((d, amt))
-    if terminal_value > 0:
-        flows.append((end_date, terminal_value))
-    return flows
-
-
 def _scheme_valuation(txs: list[dict], nav: float | None, end_date: str) -> dict:
     units = 0.0
     invested = 0.0
@@ -179,13 +162,16 @@ def _scheme_valuation(txs: list[dict], nav: float | None, end_date: str) -> dict
             redeemed += amt
     units = max(0.0, units)
     current_value = units * nav if nav and nav > 0 else 0.0
-    flows = _scheme_cashflows(txs, current_value, end_date)
-    xirr = None
-    if len(flows) >= 2 and any(a < 0 for _, a in flows) and any(a > 0 for _, a in flows):
-        try:
-            xirr = compute_xirr(flows)
-        except Exception:  # noqa: BLE001
-            xirr = None
+    result = compute_mf_xirr(
+        txs,
+        {},
+        person_id=None,
+        include_closed=True,
+        as_of_date=end_date,
+        include_switches=True,
+        include_charges=False,
+        total_value_override=current_value,
+    )
     return {
         "units": round(units, 4),
         "nav": nav,
@@ -193,7 +179,7 @@ def _scheme_valuation(txs: list[dict], nav: float | None, end_date: str) -> dict
         "invested": round(invested, 2),
         "redeemed": round(redeemed, 2),
         "unrealized_gain": round(current_value - max(0.0, invested - redeemed), 2),
-        "xirr": xirr,
+        "xirr": result["xirr"],
         "missing_nav": not nav or nav <= 0,
     }
 

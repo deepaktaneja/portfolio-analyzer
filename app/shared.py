@@ -418,25 +418,3 @@ def security_name(isin, txs=None, holdings=None):
             pass
 
 
-def security_name(isin, txs=None, holdings=None):
-    sid = str(isin or "").strip().upper()
-    if not sid:
-        return ""
-    if holdings is not None:
-        try:
-            m = holdings[holdings["isin"].astype(str).str.strip().str.upper() == sid]
-            if not m.empty:
-                for col in ("symbol", "security"):
-                    if col in m.columns:
-                        v = m.iloc[0].get(col)
-                        if v is not None:
-                            return str(v).strip()
-        except Exception:
-            pass
-    for t in (txs or []):
-        if str(t.get("isin") or "").strip().upper() == sid:
-            for key in ("security", "symbol"):
-                v = t.get(key)
-                if v is not None:
-                    return str(v).strip()
-    return sid

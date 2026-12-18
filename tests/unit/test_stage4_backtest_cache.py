@@ -100,3 +100,24 @@ def test_backtest_cache_key_differs_when_quarantine_reentry_enabled(tmp_path):
         enable_quarantine_reentry=True,
         data_signature="price-signature-v4",
     ) == result
+
+
+def test_backtest_cache_key_includes_market_cap_slab_controls_and_overrides():
+    from performance.stage4_backtest import backtest_cache_key
+
+    baseline = backtest_cache_key(years=5)
+    changed_large_slab = backtest_cache_key(
+        years=5, large_cap_min_trim_weight=0.13
+    )
+    changed_small_slab = backtest_cache_key(
+        years=5, mid_small_cap_trim_target_floor_weight=0.06
+    )
+    changed_cooldown = backtest_cache_key(years=5, trim_cooldown_days=60)
+    disabled_trim = backtest_cache_key(years=5, trim_enabled=False)
+    changed_override = backtest_cache_key(
+        years=5, market_cap_overrides={"INE000000001": "Large Cap"}
+    )
+    assert len({
+        baseline, changed_large_slab, changed_small_slab,
+        changed_cooldown, disabled_trim, changed_override,
+    }) == 6

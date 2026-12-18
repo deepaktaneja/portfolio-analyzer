@@ -179,10 +179,10 @@ def test_laggard_not_triggered_within_one_year():
 # --------------------------------------------------------------------------- #
 def test_sip_multiplier_matrix():
     base = {"dma_50": 110.0, "dma_200": 110.0}  # cmp 120 -> +9.1% above 200-DMA
-    # Lane 1 2.0x Resting Winner: xirr>bench+0.10, 0<=dist<=0.15, aer<1.25
+    # Lane 1 2.5x Resting Winner: xirr>bench+0.10, 0<=dist<=0.15, aer<1.30
     st = _stock(xirr=0.30)
     assert s4.compute_sip_multiplier(st, {**base, "cmp": 120.0, "aer": 1.10}, 0.12) == 2.5
-    # Lane 2 1.0x Cruising: 0<=dist<=0.30, 0.85<=aer<1.35 (xirr low so not 2x)
+    # Lane 2 1.0x Cruising: 0<=dist<=0.30, aer>=0.85 (xirr low so not 2.5x)
     st = _stock(xirr=0.10)
     assert s4.compute_sip_multiplier(st, {**base, "cmp": 120.0, "aer": 0.95}, 0.12) == 1.0
     # Lane 2 1.0x: distance in [0.15, 0.30] -> not 2x, still 1x
@@ -191,9 +191,10 @@ def test_sip_multiplier_matrix():
     # Lane 3 0.0x Run-Up Freeze: distance > +30%
     st = _stock(xirr=0.30)
     assert s4.compute_sip_multiplier(st, {"dma_50": 90.0, "dma_200": 90.0, "cmp": 120.0, "aer": 1.10}, 0.12) == 0.0
-    # Lane 3 0.0x Over-Allocated Freeze: AER >= 1.35
+    # AER alone does not freeze SIP; concentration-trim eligibility is handled
+    # with the configured AER, cap-tier weight slab, and cooldown.
     st = _stock(xirr=0.30)
-    assert s4.compute_sip_multiplier(st, {**base, "cmp": 120.0, "aer": 1.40}, 0.12) == 0.0
+    assert s4.compute_sip_multiplier(st, {**base, "cmp": 120.0, "aer": 1.40}, 0.12) == 1.0
     # Lane 4 0.0x Broken Trend: cmp < 200-DMA
     st = _stock(xirr=0.30)
     assert s4.compute_sip_multiplier(st, {"dma_50": 130.0, "dma_200": 130.0, "cmp": 120.0, "aer": 1.10}, 0.12) == 0.0
@@ -345,7 +346,10 @@ def test_evaluate_signal_trim_aer_override():
     m2 = s4.analyzeStockSignals(stock2, totals, 0.10)  # AER = 1.4
     assert 1.35 <= m2["aer"] < 1.50
     sig_def = s4.evaluate_signal(stock2, m2, totals)  # default trim_aer=2.20 -> no trim
-    sig_low = s4.evaluate_signal(stock2, m2, totals, trim_aer=1.30, min_market_value=100000.0)
+    sig_low = s4.evaluate_signal(
+        stock2, m2, totals, trim_aer=1.30, min_market_value=100000.0,
+        trim_target_mult=1.20,
+    )
     assert sig_def.signal_type != s4.CONCENTRATION_TRIM
     assert sig_low.signal_type == s4.CONCENTRATION_TRIM
 
@@ -483,3 +487,319 @@ def test_incubation_old_stock_after_sell_below_cost():
     assert row["sip_multiplier"] == 0.0 or row["signal_type"] != "Incubating"
 
 
+
+# --------------------------------------------------------------------------- #
+# Concentration Trim refinements (Stage 4E)
+# --------------------------------------------------------------------------- #
+def _trim_totals(mkt_value_total: float = 10_00_000.0) -> s4.PortfolioTotals:
+    return s4.PortfolioTotals(total_invested_cost=mkt_value_total,
+                              total_market_value=mkt_value_total)
+
+
+def _trim_stock(sid: str, *, mv: float, invested: float, xirr: float,
+                start: date, series: list[float] | None = None,
+                qty: float | None = None,
+                market_cap_bucket: str | None = "Large Cap",
+                isin: str | None = None) -> s4.StockInput:
+    return s4.StockInput(
+        security_id=sid, symbol=sid,
+        quantity=qty if qty is not None else (invested / 1000.0),
+        avg_buy_price=1000.0, invested_cost=invested, market_value=mv,
+        xirr=xirr, holding_start_date=start, market_cap_bucket=market_cap_bucket,
+        price_series=series or [1000.0] * 260, isin=isin,
+    )
+
+
+def test_concentration_trim_below_min_weight_no_trim():
+    """aer >= 2.20 with mkt_weight < 0.12 -> no CONCENTRATION_TRIM."""
+    # mv=100k (1% of 10L portfolio), invested=40k -> AER=2.5 >= 2.20, mkt_w=1% < 12%.
+    stock = _trim_stock("LOWW", mv=100_000.0, invested=40_000.0, xirr=0.50,
+                        start=date(2024, 1, 1), qty=100)
+    totals = _trim_totals(mkt_value_total=10_00_000.0)
+    rows = s4.evaluate_signals([stock], totals, 0.10, as_of_date=date(2026, 6, 1),
+                               trim_aer=2.20)
+    r = rows[0]
+    assert r["signal_type"] != s4.CONCENTRATION_TRIM, (
+        f"Expected no trim for mkt_weight=1%, got {r['signal_type']}: {r.get('reason')}"
+    )
+
+
+def test_concentration_trim_above_min_weight_trims():
+    """aer >= 2.20 with mkt_weight >= 0.12 -> CONCENTRATION_TRIM fires."""
+    # mv=150k (15% of 10L portfolio), invested=60k -> AER=2.5 >= 2.20, mkt_w=15% >= 12%.
+    stock = _trim_stock("HIGHW", mv=150_000.0, invested=60_000.0, xirr=0.50,
+                        start=date(2024, 1, 1), qty=150)
+    totals = _trim_totals(mkt_value_total=10_00_000.0)
+    rows = s4.evaluate_signals([stock], totals, 0.10, as_of_date=date(2026, 6, 1),
+                               trim_aer=2.20)
+    r = rows[0]
+    assert r["signal_type"] == s4.CONCENTRATION_TRIM, (
+        f"Expected CONCENTRATION_TRIM for mkt_weight=15%, got {r['signal_type']}"
+    )
+    assert r["sip_multiplier"] == 0.0
+    assert r["over_allocated"] is True
+    assert "AER 2.50x >= 2.20x" in r["sip_reason"]
+
+
+def test_concentration_trim_pause_uses_configured_aer_and_cooldown():
+    stock = _trim_stock(
+        "SIP_TRIM", mv=138_000.0, invested=60_000.0, xirr=0.50,
+        start=date(2024, 1, 1), qty=138,
+    )
+    totals = _trim_totals()
+    as_of = date(2026, 6, 1)
+
+    above_default_but_below_configured = s4.evaluate_signals(
+        [stock], totals, 0.10, as_of_date=as_of, trim_aer=2.50,
+    )[0]
+    assert math.isclose(above_default_but_below_configured["aer"], 2.3)
+    assert above_default_but_below_configured["signal_type"] != s4.CONCENTRATION_TRIM
+    assert above_default_but_below_configured["sip_multiplier"] == 1.0
+    assert above_default_but_below_configured["over_allocated"] is False
+
+    cooldown_suppressed = s4.evaluate_signals(
+        [stock], totals, 0.10, as_of_date=as_of, trim_aer=2.20,
+        recent_sell_dates={"SIP_TRIM": date(2026, 5, 2)},
+    )[0]
+    assert cooldown_suppressed["action"] == "TRIM_COOLDOWN_SUPPRESSED"
+    assert cooldown_suppressed["sip_multiplier"] == 0.0
+    assert cooldown_suppressed["over_allocated"] is True
+    assert "AER 2.30x >= 2.20x" in cooldown_suppressed["sip_reason"]
+
+
+def test_concentration_trim_large_cap_slab_uses_12_and_10_percent():
+    totals = _trim_totals()
+    large_below = _trim_stock(
+        "LARGE11", mv=110_000.0, invested=40_000.0, xirr=0.50,
+        start=date(2024, 1, 1), qty=110, market_cap_bucket="Large Cap",
+    )
+    below_row = s4.evaluate_signals(
+        [large_below], totals, 0.10, as_of_date=date(2026, 6, 1)
+    )[0]
+    assert below_row["signal_type"] != s4.CONCENTRATION_TRIM
+
+    large_above = _trim_stock(
+        "LARGE13", mv=130_000.0, invested=50_000.0, xirr=0.50,
+        start=date(2024, 1, 1), qty=130, market_cap_bucket="Large Cap",
+    )
+    above_row = s4.evaluate_signals(
+        [large_above], totals, 0.10, as_of_date=date(2026, 6, 1)
+    )[0]
+    assert above_row["signal_type"] == s4.CONCENTRATION_TRIM
+    assert above_row["target_sell_rupees"] == 30_000.0
+    assert above_row["reason"].endswith("trim to floor 10%")
+
+
+def test_concentration_trim_mid_small_slab_and_unknown_fallback_use_7_and_5_percent():
+    totals = _trim_totals()
+    mid_below = _trim_stock(
+        "MID6", mv=60_000.0, invested=20_000.0, xirr=0.50,
+        start=date(2024, 1, 1), qty=60, market_cap_bucket="Mid Cap",
+    )
+    below_row = s4.evaluate_signals(
+        [mid_below], totals, 0.10, as_of_date=date(2026, 6, 1)
+    )[0]
+    assert below_row["signal_type"] != s4.CONCENTRATION_TRIM
+
+    for sid, bucket in (("SMALL8", "Small Cap"), ("UNKNOWN8", None)):
+        stock = _trim_stock(
+            sid, mv=80_000.0, invested=30_000.0, xirr=0.50,
+            start=date(2024, 1, 1), qty=80, market_cap_bucket=bucket,
+        )
+        row = s4.evaluate_signals(
+            [stock], totals, 0.10, as_of_date=date(2026, 6, 1)
+        )[0]
+        assert row["signal_type"] == s4.CONCENTRATION_TRIM
+        assert row["target_sell_rupees"] == 30_000.0
+        assert row["reason"].endswith("trim to floor 5%")
+
+
+def test_market_cap_manual_override_precedes_automatic_classification():
+    assert s4.resolve_market_cap_bucket(
+        "INE000000001", "SAMPLE.NS", {"sample": "Large"}
+    ) == "Large Cap"
+
+
+def test_cap_tier_overrides_persist_to_json_only(monkeypatch, tmp_path):
+    override_path = tmp_path / "config" / "cap_tier_overrides.json"
+    monkeypatch.setattr(s4, "CAP_TIER_OVERRIDES_PATH", override_path)
+
+    s4.save_cap_tier_overrides({"SAMPLE.NS": "Large", "INE000000002": "Mid/Small"})
+
+    assert s4.load_cap_tier_overrides() == {
+        "SAMPLE": "Large",
+        "INE000000002": "Mid/Small",
+    }
+    assert override_path.is_file()
+    assert not (tmp_path / "data" / "xirr.sqlite3").exists()
+
+    s4.save_cap_tier_overrides({"SAMPLE.NS": "Mid/Small"})
+    assert s4.load_cap_tier_overrides() == {"SAMPLE": "Mid/Small"}
+
+
+def test_cap_tier_classification_reports_sources_and_dynamic_slabs(monkeypatch):
+    monkeypatch.setattr(s4, "load_cap_tier_overrides", dict)
+    monkeypatch.setattr(s4, "_local_amfi_cap_lookup", lambda: {"INE000000001": "Large Cap"})
+    monkeypatch.setattr(
+        "src.mf.lookthrough.holding_market_cap_bucket",
+        lambda _holding: "Small Cap",
+    )
+
+    override = s4.resolve_cap_tier_classification(
+        {"isin": "INE000000001", "symbol": "SAMPLE"},
+        manual_overrides={"SAMPLE": "Mid/Small"},
+        large_cap_min_trim_weight=0.15,
+        large_cap_trim_target_floor_weight=0.11,
+        mid_small_cap_min_trim_weight=0.08,
+        mid_small_cap_trim_target_floor_weight=0.04,
+    )
+    assert override == {
+        "cap_tier": "Mid/Small",
+        "cap_source": "override",
+        "active_trim_slab": "8%/4%",
+    }
+
+    amfi = s4.resolve_cap_tier_classification({"isin": "INE000000001"})
+    assert amfi == {
+        "cap_tier": "Large",
+        "cap_source": "AMFI",
+        "active_trim_slab": "12%/10%",
+    }
+
+    monkeypatch.setattr(s4, "_local_amfi_cap_lookup", dict)
+    cached = s4.resolve_cap_tier_classification({"isin": "INE000000002"})
+    assert cached["cap_tier"] == "Mid/Small"
+    assert cached["cap_source"] == "cache"
+    monkeypatch.setattr(
+        "src.mf.lookthrough.holding_market_cap_bucket",
+        lambda _holding: None,
+    )
+    fallback = s4.resolve_cap_tier_classification({"isin": "INE000000003"})
+    assert fallback["cap_tier"] == "Mid/Small"
+    assert fallback["cap_source"] == "fallback"
+
+
+def test_bajfinance_cap_override_matches_ticker_and_isin_and_suppresses_trim(
+    monkeypatch, tmp_path
+):
+    override_path = tmp_path / "cap_tier_overrides.json"
+    monkeypatch.setattr(s4, "CAP_TIER_OVERRIDES_PATH", override_path)
+    monkeypatch.setattr(s4, "_local_amfi_cap_lookup", dict)
+
+    holding = {
+        "security_id": "INE296A01032",
+        "isin": "ine296a01032",
+        "ticker": "bajfinance.ns",
+    }
+    for key in ("BAJFINANCE", "bajfinance.NS", "ine296a01032"):
+        s4.save_cap_tier_overrides({key: "Large"})
+        classification = s4.resolve_cap_tier_classification(holding)
+        assert classification == {
+            "cap_tier": "Large",
+            "cap_source": "override",
+            "active_trim_slab": "12%/10%",
+        }
+
+    stock = _trim_stock(
+        "INE296A01032",
+        mv=220_000.0,
+        invested=80_000.0,
+        xirr=0.50,
+        start=date(2024, 1, 1),
+        market_cap_bucket=(
+            "Large Cap" if classification["cap_tier"] == "Large" else "Mid Cap"
+        ),
+        isin="INE296A01032",
+    )
+    row = s4.evaluate_signals(
+        [stock],
+        _trim_totals(mkt_value_total=2_000_000.0),
+        0.10,
+        as_of_date=date(2026, 6, 1),
+        trim_aer=2.20,
+    )[0]
+    assert row["market_weight_pct"] == 0.11
+    assert row["signal_type"] != s4.CONCENTRATION_TRIM
+
+
+def test_concentration_trim_capped_target_not_3p7():
+    """Trim only down to floor weight (10%), not 1.40 x cost_weight if lower."""
+    # mv = 150k, cost = 60k, total_mv = 10L.
+    # cost_weight = 60k/10L = 6%. 1.40 x 6% = 8.4% -> target mv = 84k.
+    # But floor = 10% -> target mv = 100k. Trim = 150k - 100k = 50k.
+    stock = _trim_stock("CAP", mv=150_000.0, invested=60_000.0, xirr=0.50,
+                        start=date(2024, 1, 1), qty=150)
+    totals = _trim_totals(mkt_value_total=10_00_000.0)
+    rows = s4.evaluate_signals([stock], totals, 0.10, as_of_date=date(2026, 6, 1),
+                               trim_aer=2.20, trim_target_mult=1.40,
+                               trim_target_floor_weight=0.10)
+    r = rows[0]
+    assert r["signal_type"] == s4.CONCENTRATION_TRIM
+    # target_value = 10% of 10L = 1,00,000. trim = 150k - 100k = 50k.
+    # shares = floor(50000 / 1000) = 50.
+    assert r["shares_to_sell"] == 50, f"Expected 50 shares, got {r['shares_to_sell']}"
+    assert r["target_sell_rupees"] == 50_000.0, (
+        f"Expected target 50000, got {r.get('target_sell_rupees')}"
+    )
+    # Post-trim market weight = (150k - 50k) / 10L = 10% (floor, not 8.4% or 3.7%).
+    post_trim_mv = stock.market_value - r["target_sell_rupees"]
+    assert abs(post_trim_mv / totals.total_market_value - 0.10) < 1e-6
+
+
+def test_concentration_trim_cooldown_suppresses():
+    """Recent Sell within 90 days -> CONCENTRATION_TRIM suppressed."""
+    # mv=150k (15%), invested=60k -> AER=2.5 >= 2.20, mkt_w=15% >= 12%.
+    stock = _trim_stock("COOL", mv=150_000.0, invested=60_000.0, xirr=0.50,
+                        start=date(2024, 1, 1), qty=150)
+    totals = _trim_totals(mkt_value_total=10_00_000.0)
+    # Sell 30 days ago (within 90-day cooldown)
+    recent_sells = {"COOL": date(2026, 5, 2)}
+    rows = s4.evaluate_signals([stock], totals, 0.10, as_of_date=date(2026, 6, 1),
+                               trim_aer=2.20, recent_sell_dates=recent_sells)
+    r = rows[0]
+    assert r["signal_type"] == s4.CONCENTRATION_TRIM
+    assert r["action"] == "TRIM_COOLDOWN_SUPPRESSED", (
+        f"Expected TRIM_COOLDOWN_SUPPRESSED, got {r['action']}: {r.get('reason')}"
+    )
+    assert r["shares_to_sell"] == 0
+    assert r["trim_cooldown_remaining_days"] == 60
+    assert "cooldown" in r.get("reason", "").lower()
+
+
+def test_concentration_trim_cooldown_expired_allows():
+    """Recent Sell older than 90 days -> CONCENTRATION_TRIM allowed."""
+    # mv=150k (15%), invested=60k -> AER=2.5 >= 2.20, mkt_w=15% >= 12%.
+    stock = _trim_stock("COOL2", mv=150_000.0, invested=60_000.0, xirr=0.50,
+                        start=date(2024, 1, 1), qty=150)
+    totals = _trim_totals(mkt_value_total=10_00_000.0)
+    # Sell 100 days ago (outside 90-day cooldown)
+    recent_sells = {"COOL2": date(2026, 2, 20)}
+    rows = s4.evaluate_signals([stock], totals, 0.10, as_of_date=date(2026, 6, 1),
+                               trim_aer=2.20, recent_sell_dates=recent_sells)
+    r = rows[0]
+    assert r["signal_type"] == s4.CONCENTRATION_TRIM
+    assert r["action"] == "TRIM_TO_FLOOR", (
+        f"Expected TRIM_TO_FLOOR after cooldown expired, got {r['action']}"
+    )
+    assert r["shares_to_sell"] == 50
+
+
+def test_concentration_trim_cooldown_uses_isin_and_configured_days():
+    stock = _trim_stock(
+        "COOL_ISIN", mv=150_000.0, invested=60_000.0, xirr=0.50,
+        start=date(2024, 1, 1), qty=150, isin="INE000000001",
+    )
+    totals = _trim_totals()
+    recent_sells = {"INE000000001": date(2026, 5, 12)}
+
+    within_cooldown = s4.evaluate_signals(
+        [stock], totals, 0.10, as_of_date=date(2026, 6, 1),
+        trim_cooldown_days=30, recent_sell_dates=recent_sells,
+    )[0]
+    assert within_cooldown["action"] == "TRIM_COOLDOWN_SUPPRESSED"
+
+    after_cooldown = s4.evaluate_signals(
+        [stock], totals, 0.10, as_of_date=date(2026, 6, 1),
+        trim_cooldown_days=15, recent_sell_dates=recent_sells,
+    )[0]
+    assert after_cooldown["action"] == "TRIM_TO_FLOOR"
