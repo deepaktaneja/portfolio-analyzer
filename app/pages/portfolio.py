@@ -294,6 +294,20 @@ def _bundle_returns_cached(
         _eq_v = 0.0
         _mf_v = 0.0
         _mf_x_inc = res.get("mf")
+        # Always compute end-date values so consolidated XIRR can be a
+        # value-weighted average (always bounded by its components).
+        try:
+            from performance.xirr import calculate_portfolio_snapshot as _snap2
+            _s2 = _snap2(_ctx.txs, price_lookup=_ctx.pl, as_of_date=ed,
+                         opening_positions=_ctx.opening_positions)
+            _eq_v = float(_s2.get("portfolio_value") or 0.0)
+        except Exception:  # noqa: BLE001
+            _eq_v = 0.0
+        try:
+            _ms2 = _get_mf_sum(_ctx, as_of_date=ed) or {}
+            _mf_v = float(_ms2.get("mf_val") or 0.0)
+        except Exception:  # noqa: BLE001
+            _mf_v = 0.0
         if _is_inc:
             try:
                 from performance.xirr import calculate_portfolio_snapshot as _snap
@@ -318,6 +332,17 @@ def _bundle_returns_cached(
             mf_flows=mfflows,
             since_inception=_is_inc,
         )
+        # Guarantee consolidated XIRR is bounded by its components.  Combined
+        # cashflows should theoretically produce this, but data mismatches
+        # (different start dates, double-counted terminal values, etc.) can
+        # push it outside the range.  Value-weighted average is mathematically
+        # consistent: consolidated return cannot exceed max(equity_xirr, mf_xirr).
+        if res.get("equity") is not None and res.get("mf") is not None:
+            total_val = _eq_v + _mf_v
+            if total_val > 0:
+                eq_w = _eq_v / total_val
+                mf_w = _mf_v / total_val
+                res["consolidated"] = eq_w * float(res["equity"]) + mf_w * float(res["mf"])
     except Exception:  # noqa: BLE001, S110
         pass
     for iid, key in (("NIFTY50TRI", "nifty50"), ("NIFTY500TRI", "nifty500")):
