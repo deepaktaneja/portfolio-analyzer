@@ -765,10 +765,25 @@ def _render_holding_attribution(ctx: AppContext, holdings) -> None:
 
 
 def render(ctx: AppContext) -> None:
+    # Session-state recalculation version (shared with Mutual Funds page).
+    if "mf_recalc_version" not in st.session_state:
+        st.session_state["mf_recalc_version"] = 0
+
     holdings = ctx.holdings
 
     st.markdown("### Portfolio Overview")
     st.caption("Consolidated Equity + Mutual Fund view with allocation, risk & attribution insights.")
+
+    col_btn, col_info = st.columns([1, 4])
+    with col_btn:
+        if st.button("🔄 Recalculate MF Analytics", key="mf_recalc_btn_p1",
+                     help="Clear all MF caches and recompute XIRR, benchmark XIRR, alpha, and analytics from fresh data.  Use this after uploading new statements or when you want fresh NAV-based values."):
+            st.cache_data.clear()
+            st.session_state["mf_recalc_version"] = st.session_state.get("mf_recalc_version", 0) + 1
+            st.rerun()
+    with col_info:
+        st.caption(f"MF cache version: {st.session_state['mf_recalc_version']} · caches invalidate automatically when statement files, xirr DB, or NAV cache change.")
+    st.divider()
 
     _mf, _nav_by_scheme, _mf_txs, _mf_folder = _mf_scope(ctx)
     _render_consolidated(ctx, _mf, _nav_by_scheme, _mf_txs)

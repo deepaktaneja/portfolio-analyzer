@@ -111,7 +111,7 @@ def _readonly_sqlite_connection(db_path: str) -> sqlite3.Connection:
     return connection
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(max_entries=8)
 def _load_mf_people(
     db_path: str,
     person_id: int | None = None,
@@ -120,8 +120,15 @@ def _load_mf_people(
     as_of_date=None,
     db_mtime: int | None = None,
     nav_cache_mtime: int | None = None,
+    recalc_version: int = 0,
 ) -> list[tuple[int, str]]:
-    """Read-only list of distinct people (id, name) from data/xirr.sqlite3."""
+    """Read-only list of distinct people (id, name) from data/xirr.sqlite3.
+
+    Cached persistently (no TTL) — invalidated only when db_mtime,
+    nav_cache_mtime, or recalc_version changes.  Recalculation is
+    user-triggered via the "Recalculate MF Analytics" button, not on
+    every page load.
+    """
     with closing(_readonly_sqlite_connection(db_path)) as connection:
         rows = connection.execute(
             "SELECT DISTINCT id, name FROM people ORDER BY name COLLATE NOCASE, id"
@@ -526,8 +533,7 @@ def _scheme_rows_uncached(
     # they drop from Active Holdings, Asset Allocation, Total Current Value and
     # Rebalancing — while ALL historical transactions stay in the pooled XIRR
     # stream (mf_txs is returned unfiltered).
-    import importlib, mf.service as _mf_svc
-    importlib.reload(_mf_svc)
+    import mf.service as _mf_svc
     valuation = (
         _mf_svc.load_valuation_holdings(folder)
         or _mf_svc.load_valuation_holdings("data/mf")
@@ -3495,6 +3501,28 @@ def _render_documentation() -> None:
 
 
 def render(ctx: AppContext) -> None:
+    # Session-state recalculation version.  Incremented when the user clicks
+    # "Recalculate MF Analytics" — invalidates all MF @st.cache_data caches so
+    # computations run once with fresh data, instead of re-running on every
+    # page load.  Data-change invalidation (source file mtime, db mtime, nav
+    # cache mtime) still happens automatically via the cache keys.
+    if "mf_recalc_version" not in st.session_state:
+        st.session_state["mf_recalc_version"] = 0
+    recalc_version = st.session_state["mf_recalc_version"]
+
+    # Manual recalculation control: computations are cached and only re-run
+    # when source data changes (statement files, db, nav cache mtime) OR when
+    # the user clicks "Recalculate MF Analytics" below.  Nothing is computed
+    # in real-time on every page load.
+    col_btn, col_info = st.columns([1, 4])
+    with col_btn:
+        if st.button("🔄 Recalculate MF Analytics", key="mf_recalc_btn",
+                     help="Clear all MF caches and recompute XIRR, benchmark XIRR, alpha, and analytics from fresh data.  Use this after uploading new statements or when you want fresh NAV-based values."):
+            st.cache_data.clear()
+            st.session_state["mf_recalc_version"] = st.session_state.get("mf_recalc_version", 0) + 1
+            st.rerun()
+    with col_info:
+        st.caption(f"MF cache version: {st.session_state['mf_recalc_version']} · caches invalidate automatically when statement files, xirr DB, or NAV cache change.")
     """Entry point for the Mutual Funds Annual Review & Rebalancing page."""
     _render_documentation()
 
@@ -3513,6 +3541,7 @@ def render(ctx: AppContext) -> None:
         ctx.filters.end_date,
         db_mtime,
         nav_cache_mtime,
+        recalc_version=recalc_version,
     )
     name_counts: dict[str, int] = {}
     for _person_id, name in people:
