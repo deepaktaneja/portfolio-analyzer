@@ -232,6 +232,25 @@ def _annualize_ret(total, days):
         return None
 
 def _bundle_returns(ctx, mf, mf_txs, nav_by_scheme, start, end):
+    return _bundle_returns_cached(
+        ctx,
+        mf_txs,
+        nav_by_scheme,
+        start,
+        end,
+    )
+
+
+@st.cache_data(max_entries=32)
+def _bundle_returns_cached(
+    ctx,
+    mf_txs,
+    nav_by_scheme,
+    start,
+    end,
+):
+    """Cached version of _bundle_returns.  Invalidated when mf_recalc_version changes,
+    source files change, DB changes, or NAV cache changes (all via ctx/xirr_db_path mtime keys)."""
     from datetime import date as _d
 
     from market_data.prices import get_index_tri
@@ -469,18 +488,27 @@ def _render_returns_by_investment_type(ctx, mf, holdings, mf_txs, nav_by_scheme)
     ui.safe_dataframe(pd.DataFrame(yrow))
 
 
-def _period_bounds(f, sel):
-    from datetime import date as _d
-    if sel == "Since inception":
-        return f.start_date, f.end_date
-    yy = int(sel)
-    ps = _d(yy, 1, 1)
-    if f.start_date and ps < f.start_date:
-        ps = f.start_date
-    pe = min(_d(yy, 12, 31), _d.today())
-    if f.end_date and pe > f.end_date:
-        pe = f.end_date
-    return ps, pe
+def _consolidated_period(f):
+    """Return (start, end, sel) for the consolidated portfolio period selector."""
+    opts = _year_options(f.txs, [], f)
+    if st.session_state.get("cons_period") not in opts:
+        st.session_state["cons_period"] = "Since inception"
+    sel = st.selectbox("Period", opts, key="cons_period")
+    p_start, p_end = _period_bounds(f, sel)
+    return p_start, p_end, sel
+
+
+def _cache_get(key, compute_fn):
+    """Manual session-state cache: compute once per (key, mf_recalc_version).
+    Invalidated when user clicks "Recalculate MF Analytics" (bumps mf_recalc_version)
+    or when data changes (key includes date ranges / person_id)."""
+    recalc_version = st.session_state.get("mf_recalc_version", 0)
+    cache_key = f"{key}:{recalc_version}"
+    if cache_key in st.session_state:
+        return st.session_state[cache_key]
+    result = compute_fn()
+    st.session_state[cache_key] = result
+    return result
 
 def _year_options(txs, mf_txs, f):
     from datetime import date as _d
