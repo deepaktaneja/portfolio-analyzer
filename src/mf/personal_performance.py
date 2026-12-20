@@ -769,7 +769,15 @@ def personal_benchmark_xirr(
     bench = normalise_nav_series(benchmark_series)
     if not bench:
         return None
-    first_date = min(t["date"] for t in txs)
+    # Use the first purchase date (external money into the scheme) rather
+    # than the first transaction of any type (which could be a recent
+    # SWITCH_IN/STP_IN — recycled capital, not new investor money).  This is
+    # consistent with personal_since_inception_xirr() which uses
+    # first_purchase_date().  Prevents schemes built via STP/switch-ins from
+    # being incorrectly suppressed as "too short tenure".
+    first_date = first_purchase_date(txs)
+    if first_date is None:
+        first_date = min(t["date"] for t in txs)
     if (as_of_date - first_date).days < MIN_HOLDING_DAYS:
         return None
     units = 0.0
