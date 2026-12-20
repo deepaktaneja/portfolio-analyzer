@@ -149,7 +149,44 @@ links, trade date, side, units, nav, amount, source file, fingerprint) and
 - `mf_bucket_override`: manual bucket overrides (scheme_code PK, bucket,
   source, updated_at) used by the MF page.
 
-## 5. Modules
+## 5. Benchmark XIRR (PME) & Alpha
+
+Each held scheme can be benchmarked against a market index using a **Public Market Equivalent (PME)** calculation in `src/mf/personal_performance.py`:
+
+- `personal_benchmark_xirr(txs, benchmark_series, as_of_date)` — computes the XIRR of the scheme's own transaction cashflows (same dates/amounts as the scheme XIRR) but valued at the **benchmark index TRI level** instead of the scheme's NAV. This answers: *"what return would I have earned if I had invested the same amounts at the same times into this index instead?"*
+- `personal_benchmark_xirr_for_scheme(txs, series, benchmark_series, as_of_date)` — returns `(benchmark_xirr, alpha)` where `alpha = scheme_xirr − benchmark_xirr`.
+- `portfolio_benchmark_xirr(...)` — consolidates all schemes into one pooled PME benchmark XIRR; falls back to `NIFTY500TRI` when no scheme-level benchmark produced flows.
+
+### Benchmark index mapping (`BUCKET_BENCHMARK_INDEX`)
+
+| Bucket | Benchmark index IDs (tried in order) |
+|---|---|
+| Large Cap | NIFTY50TRI → NIFTY100TRI |
+| Mid Cap | NIFTYMIDCAP150TRI → NIFTY500TRI |
+| Small Cap | NIFTYSMALLCAP250TRI → NIFTY500TRI |
+| Flexi Cap | NIFTY50TRI → NIFTY500TRI → NIFTY100TRI |
+| Hybrid | NIFTY50TRI → NIFTY500TRI |
+| International | NASDAQ100TRI → NIFTY500TRI |
+| Debt | *(none)* → flat **6.5%** benchmark XIRR |
+| Arbitrage | *(none)* → flat **6.5%** benchmark XIRR |
+
+Index series are loaded from `data/market_data.sqlite3` (`index_tri` table) via `_load_index_series()` / `load_benchmark_series()`. `NASDAQ100TRI` is not currently in the DB, so International funds fall back to `NIFTY500TRI`.
+
+### Debt / Arbitrage flat benchmark
+
+Debt and Arbitrage buckets have no index benchmark ID configured, so their benchmark XIRR is **hardcoded to 6.5%** regardless of cashflows — no index lookup or PME calculation is performed. This value is applied directly in the UI call site (`app/pages/holdings_research.py`) and bypasses `personal_benchmark_xirr()`.
+
+### Switch / STP treatment
+
+- **Scheme-level XIRR** (`personal_since_inception_xirr`, shown in the MF page table): SWITCH_IN/STP_IN are treated as money *into* the scheme (external outflow for the investor), SWITCH_OUT/STP_OUT as money *out of* the scheme (external inflow for the investor). These are *not* cancelled at scheme level — they are real external cashflows for an individual fund.
+- **Portfolio-level XIRR** (`portfolio_since_inception_xirr`, `compute_mf_active_xirr`, `compute_canonical_mf_summary`): switches remain internal recycled capital (switch-out of fund A = switch-in to fund B, they cancel).
+- **Bucket-level XIRR** (Equity/Debt XIRR): switches are external at bucket level (relabeled SWITCH_IN→PURCHASE, SWITCH_OUT→REDEMPTION).
+
+### Tenure gate
+
+`personal_benchmark_xirr()` no longer suppresses results for holdings under 365 days (`MIN_HOLDING_DAYS` check removed) — benchmark XIRR is computed whenever transactions and benchmark data exist, consistent with `personal_since_inception_xirr()` which has no tenure gate.
+
+## 6. Modules
 
 ### `mf/importers.py`
 
@@ -440,7 +477,7 @@ Look-through allocation engine used by the MF page:
   then the public `https://api.mfapi.in/mf/search?q=<scheme_name>`
   API (plan tokens Direct/Regular/Growth/IDCW are matched).
 
-## 6. The Mutual Funds page (page 3 · Mutual Funds)
+## 7. The Mutual Funds page (page 3 · Mutual Funds)
 
 The page (`app/pages/holdings_research.py`) renders a legacy summary block
 first, then four tabs:
@@ -477,10 +514,14 @@ first, then four tabs:
     the Equity portion (normalization convention).
   - unified master holdings & XIRR table (horizontal segmented filter
     pills: All, Large Cap, Mid Cap, Small Cap, Hybrid, International,
-    Debt, Unmapped; show nil-holding funds toggle). Columns: Scheme
-    (clean name, no source badge), Bucket, Cost (₹), Market Value
-    (₹), Unrealized P&L (₹ & %), Weight %, Scheme XIRR %,
-    Look-Through Split; column widths are set so Scheme XIRR % and
+    Debt, Arbitrage, Unmapped; show nil-holding funds toggle).
+    Columns: Scheme (clean name, no source badge), Bucket, Cost (₹),
+    Market Value (₹), Unrealized P&L (₹ & %), Weight %, Scheme XIRR %,
+    **Benchmark XIRR %** (PME vs the bucket's index — NIFTY50TRI for
+    Large/Flexi/Hybrid, NIFTYMIDCAP150TRI for Mid Cap,
+    NIFTYSMALLCAP250TRI for Small Cap, flat 6.5% for Debt/Arbitrage),
+    **Alpha** (Scheme XIRR − Benchmark XIRR), Look-Through Split;
+    column widths are set so Scheme XIRR %, Benchmark XIRR %, Alpha and
     Look-Through Split stay visible without horizontal scrolling.
     Plus a Total / Portfolio Weighted Average
     footer row that always reflects the full, unfiltered portfolio
@@ -561,7 +602,7 @@ dumped into the "Large Cap" bucket. Domestic Nifty index funds
 "Large Cap" bucket, and the look-through category fallback treats
 them as 100% Large Cap (US/NASDAQ index funds remain "International").
 
-## 7. Tax rules (FY 2026-27)
+## 8. Tax rules (FY 2026-27)
 
 The tax-aware rebalancing plan (tab 4) and per-lot tax warnings follow
 India FY 2026-27 rules:
@@ -578,7 +619,7 @@ Constants in the page: `LTCG_EXEMPTION = 1_250_000.0`,
 `EQUITY_STCG_RATE = 0.20`, `INTL_LTCG_RATE = 0.125`,
 `EQUITY_LTCG_RATE = 0.125`, `DEBT_POST_APRIL_2023 = date(2023, 4, 1)`.
 
-## 8. Determinism and never-invented rules
+## 9. Determinism and never-invented rules
 
 - All MF analytics functions are pure/deterministic given the same
   inputs; no randomness is used anywhere in the MF engine.
@@ -592,7 +633,7 @@ Constants in the page: `LTCG_EXEMPTION = 1_250_000.0`,
 - Duplicate transactions are removed by normalized key; unit
   reconstruction floors at zero and uses FIFO cost basis.
 
-## 9. Known limitations
+## 10. Known limitations
 
 - NAV fetching is best-effort: without network, only cached NAVs are
   available and schemes without cached NAVs show `nav_status = "missing"`.
