@@ -976,6 +976,17 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
         mf_flows=mf_flows,
         since_inception=(sel == "Since inception"),
     )
+    # Guarantee consolidated XIRR is bounded by its components — same
+    # value-weighted-average logic used in _bundle_returns_cached (Returns by
+    # Investment Type table).  Combined cashflows should theoretically produce
+    # this, but data mismatches (different start dates, double-counted terminal
+    # values, etc.) can push it outside the range.
+    if _eq_xirr is not None and canon_mf_xirr is not None:
+        total_val = float(eq_val or 0.0) + float(mf_val or 0.0)
+        if total_val > 0:
+            eq_w = float(eq_val or 0.0) / total_val
+            mf_w = float(mf_val or 0.0) / total_val
+            cons_xirr = eq_w * float(_eq_xirr) + mf_w * float(canon_mf_xirr)
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Total Portfolio Value", inr(total_val))
