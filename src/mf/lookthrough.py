@@ -1325,16 +1325,35 @@ def import_monthly_disclosures_from_dir(
             }
             clean_scheme_name = icici_sheet_hints.get(sname.strip().lower(), "")
             if not clean_scheme_name:
-                # Pick the first unique title cell mentioning Fund / Scheme
+                # Pick the scheme name from title rows. Prefer explicit
+                # "SCHEME NAME : <name>" cells (SBI / some AMCs label the
+                # actual scheme this way), then fall back to the first
+                # unique title cell mentioning Fund / Scheme.
                 seen_t: list[str] = []
                 for t in top_texts:
                     if t not in seen_t:
                         seen_t.append(t)
-                for t in seen_t:
-                    if any(w in t.lower() for w in ("fund", "advantage", "hybrid", "equity & debt")):
-                        # Strip parenthetical subtitles like "(An open ended ...)"
-                        clean_scheme_name = re.sub(r"\s*\([^)]*\)", "", t).strip()
+                # First pass: explicit "SCHEME NAME" / "SCHEME" label
+                for i, t in enumerate(seen_t):
+                    tl = t.lower()
+                    if any(k in tl for k in ("scheme name", "scheme :", "fund name")):
+                        # Take text after the colon if present
+                        if ":" in t:
+                            after_colon = t.split(":", 1)[1].strip()
+                        else:
+                            after_colon = ""
+                        # If colon cell is empty after split, try next cell in same row
+                        if not after_colon and i + 1 < len(seen_t):
+                            after_colon = seen_t[i + 1].strip()
+                        clean_scheme_name = after_colon
+                        clean_scheme_name = re.sub(r"\s*\([^)]*\)", "", clean_scheme_name).strip()
                         break
+                # Second pass: generic Fund / Advantage / Hybrid / Equity & Debt
+                if not clean_scheme_name:
+                    for t in seen_t:
+                        if any(w in t.lower() for w in ("fund", "advantage", "hybrid", "equity & debt")):
+                            clean_scheme_name = re.sub(r"\s*\([^)]*\)", "", t).strip()
+                            break
             if not clean_scheme_name:
                 clean_scheme_name = f"{title_blob} {sname}".strip()
 
