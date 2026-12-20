@@ -488,6 +488,20 @@ def _render_returns_by_investment_type(ctx, mf, holdings, mf_txs, nav_by_scheme)
     ui.safe_dataframe(pd.DataFrame(yrow))
 
 
+def _period_bounds(f, sel):
+    from datetime import date as _d
+    if sel == "Since inception":
+        return f.start_date, f.end_date
+    yy = int(sel)
+    ps = _d(yy, 1, 1)
+    if f.start_date and ps < f.start_date:
+        ps = f.start_date
+    pe = min(_d(yy, 12, 31), _d.today())
+    if f.end_date and pe > f.end_date:
+        pe = f.end_date
+    return ps, pe
+
+
 def _consolidated_period(f):
     """Return (start, end, sel) for the consolidated portfolio period selector."""
     opts = _year_options(f.txs, [], f)
