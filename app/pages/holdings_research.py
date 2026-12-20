@@ -3925,15 +3925,16 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
                 "Since Inception XIRR": _fmt_opt_pct(eff_since_xirr),
             }
             str_code = str(code)
-            bench = benchmark_by_scheme.get(str_code) or []
-            sch_txs = tx_by.get(str_code, [])
-            # Debt / Arbitrage buckets have no index benchmark; use 6.5%
-            # flat benchmark XIRR as fallback when no TRI data is available.
-            default_xirr_pct = 0.065 if r.get("bucket") in ("Debt", "Arbitrage") else None
-            bm_xirr, _raw_alpha = pp_perf.personal_benchmark_xirr_for_scheme(
-                sch_txs, series_by.get(str_code, []), bench, _as_of,
-                default_xirr_pct=default_xirr_pct,
-            )
+            # Debt / Arbitrage buckets have no index benchmark; use a flat
+            # 6.5% benchmark XIRR regardless of cashflows.
+            if r.get("bucket") in ("Debt", "Arbitrage"):
+                bm_xirr = 0.065
+            else:
+                bench = benchmark_by_scheme.get(str_code) or []
+                sch_txs = tx_by.get(str_code, [])
+                bm_xirr, _raw_alpha = pp_perf.personal_benchmark_xirr_for_scheme(
+                    sch_txs, series_by.get(str_code, []), bench, _as_of,
+                )
             alpha = (
                 round(float(eff_since_xirr) - float(bm_xirr), 2)
                 if (eff_since_xirr is not None and bm_xirr is not None and sch["since_inception_xirr"] is not None)
