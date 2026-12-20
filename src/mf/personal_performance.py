@@ -641,7 +641,7 @@ BUCKET_BENCHMARK_INDEX: dict[str, list[str]] = {
     "Small Cap": ["NIFTYSMALLCAP250TRI", "NIFTY500TRI"],
     "Flexi Cap": ["NIFTY50TRI", "NIFTY500TRI", "NIFTY100TRI"],
     "Hybrid": ["NIFTY50TRI", "NIFTY500TRI"],
-    "International": ["NASDAQ100TRI"],
+    "International": ["NIFTY500TRI"],
     "Debt": [],
     "Arbitrage": [],
 }
@@ -806,9 +806,12 @@ def personal_benchmark_xirr_for_scheme(
     txs, series, benchmark_series, as_of_date: date,
     default_xirr_pct: float | None = None,
 ) -> tuple[float | None, float | None]:
-    bm_xirr = personal_benchmark_xirr(txs, benchmark_series, as_of_date)
-    if bm_xirr is None and default_xirr_pct is not None:
+    # When a default is provided (e.g. 6.5% for Debt/Arbitrage buckets),
+    # always use it regardless of whether a benchmark index series exists.
+    if default_xirr_pct is not None:
         bm_xirr = default_xirr_pct
+    else:
+        bm_xirr = personal_benchmark_xirr(txs, benchmark_series, as_of_date)
     scheme_xirr = personal_since_inception_xirr(txs, series)
     alpha = None
     if scheme_xirr is not None and bm_xirr is not None:
