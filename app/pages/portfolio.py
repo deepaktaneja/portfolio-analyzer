@@ -234,8 +234,6 @@ def _annualize_ret(total, days):
 def _bundle_returns(ctx, mf, mf_txs, nav_by_scheme, start, end):
     return _bundle_returns_cached(
         ctx,
-        mf_txs,
-        nav_by_scheme,
         start,
         end,
     )
@@ -243,9 +241,7 @@ def _bundle_returns(ctx, mf, mf_txs, nav_by_scheme, start, end):
 
 @st.cache_data(max_entries=32)
 def _bundle_returns_cached(
-    ctx,
-    mf_txs,
-    nav_by_scheme,
+    _ctx,
     start,
     end,
 ):
@@ -262,9 +258,9 @@ def _bundle_returns_cached(
     if days <= 0:
         return res
     try:
-        eres_e = calculate_portfolio_xirr(ctx.txs, actions=ctx.corporate_actions, dividends=ctx.dividend_flows,
-                                          start_date=sd, end_date=ed, price_lookup=ctx.pl,
-                                          opening_positions=ctx.opening_positions)
+        eres_e = calculate_portfolio_xirr(_ctx.txs, actions=_ctx.corporate_actions, dividends=_ctx.dividend_flows,
+                                          start_date=sd, end_date=ed, price_lookup=_ctx.pl,
+                                          opening_positions=_ctx.opening_positions)
         res["equity"] = eres_e.get("xirr")
     except Exception:  # noqa: BLE001, S110
         pass
@@ -276,22 +272,22 @@ def _bundle_returns_cached(
         )
         _sd_inc = sd if isinstance(sd, _d_inc) else _d_inc.fromisoformat(str(sd)[:10])
         if _sd_inc <= _d_inc(2004, 1, 1):
-            _ms_inc = _get_mf_summary_inc(ctx, as_of_date=ed) or {}
+            _ms_inc = _get_mf_summary_inc(_ctx, as_of_date=ed) or {}
             if _ms_inc.get("xirr") is not None:
                 res["mf"] = float(_ms_inc["xirr"]) / 100.0
         if res["mf"] is None:
-            res["mf"] = _get_mf_period(ctx, sd, ed)
+            res["mf"] = _get_mf_period(_ctx, sd, ed)
     except Exception:  # noqa: BLE001, S110
         pass
     try:
-        eres = calculate_portfolio_xirr(ctx.txs, actions=ctx.corporate_actions, dividends=ctx.dividend_flows,
-                                        start_date=sd, end_date=ed, price_lookup=ctx.pl,
-                                        opening_positions=ctx.opening_positions)
+        eres = calculate_portfolio_xirr(_ctx.txs, actions=_ctx.corporate_actions, dividends=_ctx.dividend_flows,
+                                        start_date=sd, end_date=ed, price_lookup=_ctx.pl,
+                                        opening_positions=_ctx.opening_positions)
         from app.mf_ui import get_canonical_mf_period_flows as _get_mf_flows
         from app.mf_ui import get_canonical_consolidated_xirr as _get_cons_xirr
         from app.mf_ui import get_canonical_mf_summary as _get_mf_sum
         eflows = eres.get("cashflows") or []
-        mfflows = _get_mf_flows(ctx, sd, ed)
+        mfflows = _get_mf_flows(_ctx, sd, ed)
         from datetime import date as _date_cls
         _sd_cmp = sd if isinstance(sd, _date_cls) else _date_cls.fromisoformat(str(sd)[:10])
         _is_inc = _sd_cmp <= _date_cls(2004, 1, 1)
@@ -301,17 +297,17 @@ def _bundle_returns_cached(
         if _is_inc:
             try:
                 from performance.xirr import calculate_portfolio_snapshot as _snap
-                _s = _snap(ctx.txs, price_lookup=ctx.pl, as_of_date=ed,
-                           opening_positions=ctx.opening_positions)
+                _s = _snap(_ctx.txs, price_lookup=_ctx.pl, as_of_date=ed,
+                           opening_positions=_ctx.opening_positions)
                 _eq_v = float(_s.get("portfolio_value") or 0.0)
             except Exception:  # noqa: BLE001
                 _eq_v = 0.0
-            _ms = _get_mf_sum(ctx, as_of_date=ed) or {}
+            _ms = _get_mf_sum(_ctx, as_of_date=ed) or {}
             _mf_v = float(_ms.get("mf_val") or 0.0)
             if _ms.get("xirr") is not None:
                 _mf_x_inc = float(_ms["xirr"]) / 100.0
         res["consolidated"] = _get_cons_xirr(
-            ctx,
+            _ctx,
             start_date=None if _is_inc else sd,
             end_date=ed,
             equity_xirr=res.get("equity"),
@@ -330,10 +326,10 @@ def _bundle_returns_cached(
             from datetime import date as _d_cls
             sd_str = str(sd)[:10]
             ed_str = str(ed)[:10]
-            a = get_index_tri(iid, sd_str, db_path=ctx.market_db_path)
+            a = get_index_tri(iid, sd_str, db_path=_ctx.market_db_path)
             eff_days = days
-            if not a and ctx.market_db_path:
-                conn = sqlite3.connect(str(ctx.market_db_path))
+            if not a and _ctx.market_db_path:
+                conn = sqlite3.connect(str(_ctx.market_db_path))
                 try:
                     row = conn.execute(
                         "SELECT trade_date, COALESCE(level, raw_level) FROM index_tri WHERE index_id = ? AND trade_date >= ? AND trade_date <= ? AND COALESCE(level, raw_level) IS NOT NULL ORDER BY trade_date ASC LIMIT 1",
@@ -346,7 +342,7 @@ def _bundle_returns_cached(
                     d0 = _d_cls.fromisoformat(str(row[0])[:10])
                     d1 = ed if isinstance(ed, _d_cls) else _d_cls.fromisoformat(ed_str)
                     eff_days = max(1, (d1 - d0).days)
-            b = get_index_tri(iid, ed_str, db_path=ctx.market_db_path)
+            b = get_index_tri(iid, ed_str, db_path=_ctx.market_db_path)
             if a and b:
                 res[key] = _annualize_ret(float(b) / float(a) - 1.0, eff_days)
         except Exception:  # noqa: BLE001, S110
