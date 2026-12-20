@@ -637,11 +637,11 @@ def scheme_rolling_returns(
 
 BUCKET_BENCHMARK_INDEX: dict[str, list[str]] = {
     "Large Cap": ["NIFTY50TRI", "NIFTY100TRI"],
-    "Mid Cap": ["NIFTY500TRI", "NIFTYMIDCAP150TRI"],
-    "Small Cap": ["NIFTY500TRI", "NIFTYSMALLCAP250TRI"],
+    "Mid Cap": ["NIFTYMIDCAP150TRI", "NIFTY500TRI"],
+    "Small Cap": ["NIFTYSMALLCAP250TRI", "NIFTY500TRI"],
     "Flexi Cap": ["NIFTY50TRI", "NIFTY500TRI", "NIFTY100TRI"],
     "Hybrid": ["NIFTY50TRI", "NIFTY500TRI"],
-    "International": [],
+    "International": ["NASDAQ100TRI"],
     "Debt": [],
     "Arbitrage": [],
 }
@@ -823,9 +823,11 @@ def portfolio_benchmark_xirr(
     as_of_date: date,
     market_db_path: str | None = None,
     buckets_by_scheme: dict[str, str] | None = None,
+    portfolio_index_id: str | None = "NIFTY500TRI",
 ) -> float | None:
     all_flows: list[tuple[date, float]] = []
     any_flow = False
+    any_scheme_bench = False
     for code, txs in (txs_by_scheme or {}).items():
         txs = _norm_txs(txs or [])
         if not txs:
@@ -839,6 +841,7 @@ def portfolio_benchmark_xirr(
             )
         if not bench:
             continue
+        any_scheme_bench = True
         bench = normalise_nav_series(bench)
         if not bench:
             continue
@@ -864,6 +867,52 @@ def portfolio_benchmark_xirr(
         if units > 0 and nav_t is not None and nav_t > 0:
             all_flows.append((as_of_date, units * nav_t))
             any_flow = True
+    if not any_flow or len(all_flows) < 2:
+        # Fallback: when no scheme-level benchmark produced flows, try the
+        # portfolio-level index (NIFTY500TRI by default) so the consolidated
+        # benchmark XIRR still shows.
+        if portfolio_index_id and not any_scheme_bench:
+            # Gather all transaction dates to bound the index series lookup.
+            all_tx_dates = [
+                t["date"]
+                for lst in (txs_by_scheme or {}).values()
+                for t in _norm_txs(lst or [])
+            ]
+            if all_tx_dates:
+                bench = _load_index_series(
+                    portfolio_index_id,
+                    min(all_tx_dates),
+                    as_of_date,
+                    market_db_path,
+                )
+                bench = normalise_nav_series(bench) if bench else None
+                if bench:
+                        units = 0.0
+                        for code, txs in (txs_by_scheme or {}).items():
+                            txs = _norm_txs(txs or [])
+                            if not txs:
+                                continue
+                            for t in sorted(txs, key=lambda r: r["date"]):
+                                d = t["date"]
+                                nav = nav_on(bench, d)
+                                if nav is None or nav <= 0:
+                                    continue
+                                if t["side"] in BUY_SIDES:
+                                    amt = abs(t["amount"])
+                                    u = amt / nav
+                                    units += u
+                                    all_flows.append((d, -amt))
+                                    any_flow = True
+                                elif t["side"] in SELL_SIDES or t["side"] in DIVIDEND_SIDES:
+                                    amt = abs(t["amount"])
+                                    u = amt / nav
+                                    units = max(0.0, units - u)
+                                    all_flows.append((d, amt))
+                                    any_flow = True
+                        nav_t = nav_on(bench, as_of_date)
+                        if units > 0 and nav_t is not None and nav_t > 0:
+                            all_flows.append((as_of_date, units * nav_t))
+                            any_flow = True
     if not any_flow or len(all_flows) < 2:
         return None
     if not any(a < 0 for _, a in all_flows) or not any(a > 0 for _, a in all_flows):
