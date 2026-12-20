@@ -1,0 +1,630 @@
+==============================================================================================================
+REEMA (person_id=3) READ-ONLY BUY-PRICE / CORPORATE-ACTION / DUPLICATE AUDIT
+==============================================================================================================
+
+CSV loaded: 1531 rows  |  Buys: 1265  |  Sells: 266
+Date range: 2004-05-22  ->  2026-11-25
+Unnamed: 14 column dropped. Parsed as dd-Mon-YYYY. Sorted by date/action/ISIN.
+
+Unique symbols in CSV: 22
+
+Broker target Summary.xls     : 19 holdings
+Broker target Summary (2).xls : 19 holdings
+
+recon_adjustment rows for person_id=3 (read-only): 21
+
+CORPORATE-ACTION ROWS FOUND IN CSV (price==0 or Bonus/Split/Rights remarks):
+  17-Jul-2013  LARTOU   LARSEN AND TOUBRO LIMITED              INE018A01030  qty=7.0    px=0.0      brg=0.0    chg=0.0    stamp=0.0     rem='icicidirect'
+  21-Sep-2017  RELIND   RELIANCE INDUSTRIES                    INE002A01018  qty=178.0  px=0.0      brg=0.0    chg=0.0    stamp=0.0     rem='icicidirect'
+  17-Dec-2019  HCLTEC   HCL TECHNOLOGIES LIMITED               INE860A01027  qty=130.0  px=0.0      brg=0.0    chg=0.0    stamp=0.0     rem='icicidirect'
+  10-Dec-2021  RELIND   RELIANCE INDUSTRIES                    INE002A01018  qty=22.0   px=1260.0   brg=0.0    chg=0.0    stamp=0.0     rem='Rights issues'
+  29-Oct-2024  RELIND   RELIANCE INDUSTRIES                    INE002A01018  qty=415.0  px=0.0      brg=0.0    chg=0.0    stamp=0.0     rem='Bonus'
+  18-Jun-2025  BAJFI    BAJAJ FINANCE LIMITED                  INE296A01032  qty=872.0  px=0.0      brg=0.0    chg=0.0    stamp=0.0     rem='Split and bonus'
+  29-Aug-2025  HDFBAN   HDFC BANK LIMITED                      INE040A01034  qty=390.0  px=0.0      brg=0.0    chg=0.0    stamp=0.0     rem='icicidirect'
+  -> 7 corporate-action rows. No demerger/split/merger rows found for the other symbols.
+
+==============================================================================================================
+FIFO REMAINING-QTY / AVG-COST CHECK  (ex-charges vs all-in)  vs BROKER TARGET
+==============================================================================================================
+Sym      Broker Holding                                 Buy  Sell    FQty     FExAvg     FAllIn    B1Qty      B1Avg  B1dAllIn    B2Qty      B2Avg  B2dAllIn
+-----------------------------------------------------------------------------------------------------------------------------------------------------------
+APOHOS   APOLLO HOSPITALS ENTERPRISES L (APOLLOHOSP)     12     0      12   8,379.54   8,405.64        9   8,180.61    225.03       10   8,218.75    186.89
+APTVAL   APTUS VALUE HOUSING FIN IND (APTUS)            403     0     403     245.28     246.04      403     246.04     -0.00      403     246.04     -0.00
+ARRGRE   ARROW GREENTECH LIMITED (ARROWGREEN)            39     0      39     632.51     634.49        0       0.00       n/a        0       0.00       n/a
+AXIBAN   AXIS BANK LIMITED (AXISBANK)                   757   727      30   1,158.32   1,162.45       60   1,124.08     38.37       30   1,162.19      0.26
+BAJFI    BAJAJ FINANCE LIMITED (BAJFINANCE)            1297   631     666     186.24     186.82     1057     331.04   -144.22     1067     337.09   -150.27
+BALIND   BALKRISHNA INDUSTRIES LTD (BALKRISIND)         136   116      20   2,559.50   2,568.15       20   2,568.15      0.00       20   2,568.15      0.00
+BANMAH   BANK OF MAHARASHTRA (MAHABANK)                 961     0     961      80.14      80.39      686      73.00      7.39      686      73.00      7.39
+CAPPOI   CAPLIN POINT LABORATORIES LTD (CAPLIPOINT)     521   279     242   1,465.10   1,469.89      213   1,379.23     90.66      213   1,379.23     90.66
+DEENIT   DEEPAK NITRITE LIMITED                         156    66      90   2,001.37   2,008.11       90   2,008.11     -0.00       90   2,008.11     -0.00
+DYNSYS   DYNACONS SYSTEMS & SOLUTIONS                    43     0      43     960.74     963.80       43     963.80      0.00       43     963.80      0.00
+HCLTEC   HCL TECHNOLOGIES LIMITED (HCLTECH)             943   433     510   1,104.71   1,108.64      492   1,098.61     10.03      492   1,098.61     10.03
+HDFBAN   HDFC BANK LIMITED (HDFCBANK)                   940    33     907     676.87     678.09      878     672.52      5.57      878     672.52      5.57
+LARTOU   LARSEN AND TOUBRO LIMITED (LT)                 312    95     217   2,594.75   2,603.41      209   2,543.22     60.19      211   2,559.01     44.40
+MUFNDF   MUTHOOT FIN 12.25% NCD 13SP16 (NCD - non-equity)    20     0      20     964.50     972.76       20     972.76     -0.00       20     972.76     -0.00
+NARHRU   NARHRU                                          12     0      12   2,005.00   2,011.31        0       0.00       n/a        0       0.00       n/a
+NESCO    NESCO LIMITED                                  843   450     393     781.43     784.68      393     778.48      6.20      393     778.48      6.20
+RADKHA   RADICO KHAITAN (RADICO)                          5     0       5   4,731.20   4,746.04        0       0.00       n/a        0       0.00       n/a
+RELIND   RELIANCE INDUSTRIES (RELIANCE)                1344   390     954     725.96     728.29      954     725.60      2.69      954     725.60      2.69
+SJSENT   SJSENT                                          11     0      11   2,089.10   2,095.65        0       0.00       n/a        0       0.00       n/a
+STYIND   STYLAM INDUSTRIES LIMITED (STYLAM)             133     0     133   2,028.64   2,035.41      115   1,844.48    190.93      115   1,844.48    190.93
+TIPIND   TIPS MUSIC LIMITED                             935   142     793     492.88     494.51      755     480.18     14.33      761     482.65     11.86
+ZENTEC   ZEN TECHNOLOGIES LTD (ZENTEC)                   14     0      14   1,702.00   1,707.34        0       0.00       n/a        0       0.00       n/a
+
+Legend: dAllIn = FIFO all-in avg cost − broker average cost. +x => CSV/FIFO avg is ₹x ABOVE broker.
+CSV-only symbols (not in broker Summary): SJSENT, ARRGRE, NARHRU, RADKHA, ZENTEC.
+Broker-only symbols (not in CSV): PIIND, BLSINT.
+
+==============================================================================================================
+DRIFT DEEP-DIVE: RELIANCE / NESCO / CAPLIPOINT  (all-in vs broker avg)
+==============================================================================================================
+
+--- RELIND RELIANCE INDUSTRIES (RELIANCE) ---
+  CSV buys=134 sells=30 total_buy_qty=1,344 total_sell_qty=390 remaining_qty=954 lots=105
+  FIFO ex-charges avg : ₹725.9596
+  FIFO all-in avg     : ₹728.2949  (incl. brokerage+txn-charges+stamp)
+  Broker Summary.xls  : qty=954 avg=₹725.6000   Δallin=+2.6949
+  Broker Summary(2)   : qty=954 avg=₹725.6000   Δallin=+2.6949
+  Charges on remaining lots = ₹2,227.87  => charges/share = ₹2.3353
+  (all-in − ex-charges = ₹+2.3353 per share)
+  Remaining FIFO lots (qty @ price [brg+chg+stamp]):
+    2017-09-21  qty=   168.0 @ ₹0.0        charges=₹0.0       (₹0.0000/share)
+    2020-03-09  qty=    40.0 @ ₹1100.0     charges=₹135.94    (₹3.3985/share)
+    2020-11-24  qty=     2.0 @ ₹1943.8     charges=₹12.950000000000001 (₹6.4750/share)
+    2020-12-09  qty=     2.0 @ ₹2017.0     charges=₹13.07     (₹6.5350/share)
+    2020-12-24  qty=     2.0 @ ₹1982.55    charges=₹12.96     (₹6.4800/share)
+    2021-01-08  qty=     2.0 @ ₹1919.95    charges=₹12.950000000000001 (₹6.4750/share)
+    2021-01-25  qty=     2.0 @ ₹1964.55    charges=₹12.55     (₹6.2750/share)
+    2021-02-08  qty=     2.0 @ ₹1950.0     charges=₹12.540000000000001 (₹6.2700/share)
+    2021-02-22  qty=     1.0 @ ₹2029.6     charges=₹6.680000000000001 (₹6.6800/share)
+    2021-02-22  qty=     1.0 @ ₹2030.0     charges=₹6.07      (₹6.0700/share)
+    2021-03-09  qty=     2.0 @ ₹2177.0     charges=₹14.02     (₹7.0100/share)
+    2021-03-24  qty=     2.0 @ ₹2065.1     charges=₹12.97     (₹6.4850/share)
+    2021-04-08  qty=     2.0 @ ₹2006.0     charges=₹13.0      (₹6.5000/share)
+    2021-04-23  qty=     2.0 @ ₹1910.95    charges=₹12.520000000000001 (₹6.2600/share)
+    2021-05-10  qty=     2.0 @ ₹1933.85    charges=₹12.540000000000001 (₹6.2700/share)
+    2021-05-24  qty=     2.0 @ ₹1996.65    charges=₹12.54     (₹6.2700/share)
+    2021-06-07  qty=     2.0 @ ₹2207.3     charges=₹13.850000000000001 (₹6.9250/share)
+    2021-06-22  qty=     2.0 @ ₹2255.0     charges=₹14.47     (₹7.2350/share)
+    2021-07-07  qty=     2.0 @ ₹2103.5     charges=₹13.56     (₹6.7800/share)
+    2021-07-22  qty=     1.0 @ ₹2101.65    charges=₹6.91      (₹6.9100/share)
+    2021-07-22  qty=     1.0 @ ₹2101.8     charges=₹6.28      (₹6.2800/share)
+    2021-08-06  qty=     2.0 @ ₹2099.95    charges=₹13.540000000000001 (₹6.7700/share)
+    2021-08-23  qty=     2.0 @ ₹2143.1     charges=₹13.440000000000001 (₹6.7200/share)
+    2021-09-06  qty=     2.0 @ ₹2452.0     charges=₹14.9      (₹7.4500/share)
+    2021-09-20  qty=     2.0 @ ₹2416.45    charges=₹16.08     (₹8.0400/share)
+    2021-10-05  qty=     1.0 @ ₹2557.0     charges=₹11.860000000000001 (₹11.8600/share)
+    2021-10-20  qty=     1.0 @ ₹2720.1     charges=₹11.860000000000001 (₹11.8600/share)
+    2021-11-04  qty=     2.0 @ ₹2498.0     charges=₹17.02     (₹8.5100/share)
+    2021-11-22  qty=     2.0 @ ₹2384.65    charges=₹16.05     (₹8.0250/share)
+    2021-12-06  qty=     1.0 @ ₹2395.95    charges=₹8.4       (₹8.4000/share)
+    2021-12-06  qty=     1.0 @ ₹2396.0     charges=₹7.68      (₹7.6800/share)
+    2021-12-10  qty=    22.0 @ ₹1260.0     charges=₹0.0       (₹0.0000/share)
+    2021-12-20  qty=     2.0 @ ₹2286.15    charges=₹15.35     (₹7.6750/share)
+    2022-01-03  qty=     2.0 @ ₹2387.95    charges=₹15.66     (₹7.8300/share)
+    2022-01-18  qty=     1.0 @ ₹2538.35    charges=₹11.88     (₹11.8800/share)
+    2022-04-07  qty=     1.0 @ ₹2578.35    charges=₹12.270000000000001 (₹12.2700/share)
+    2022-04-22  qty=     1.0 @ ₹2761.25    charges=₹12.3      (₹12.3000/share)
+    2022-05-09  qty=     1.0 @ ₹2535.0     charges=₹12.260000000000002 (₹12.2600/share)
+    2022-05-23  qty=     1.0 @ ₹2618.0     charges=₹12.270000000000001 (₹12.2700/share)
+    2022-06-06  qty=     1.0 @ ₹2773.8     charges=₹12.31     (₹12.3100/share)
+    2022-06-21  qty=     1.0 @ ₹2550.5     charges=₹12.260000000000002 (₹12.2600/share)
+    2022-07-06  qty=     2.0 @ ₹2416.7     charges=₹16.35     (₹8.1750/share)
+    2022-07-21  qty=     1.0 @ ₹2482.35    charges=₹7.99      (₹7.9900/share)
+    2022-07-21  qty=     1.0 @ ₹2482.35    charges=₹8.36      (₹8.3600/share)
+    2022-08-05  qty=     3.0 @ ₹2548.45    charges=₹25.759999999999998 (₹8.5867/share)
+    2022-08-22  qty=     3.0 @ ₹2589.65    charges=₹26.18     (₹8.7267/share)
+    2022-09-05  qty=     3.0 @ ₹2555.75    charges=₹25.83     (₹8.6100/share)
+    2022-09-19  qty=     1.0 @ ₹2511.45    charges=₹9.21      (₹9.2100/share)
+    2022-09-19  qty=     1.0 @ ₹2511.45    charges=₹8.08      (₹8.0800/share)
+    2022-09-19  qty=     1.0 @ ₹2511.45    charges=₹8.08      (₹8.0800/share)
+    2022-10-04  qty=     4.0 @ ₹2404.8     charges=₹32.68     (₹8.1700/share)
+    2022-10-19  qty=     3.0 @ ₹2519.0     charges=₹25.45     (₹8.4833/share)
+    2022-11-03  qty=     3.0 @ ₹2543.85    charges=₹25.700000000000003 (₹8.5667/share)
+    2022-11-18  qty=     3.0 @ ₹2578.5     charges=₹26.06     (₹8.6867/share)
+    2022-12-05  qty=     3.0 @ ₹2697.45    charges=₹27.26     (₹9.0867/share)
+    2022-12-19  qty=     3.0 @ ₹2576.1     charges=₹26.04     (₹8.6800/share)
+    2023-01-02  qty=     3.0 @ ₹2567.1     charges=₹25.959999999999997 (₹8.6533/share)
+    2023-01-17  qty=     4.0 @ ₹2457.2     charges=₹33.29     (₹8.3225/share)
+    2023-02-01  qty=     1.0 @ ₹2369.0     charges=₹7.63      (₹7.6300/share)
+    2023-02-01  qty=     3.0 @ ₹2369.0     charges=₹23.88     (₹7.9600/share)
+    2023-02-16  qty=     4.0 @ ₹2451.3     charges=₹33.35     (₹8.3375/share)
+    2023-03-03  qty=     4.0 @ ₹2359.8     charges=₹31.380000000000003 (₹7.8450/share)
+    2023-03-20  qty=     4.0 @ ₹2195.5     charges=₹29.68     (₹7.4200/share)
+    2023-04-03  qty=     4.0 @ ₹2317.0     charges=₹31.25     (₹7.8125/share)
+    2023-05-02  qty=     4.0 @ ₹2431.2     charges=₹32.6      (₹8.1500/share)
+    2023-06-02  qty=     4.0 @ ₹2454.85    charges=₹32.919999999999995 (₹8.2300/share)
+    2023-07-03  qty=     3.0 @ ₹2605.0     charges=₹26.33     (₹8.7767/share)
+    2023-07-17  qty=     1.0 @ ₹2752.95    charges=₹8.86      (₹8.8600/share)
+    2023-07-17  qty=     1.0 @ ₹2752.95    charges=₹10.16     (₹10.1600/share)
+    2023-07-17  qty=     1.0 @ ₹2752.95    charges=₹8.86      (₹8.8600/share)
+    2023-08-01  qty=     3.0 @ ₹2525.25    charges=₹25.380000000000003 (₹8.4600/share)
+    2023-08-16  qty=     3.0 @ ₹2573.95    charges=₹26.47     (₹8.8233/share)
+    2023-09-18  qty=     4.0 @ ₹2442.0     charges=₹33.31     (₹8.3275/share)
+    2023-10-16  qty=     4.0 @ ₹2346.0     charges=₹31.890000000000004 (₹7.9725/share)
+    2023-11-16  qty=     4.0 @ ₹2367.65    charges=₹31.49     (₹7.8725/share)
+    2023-12-18  qty=     3.0 @ ₹2527.05    charges=₹25.26     (₹8.4200/share)
+    2024-01-16  qty=     3.0 @ ₹2783.75    charges=₹27.88     (₹9.2933/share)
+    2024-02-16  qty=     3.0 @ ₹2945.05    charges=₹29.450000000000003 (₹9.8167/share)
+    2024-04-16  qty=     3.0 @ ₹2924.35    charges=₹29.21     (₹9.7367/share)
+    2024-05-16  qty=     2.0 @ ₹2815.05    charges=₹19.13     (₹9.5650/share)
+    2024-05-16  qty=     1.0 @ ₹2815.15    charges=₹9.06      (₹9.0600/share)
+    2024-06-18  qty=     3.0 @ ₹2960.45    charges=₹29.47     (₹9.8233/share)
+    2024-07-16  qty=     3.0 @ ₹3177.2     charges=₹31.69     (₹10.5633/share)
+    2024-08-16  qty=     3.0 @ ₹2922.2     charges=₹29.56     (₹9.8533/share)
+    2024-09-16  qty=     3.0 @ ₹2934.2     charges=₹30.06     (₹10.0200/share)
+    2024-10-16  qty=     3.0 @ ₹2690.0     charges=₹27.41     (₹9.1367/share)
+    2024-10-29  qty=   415.0 @ ₹0.0        charges=₹0.0       (₹0.0000/share)
+    2024-11-18  qty=     7.0 @ ₹1267.85    charges=₹29.96     (₹4.2800/share)
+    2024-12-16  qty=     7.0 @ ₹1270.8     charges=₹30.299999999999997 (₹4.3286/share)
+    2025-01-16  qty=     7.0 @ ₹1262.35    charges=₹30.35     (₹4.3357/share)
+    2025-02-17  qty=     8.0 @ ₹1219.2     charges=₹32.63     (₹4.0788/share)
+    2025-03-17  qty=     8.0 @ ₹1240.2     charges=₹33.78     (₹4.2225/share)
+    2025-04-16  qty=     8.0 @ ₹1234.2     charges=₹33.39     (₹4.1738/share)
+    2025-05-16  qty=     6.0 @ ₹1453.5     charges=₹29.970000000000002 (₹4.9950/share)
+    2025-06-16  qty=     6.0 @ ₹1440.65    charges=₹29.23     (₹4.8717/share)
+    2025-07-16  qty=     6.0 @ ₹1480.5     charges=₹30.0      (₹5.0000/share)
+    2025-08-18  qty=     7.0 @ ₹1387.2     charges=₹32.89     (₹4.6986/share)
+    2025-09-16  qty=     7.0 @ ₹1403.3     charges=₹33.01     (₹4.7157/share)
+    2025-12-16  qty=     6.0 @ ₹1541.25    charges=₹29.03     (₹4.8383/share)
+    2026-01-16  qty=     6.0 @ ₹1470.0     charges=₹28.049999999999997 (₹4.6750/share)
+    2026-02-16  qty=     7.0 @ ₹1419.0     charges=₹31.07     (₹4.4386/share)
+    2026-03-16  qty=     7.0 @ ₹1364.5     charges=₹29.61     (₹4.2300/share)
+    2026-04-16  qty=     7.0 @ ₹1334.15    charges=₹29.29     (₹4.1843/share)
+    2026-05-18  qty=     7.0 @ ₹1323.35    charges=₹29.07     (₹4.1529/share)
+    2026-06-16  qty=     7.0 @ ₹1315.55    charges=₹28.580000000000002 (₹4.0829/share)
+
+--- NESCO NESCO LIMITED ---
+  CSV buys=109 sells=35 total_buy_qty=843 total_sell_qty=450 remaining_qty=393 lots=100
+  FIFO ex-charges avg : ₹781.4284
+  FIFO all-in avg     : ₹784.6801  (incl. brokerage+txn-charges+stamp)
+  Broker Summary.xls  : qty=393 avg=₹778.4800   Δallin=+6.2001
+  Broker Summary(2)   : qty=393 avg=₹778.4800   Δallin=+6.2001
+  Charges on remaining lots = ₹1,277.92  => charges/share = ₹3.2517
+  (all-in − ex-charges = ₹+3.2517 per share)
+  Remaining FIFO lots (qty @ price [brg+chg+stamp]):
+    2019-02-12  qty=    40.0 @ ₹425.0      charges=₹333.63    (₹8.3407/share)
+    2022-12-09  qty=     3.0 @ ₹626.95     charges=₹6.71      (₹2.2367/share)
+    2022-12-09  qty=     2.0 @ ₹626.95     charges=₹4.04      (₹2.0200/share)
+    2022-12-09  qty=     2.0 @ ₹626.95     charges=₹4.04      (₹2.0200/share)
+    2023-01-09  qty=     1.0 @ ₹611.05     charges=₹1.97      (₹1.9700/share)
+    2023-01-09  qty=     1.0 @ ₹611.3      charges=₹1.97      (₹1.9700/share)
+    2023-01-09  qty=     6.0 @ ₹611.35     charges=₹12.52     (₹2.0867/share)
+    2023-01-23  qty=     2.0 @ ₹603.75     charges=₹3.88      (₹1.9400/share)
+    2023-01-23  qty=     1.0 @ ₹603.7      charges=₹1.94      (₹1.9400/share)
+    2023-01-23  qty=     1.0 @ ₹603.7      charges=₹1.94      (₹1.9400/share)
+    2023-01-23  qty=     4.0 @ ₹603.7      charges=₹8.48      (₹2.1200/share)
+    2023-02-07  qty=     3.0 @ ₹580.15     charges=₹5.6       (₹1.8667/share)
+    2023-02-07  qty=     5.0 @ ₹580.15     charges=₹10.04     (₹2.0080/share)
+    2023-02-22  qty=     1.0 @ ₹548.5      charges=₹1.76      (₹1.7600/share)
+    2023-02-22  qty=     1.0 @ ₹548.5      charges=₹1.76      (₹1.7600/share)
+    2023-02-22  qty=     3.0 @ ₹548.5      charges=₹6.03      (₹2.0100/share)
+    2023-02-22  qty=     1.0 @ ₹548.5      charges=₹1.76      (₹1.7600/share)
+    2023-02-22  qty=     1.0 @ ₹548.5      charges=₹1.76      (₹1.7600/share)
+    2023-02-22  qty=     2.0 @ ₹548.5      charges=₹3.53      (₹1.7650/share)
+    2023-03-24  qty=     8.0 @ ₹517.55     charges=₹14.01     (₹1.7512/share)
+    2023-03-24  qty=     1.0 @ ₹517.65     charges=₹1.66      (₹1.6600/share)
+    2023-04-10  qty=     9.0 @ ₹542.85     charges=₹16.46     (₹1.8289/share)
+    2023-05-08  qty=     8.0 @ ₹572.7      charges=₹15.44     (₹1.9300/share)
+    2023-06-08  qty=     5.0 @ ₹644.45     charges=₹11.059999999999999 (₹2.2120/share)
+    2023-06-08  qty=     1.0 @ ₹644.35     charges=₹2.08      (₹2.0800/share)
+    2023-06-08  qty=     1.0 @ ₹644.4      charges=₹2.08      (₹2.0800/share)
+    2023-07-10  qty=     6.0 @ ₹625.6      charges=₹12.76     (₹2.1267/share)
+    2023-07-10  qty=     1.0 @ ₹625.65     charges=₹2.02      (₹2.0200/share)
+    2023-08-08  qty=     7.0 @ ₹689.0      charges=₹16.26     (₹2.3229/share)
+    2023-08-23  qty=     4.0 @ ₹673.9      charges=₹9.399999999999999 (₹2.3500/share)
+    2023-08-23  qty=     3.0 @ ₹673.95     charges=₹6.51      (₹2.1700/share)
+    2023-09-25  qty=     1.0 @ ₹693.55     charges=₹2.23      (₹2.2300/share)
+    2023-09-25  qty=     6.0 @ ₹693.5      charges=₹14.14     (₹2.3567/share)
+    2023-10-09  qty=     7.0 @ ₹670.0      charges=₹15.48     (₹2.2114/share)
+    2023-10-23  qty=     1.0 @ ₹656.7      charges=₹2.12      (₹2.1200/share)
+    2023-10-23  qty=     1.0 @ ₹656.7      charges=₹2.12      (₹2.1200/share)
+    2023-10-23  qty=     5.0 @ ₹656.75     charges=₹11.28     (₹2.2560/share)
+    2023-10-25  qty=    19.0 @ ₹645.0      charges=₹39.45     (₹2.0763/share)
+    2023-10-25  qty=    21.0 @ ₹645.0      charges=₹47.0      (₹2.2381/share)
+    2023-11-07  qty=     7.0 @ ₹652.0      charges=₹15.72     (₹2.2457/share)
+    2023-11-22  qty=     6.0 @ ₹806.25     charges=₹16.59     (₹2.7650/share)
+    2023-12-22  qty=     5.0 @ ₹870.75     charges=₹0.17      (₹0.0340/share)
+    2024-01-23  qty=     6.0 @ ₹833.0      charges=₹16.86     (₹2.8100/share)
+    2024-02-22  qty=     2.0 @ ₹890.85     charges=₹6.75      (₹3.3750/share)
+    2024-02-22  qty=     2.0 @ ₹890.85     charges=₹5.75      (₹2.8750/share)
+    2024-02-22  qty=     1.0 @ ₹890.85     charges=₹2.8699999999999997 (₹2.8700/share)
+    2024-03-22  qty=     6.0 @ ₹816.3      charges=₹16.79     (₹2.7983/share)
+    2024-04-22  qty=     6.0 @ ₹821.35     charges=₹16.89     (₹2.8150/share)
+    2024-05-22  qty=     5.0 @ ₹907.0      charges=₹15.64     (₹3.1280/share)
+    2024-06-24  qty=     5.0 @ ₹950.0      charges=₹16.03     (₹3.2060/share)
+    2024-07-22  qty=     1.0 @ ₹904.15     charges=₹2.92      (₹2.9200/share)
+    2024-07-22  qty=     4.0 @ ₹904.2      charges=₹12.19     (₹3.0475/share)
+    2024-08-22  qty=     2.0 @ ₹956.95     charges=₹6.180000000000001 (₹3.0900/share)
+    2024-08-22  qty=     3.0 @ ₹956.95     charges=₹10.26     (₹3.4200/share)
+    2024-09-23  qty=     1.0 @ ₹964.95     charges=₹3.11      (₹3.1100/share)
+    2024-09-23  qty=     2.0 @ ₹965.0      charges=₹6.23      (₹3.1150/share)
+    2024-09-23  qty=     2.0 @ ₹964.95     charges=₹6.91      (₹3.4550/share)
+    2024-10-22  qty=     5.0 @ ₹920.0      charges=₹15.16     (₹3.0320/share)
+    2024-11-22  qty=     4.0 @ ₹999.0      charges=₹13.55     (₹3.3875/share)
+    2024-11-22  qty=     1.0 @ ₹998.95     charges=₹3.2199999999999998 (₹3.2200/share)
+    2024-12-09  qty=     4.0 @ ₹1065.35    charges=₹14.38     (₹3.5950/share)
+    2024-12-23  qty=     1.0 @ ₹945.2      charges=₹3.05      (₹3.0500/share)
+    2024-12-23  qty=     3.0 @ ₹945.2      charges=₹9.850000000000001 (₹3.2833/share)
+    2024-12-23  qty=     1.0 @ ₹945.25     charges=₹3.05      (₹3.0500/share)
+    2025-01-06  qty=     1.0 @ ₹982.4      charges=₹3.17      (₹3.1700/share)
+    2025-01-06  qty=     1.0 @ ₹982.35     charges=₹3.17      (₹3.1700/share)
+    2025-01-06  qty=     1.0 @ ₹982.35     charges=₹3.17      (₹3.1700/share)
+    2025-01-06  qty=     1.0 @ ₹982.35     charges=₹3.17      (₹3.1700/share)
+    2025-01-06  qty=     1.0 @ ₹982.35     charges=₹3.85      (₹3.8500/share)
+    2025-01-21  qty=     5.0 @ ₹999.9      charges=₹16.400000000000002 (₹3.2800/share)
+    2025-02-05  qty=     5.0 @ ₹976.7      charges=₹16.080000000000002 (₹3.2160/share)
+    2025-02-20  qty=     5.0 @ ₹923.0      charges=₹15.57     (₹3.1140/share)
+    2025-03-07  qty=     2.0 @ ₹925.65     charges=₹5.97      (₹2.9850/share)
+    2025-03-07  qty=     3.0 @ ₹925.7      charges=₹9.27      (₹3.0900/share)
+    2025-03-24  qty=     5.0 @ ₹939.0      charges=₹15.440000000000001 (₹3.0880/share)
+    2025-04-07  qty=     1.0 @ ₹913.85     charges=₹2.9499999999999997 (₹2.9500/share)
+    2025-04-07  qty=     1.0 @ ₹913.9      charges=₹2.9499999999999997 (₹2.9500/share)
+    2025-04-07  qty=     1.0 @ ₹913.95     charges=₹2.9499999999999997 (₹2.9500/share)
+    2025-04-07  qty=     1.0 @ ₹913.8      charges=₹3.6399999999999997 (₹3.6400/share)
+    2025-04-07  qty=     1.0 @ ₹913.9      charges=₹2.9499999999999997 (₹2.9500/share)
+    2025-04-21  qty=     1.0 @ ₹963.0      charges=₹3.0999999999999996 (₹3.1000/share)
+    2025-04-21  qty=     3.0 @ ₹963.05     charges=₹10.07     (₹3.3567/share)
+    2025-04-21  qty=     1.0 @ ₹962.95     charges=₹3.0999999999999996 (₹3.1000/share)
+    2025-05-06  qty=     5.0 @ ₹928.1      charges=₹15.290000000000001 (₹3.0580/share)
+    2025-05-21  qty=     5.0 @ ₹946.25     charges=₹15.57     (₹3.1140/share)
+    2025-06-05  qty=     1.0 @ ₹932.85     charges=₹3.01      (₹3.0100/share)
+    2025-06-05  qty=     4.0 @ ₹932.9      charges=₹12.729999999999999 (₹3.1825/share)
+    2025-11-06  qty=     7.0 @ ₹1269.0     charges=₹27.540000000000003 (₹3.9343/share)
+    2025-12-05  qty=     7.0 @ ₹1240.5     charges=₹26.950000000000003 (₹3.8500/share)
+    2025-12-05  qty=     1.0 @ ₹1240.5     charges=₹3.71      (₹3.7100/share)
+    2026-01-29  qty=     4.0 @ ₹1085.9     charges=₹13.98     (₹3.4950/share)
+    2026-01-29  qty=     1.0 @ ₹1086.0     charges=₹3.2399999999999998 (₹3.2400/share)
+    2026-01-29  qty=     4.0 @ ₹1086.0     charges=₹12.98     (₹3.2450/share)
+    2026-04-01  qty=     9.0 @ ₹1057.4     charges=₹29.74     (₹3.3044/share)
+    2026-04-30  qty=     6.0 @ ₹1219.6     charges=₹22.86     (₹3.8100/share)
+    2026-04-30  qty=     2.0 @ ₹1219.6     charges=₹7.29      (₹3.6450/share)
+    2026-06-01  qty=     8.0 @ ₹1145.6     charges=₹28.669999999999998 (₹3.5837/share)
+    2026-06-30  qty=     2.0 @ ₹1079.3     charges=₹6.45      (₹3.2250/share)
+    2026-06-30  qty=     6.0 @ ₹1079.2     charges=₹20.68     (₹3.4467/share)
+    2026-06-30  qty=     1.0 @ ₹1079.3     charges=₹3.2199999999999998 (₹3.2200/share)
+
+--- CAPPOI CAPLIN POINT LABORATORIES LTD (CAPLIPOINT) ---
+  CSV buys=127 sells=50 total_buy_qty=521 total_sell_qty=279 remaining_qty=242 lots=75
+  FIFO ex-charges avg : ₹1465.1019
+  FIFO all-in avg     : ₹1469.8906  (incl. brokerage+txn-charges+stamp)
+  Broker Summary.xls  : qty=213 avg=₹1379.2300   Δallin=+90.6606
+  Broker Summary(2)   : qty=213 avg=₹1379.2300   Δallin=+90.6606
+  Charges on remaining lots = ₹1,158.87  => charges/share = ₹4.7887
+  (all-in − ex-charges = ₹+4.7887 per share)
+  Remaining FIFO lots (qty @ price [brg+chg+stamp]):
+    2023-01-09  qty=     3.0 @ ₹726.35     charges=₹7.01      (₹2.3367/share)
+    2023-01-23  qty=     7.0 @ ₹687.45     charges=₹16.09     (₹2.2986/share)
+    2023-02-06  qty=     5.0 @ ₹706.0      charges=₹12.1      (₹2.4200/share)
+    2023-02-06  qty=     2.0 @ ₹706.0      charges=₹4.55      (₹2.2750/share)
+    2023-02-21  qty=     7.0 @ ₹672.7      charges=₹16.13     (₹2.3043/share)
+    2023-03-23  qty=     6.0 @ ₹605.05     charges=₹12.67     (₹2.1117/share)
+    2023-03-23  qty=     2.0 @ ₹605.2      charges=₹3.8899999999999997 (₹1.9450/share)
+    2023-04-10  qty=     8.0 @ ₹614.45     charges=₹16.57     (₹2.0713/share)
+    2023-05-08  qty=     7.0 @ ₹687.95     charges=₹16.23     (₹2.3186/share)
+    2023-06-07  qty=     5.0 @ ₹778.15     charges=₹13.55     (₹2.7100/share)
+    2023-06-07  qty=     1.0 @ ₹778.3      charges=₹2.51      (₹2.5100/share)
+    2023-07-07  qty=     6.0 @ ₹788.9      charges=₹15.969999999999999 (₹2.6617/share)
+    2023-08-07  qty=     5.0 @ ₹978.0      charges=₹16.04     (₹3.2080/share)
+    2023-09-07  qty=     1.0 @ ₹1077.9     charges=₹3.4699999999999998 (₹3.4700/share)
+    2023-09-07  qty=     3.0 @ ₹1077.9     charges=₹11.42     (₹3.8067/share)
+    2023-10-09  qty=     2.0 @ ₹1070.45    charges=₹6.9       (₹3.4500/share)
+    2023-10-09  qty=     2.0 @ ₹1070.45    charges=₹7.54      (₹3.7700/share)
+    2023-10-23  qty=     3.0 @ ₹1029.4     charges=₹10.579999999999998 (₹3.5267/share)
+    2023-10-23  qty=     1.0 @ ₹1029.4     charges=₹3.32      (₹3.3200/share)
+    2023-11-06  qty=     3.0 @ ₹1071.25    charges=₹11.01     (₹3.6700/share)
+    2023-11-06  qty=     1.0 @ ₹1071.2     charges=₹3.46      (₹3.4600/share)
+    2023-11-21  qty=     3.0 @ ₹1279.9     charges=₹12.959999999999999 (₹4.3200/share)
+    2023-12-06  qty=     3.0 @ ₹1219.45    charges=₹12.11     (₹4.0367/share)
+    2023-12-06  qty=     1.0 @ ₹1219.75    charges=₹3.93      (₹3.9300/share)
+    2023-12-21  qty=     3.0 @ ₹1281.7     charges=₹12.969999999999999 (₹4.3233/share)
+    2024-01-05  qty=     3.0 @ ₹1396.9     charges=₹14.140000000000002 (₹4.7133/share)
+    2024-01-20  qty=     3.0 @ ₹1471.85    charges=₹14.89     (₹4.9633/share)
+    2024-02-05  qty=     3.0 @ ₹1399.85    charges=₹14.160000000000002 (₹4.7200/share)
+    2024-02-19  qty=     3.0 @ ₹1583.1     charges=₹16.02     (₹5.3400/share)
+    2024-03-05  qty=     3.0 @ ₹1445.95    charges=₹14.64     (₹4.8800/share)
+    2024-03-20  qty=     3.0 @ ₹1265.0     charges=₹12.799999999999999 (₹4.2667/share)
+    2024-04-04  qty=     3.0 @ ₹1312.0     charges=₹13.27     (₹4.4233/share)
+    2024-04-19  qty=     3.0 @ ₹1298.35    charges=₹13.129999999999999 (₹4.3767/share)
+    2024-05-06  qty=     3.0 @ ₹1291.5     charges=₹13.069999999999999 (₹4.3567/share)
+    2024-05-21  qty=     3.0 @ ₹1288.5     charges=₹13.04     (₹4.3467/share)
+    2024-06-03  qty=     3.0 @ ₹1291.1     charges=₹13.07     (₹4.3567/share)
+    2024-06-18  qty=     3.0 @ ₹1381.6     charges=₹13.99     (₹4.6633/share)
+    2024-07-03  qty=     3.0 @ ₹1454.5     charges=₹14.73     (₹4.9100/share)
+    2024-07-18  qty=     3.0 @ ₹1513.25    charges=₹15.33     (₹5.1100/share)
+    2024-08-02  qty=     3.0 @ ₹1586.95    charges=₹16.36     (₹5.4533/share)
+    2024-08-19  qty=     2.0 @ ₹1774.8     charges=₹12.03     (₹6.0150/share)
+    2024-09-02  qty=     2.0 @ ₹1889.9     charges=₹12.770000000000001 (₹6.3850/share)
+    2024-09-16  qty=     2.0 @ ₹1922.5     charges=₹12.98     (₹6.4900/share)
+    2024-10-01  qty=     2.0 @ ₹1990.0     charges=₹13.83     (₹6.9150/share)
+    2024-10-16  qty=     1.0 @ ₹1905.9     charges=₹6.71      (₹6.7100/share)
+    2024-10-16  qty=     1.0 @ ₹1905.9     charges=₹6.14      (₹6.1400/share)
+    2024-10-31  qty=     2.0 @ ₹1994.5     charges=₹0.27      (₹0.1350/share)
+    2024-11-18  qty=     2.0 @ ₹1999.3     charges=₹13.49     (₹6.7450/share)
+    2024-12-02  qty=     2.0 @ ₹2218.0     charges=₹14.97     (₹7.4850/share)
+    2024-12-16  qty=     2.0 @ ₹2449.95    charges=₹16.53     (₹8.2650/share)
+    2024-12-30  qty=     1.0 @ ₹2509.0     charges=₹8.47      (₹8.4700/share)
+    2025-01-14  qty=     4.0 @ ₹2309.0     charges=₹31.11     (₹7.7775/share)
+    2025-02-14  qty=     4.0 @ ₹1933.3     charges=₹25.93     (₹6.4825/share)
+    2025-02-14  qty=     1.0 @ ₹1933.35    charges=₹6.2299999999999995 (₹6.2300/share)
+    2025-03-17  qty=     5.0 @ ₹1864.75    charges=₹31.46     (₹6.2920/share)
+    2025-04-15  qty=     5.0 @ ₹1875.1     charges=₹31.630000000000003 (₹6.3260/share)
+    2025-05-14  qty=     4.0 @ ₹2026.0     charges=₹27.430000000000003 (₹6.8575/share)
+    2025-06-16  qty=     4.0 @ ₹2101.1     charges=₹28.35     (₹7.0875/share)
+    2025-07-14  qty=     4.0 @ ₹2044.0     charges=₹27.310000000000002 (₹6.8275/share)
+    2025-08-14  qty=     3.0 @ ₹2144.4     charges=₹21.73     (₹7.2433/share)
+    2025-08-14  qty=     1.0 @ ₹2144.4     charges=₹6.91      (₹6.9100/share)
+    2025-09-15  qty=     1.0 @ ₹2288.3     charges=₹7.37      (₹7.3700/share)
+    2025-09-15  qty=     3.0 @ ₹2288.3     charges=₹23.41     (₹7.8033/share)
+    2025-10-14  qty=     1.0 @ ₹1985.9     charges=₹5.93      (₹5.9300/share)
+    2025-10-14  qty=     2.0 @ ₹1986.0     charges=₹11.870000000000001 (₹5.9350/share)
+    2025-10-14  qty=     2.0 @ ₹1985.8     charges=₹13.13     (₹6.5650/share)
+    2025-11-14  qty=     5.0 @ ₹1928.9     charges=₹29.82     (₹5.9640/share)
+    2025-12-15  qty=     1.0 @ ₹1959.6     charges=₹5.85      (₹5.8500/share)
+    2025-12-15  qty=     1.0 @ ₹1959.7     charges=₹5.85      (₹5.8500/share)
+    2025-12-15  qty=     2.0 @ ₹1959.8     charges=₹13.389999999999999 (₹6.6950/share)
+    2025-12-15  qty=     1.0 @ ₹1959.7     charges=₹5.85      (₹5.8500/share)
+    2026-01-14  qty=     2.0 @ ₹1827.6     charges=₹12.32     (₹6.1600/share)
+    2026-01-14  qty=     2.0 @ ₹1827.9     charges=₹10.93     (₹5.4650/share)
+    2026-01-14  qty=     1.0 @ ₹1827.9     charges=₹5.46      (₹5.4600/share)
+    2026-11-23  qty=    29.0 @ ₹2042.1     charges=₹185.79    (₹6.4066/share)
+
+==============================================================================================================
+EXACT-FINGERPRINT DUPLICATE PAIRS  (date + symbol + ISIN + action + qty + price)
+==============================================================================================================
+Exact-duplicate groups: 77  |  extra duplicate rows beyond first: 137
+
+--- APTVAL (2 duplicate group(s)) ---
+  2026-01-27  APTVAL   INE852O01025  Buy  qty=   1.0 price=₹263.65     -> 2 identical rows (indices [1360, 1362]) = 1 extra
+  2026-08-27  APTVAL   INE852O01025  Buy  qty=   6.0 price=₹257.25     -> 2 identical rows (indices [1467, 1469]) = 1 extra
+--- AXIBAN (6 duplicate group(s)) ---
+  2005-07-01  AXIBAN   INE238A01034  Sell qty=   2.0 price=₹249.5      -> 2 identical rows (indices [5, 6]) = 1 extra
+  2023-01-02  AXIBAN   INE238A01034  Buy  qty=   2.0 price=₹940.9      -> 2 identical rows (indices [627, 628]) = 1 extra
+  2023-07-31  AXIBAN   INE238A01034  Buy  qty=   1.0 price=₹953.75     -> 2 identical rows (indices [766, 767]) = 1 extra
+  2023-10-03  AXIBAN   INE238A01034  Buy  qty=   2.0 price=₹1039.25    -> 2 identical rows (indices [793, 794]) = 1 extra
+  2024-05-13  AXIBAN   INE238A01034  Buy  qty=   2.0 price=₹1108.45    -> 2 identical rows (indices [927, 928]) = 1 extra
+  2024-11-22  AXIBAN   INE238A01034  Buy  qty=   2.0 price=₹1136.95    -> 2 identical rows (indices [1063, 1064]) = 1 extra
+--- BAJFI (2 duplicate group(s)) ---
+  2019-09-27  BAJFI    INE296A01032  Sell qty=   5.0 price=₹4064.0     -> 2 identical rows (indices [172, 173]) = 1 extra
+  2026-02-03  BAJFI    INE296A01032  Buy  qty=   2.0 price=₹948.45     -> 2 identical rows (indices [1369, 1371]) = 1 extra
+--- BALIND (4 duplicate group(s)) ---
+  2021-11-08  BALIND   INE787D01026  Buy  qty=   1.0 price=₹2460.0     -> 2 identical rows (indices [372, 373]) = 1 extra
+  2022-04-22  BALIND   INE787D01026  Buy  qty=   1.0 price=₹2131.7     -> 2 identical rows (indices [461, 462]) = 1 extra
+  2022-08-05  BALIND   INE787D01026  Buy  qty=   1.0 price=₹2176.8     -> 2 identical rows (indices [515, 517]) = 1 extra
+  2023-01-17  BALIND   INE787D01026  Buy  qty=   2.0 price=₹2244.45    -> 2 identical rows (indices [644, 645]) = 1 extra
+--- CAPPOI (13 duplicate group(s)) ---
+  2021-02-23  CAPPOI   INE475E01026  Buy  qty=   1.0 price=₹471.65     -> 3 identical rows (indices [245, 246, 247]) = 2 extra
+  2021-12-10  CAPPOI   INE475E01026  Buy  qty=   3.0 price=₹797.15     -> 2 identical rows (indices [390, 391]) = 1 extra
+  2022-09-26  CAPPOI   INE475E01026  Buy  qty=   1.0 price=₹702.0      -> 2 identical rows (indices [551, 552]) = 1 extra
+  2022-12-23  CAPPOI   INE475E01026  Buy  qty=   1.0 price=₹715.35     -> 2 identical rows (indices [625, 626]) = 1 extra
+  2023-01-09  CAPPOI   INE475E01026  Buy  qty=   3.0 price=₹726.35     -> 2 identical rows (indices [634, 635]) = 1 extra
+  2023-10-09  CAPPOI   INE475E01026  Buy  qty=   2.0 price=₹1070.45    -> 2 identical rows (indices [796, 797]) = 1 extra
+  2023-11-12  CAPPOI   INE475E01026  Sell qty=   1.0 price=₹1265.0     -> 8 identical rows (indices [816, 819, 820, 821, 822, 824, 825, 826]) = 7 extra
+  2023-11-12  CAPPOI   INE475E01026  Sell qty=  10.0 price=₹1265.0     -> 2 identical rows (indices [818, 823]) = 1 extra
+  2024-10-16  CAPPOI   INE475E01026  Buy  qty=   1.0 price=₹1905.9     -> 2 identical rows (indices [1026, 1027]) = 1 extra
+  2024-10-31  CAPPOI   INE475E01026  Sell qty=   1.0 price=₹2005.1     -> 7 identical rows (indices [1037, 1038, 1039, 1042, 1045, 1047, 1048]) = 6 extra
+  2025-08-21  CAPPOI   INE475E01026  Sell qty=   1.0 price=₹2207.2     -> 3 identical rows (indices [1257, 1261, 1262]) = 2 extra
+  2025-08-21  CAPPOI   INE475E01026  Sell qty=   1.0 price=₹2206.9     -> 3 identical rows (indices [1259, 1267, 1268]) = 2 extra
+  2025-12-15  CAPPOI   INE475E01026  Buy  qty=   1.0 price=₹1959.7     -> 2 identical rows (indices [1332, 1334]) = 1 extra
+--- DEENIT (3 duplicate group(s)) ---
+  2021-07-12  DEENIT   INE288B01029  Buy  qty=   1.0 price=₹1976.9     -> 2 identical rows (indices [301, 302]) = 1 extra
+  2022-12-02  DEENIT   INE288B01029  Buy  qty=   2.0 price=₹2189.95    -> 2 identical rows (indices [607, 608]) = 1 extra
+  2023-01-31  DEENIT   INE288B01029  Buy  qty=   1.0 price=₹1869.9     -> 2 identical rows (indices [667, 668]) = 1 extra
+--- DYNSYS (2 duplicate group(s)) ---
+  2025-09-16  DYNSYS   INE417B01040  Buy  qty=   1.0 price=₹970.3      -> 2 identical rows (indices [1282, 1285]) = 1 extra
+  2026-01-14  DYNSYS   INE417B01040  Buy  qty=   2.0 price=₹1005.7     -> 2 identical rows (indices [1348, 1349]) = 1 extra
+--- HCLTEC (12 duplicate group(s)) ---
+  2017-08-04  HCLTEC   INE860A01027  Buy  qty=   2.0 price=₹882.6      -> 2 identical rows (indices [133, 134]) = 1 extra
+  2021-03-23  HCLTEC   INE860A01027  Buy  qty=   2.0 price=₹975.95     -> 2 identical rows (indices [258, 259]) = 1 extra
+  2021-09-15  HCLTEC   INE860A01027  Buy  qty=   3.0 price=₹1250.4     -> 2 identical rows (indices [335, 336]) = 1 extra
+  2021-09-21  HCLTEC   INE860A01027  Sell qty=   1.0 price=₹1300.0     -> 3 identical rows (indices [341, 342, 345]) = 2 extra
+  2022-01-28  HCLTEC   INE860A01027  Buy  qty=   1.0 price=₹1090.2     -> 2 identical rows (indices [420, 421]) = 1 extra
+  2023-01-23  HCLTEC   INE860A01027  Buy  qty=   1.0 price=₹1116.3     -> 8 identical rows (indices [648, 649, 650, 651, 652, 653, 654, 655]) = 7 extra
+  2024-03-26  HCLTEC   INE860A01027  Buy  qty=   1.0 price=₹1559.4     -> 6 identical rows (indices [899, 900, 901, 902, 903, 904]) = 5 extra
+  2024-11-22  HCLTEC   INE860A01027  Sell qty=   1.0 price=₹1901.3     -> 2 identical rows (indices [1070, 1083]) = 1 extra
+  2024-11-22  HCLTEC   INE860A01027  Sell qty=   2.0 price=₹1901.4     -> 2 identical rows (indices [1071, 1082]) = 1 extra
+  2024-11-22  HCLTEC   INE860A01027  Sell qty=   1.0 price=₹1901.4     -> 7 identical rows (indices [1072, 1076, 1077, 1078, 1081, 1086, 1088]) = 6 extra
+  2024-11-22  HCLTEC   INE860A01027  Sell qty=   3.0 price=₹1901.4     -> 7 identical rows (indices [1073, 1074, 1075, 1079, 1084, 1085, 1087]) = 6 extra
+  2025-04-01  HCLTEC   INE860A01027  Buy  qty=   1.0 price=₹1549.55    -> 3 identical rows (indices [1159, 1161, 1162]) = 2 extra
+--- LARTOU (5 duplicate group(s)) ---
+  2017-04-05  LARTOU   INE018A01030  Sell qty=   3.0 price=₹1651.0     -> 2 identical rows (indices [117, 119]) = 1 extra
+  2021-10-18  LARTOU   INE018A01030  Buy  qty=   1.0 price=₹1794.05    -> 2 identical rows (indices [363, 364]) = 1 extra
+  2022-02-14  LARTOU   INE018A01030  Buy  qty=   1.0 price=₹1829.45    -> 2 identical rows (indices [430, 431]) = 1 extra
+  2022-04-29  LARTOU   INE018A01030  Buy  qty=   1.0 price=₹1720.45    -> 2 identical rows (indices [467, 468]) = 1 extra
+  2026-11-25  LARTOU   INE018A01030  Buy  qty=   1.0 price=₹4151.0     -> 2 identical rows (indices [1515, 1516]) = 1 extra
+--- NESCO (11 duplicate group(s)) ---
+  2021-09-13  NESCO    INE317F01035  Sell qty=  10.0 price=₹600.0      -> 2 identical rows (indices [330, 333]) = 1 extra
+  2021-09-13  NESCO    INE317F01035  Sell qty=   7.0 price=₹600.0      -> 2 identical rows (indices [331, 332]) = 1 extra
+  2022-12-09  NESCO    INE317F01035  Buy  qty=   2.0 price=₹626.95     -> 2 identical rows (indices [614, 615]) = 1 extra
+  2023-01-23  NESCO    INE317F01035  Buy  qty=   1.0 price=₹603.7      -> 2 identical rows (indices [657, 658]) = 1 extra
+  2023-02-22  NESCO    INE317F01035  Buy  qty=   1.0 price=₹548.5      -> 4 identical rows (indices [686, 687, 689, 690]) = 3 extra
+  2023-10-23  NESCO    INE317F01035  Buy  qty=   1.0 price=₹656.7      -> 2 identical rows (indices [804, 805]) = 1 extra
+  2024-02-22  NESCO    INE317F01035  Buy  qty=   2.0 price=₹890.85     -> 2 identical rows (indices [882, 883]) = 1 extra
+  2025-01-06  NESCO    INE317F01035  Buy  qty=   1.0 price=₹982.35     -> 4 identical rows (indices [1111, 1112, 1113, 1114]) = 3 extra
+  2025-04-07  NESCO    INE317F01035  Buy  qty=   1.0 price=₹913.9      -> 2 identical rows (indices [1170, 1173]) = 1 extra
+  2025-07-10  NESCO    INE317F01035  Sell qty=   1.0 price=₹1202.0     -> 10 identical rows (indices [1219, 1221, 1222, 1228, 1230, 1231, 1232, 1235, 1236, 1239]) = 9 extra
+  2025-07-10  NESCO    INE317F01035  Sell qty=   2.0 price=₹1202.0     -> 6 identical rows (indices [1220, 1227, 1229, 1234, 1237, 1238]) = 5 extra
+--- RELIND (3 duplicate group(s)) ---
+  2022-07-21  RELIND   INE002A01018  Buy  qty=   1.0 price=₹2482.35    -> 2 identical rows (indices [510, 511]) = 1 extra
+  2022-09-19  RELIND   INE002A01018  Buy  qty=   1.0 price=₹2511.45    -> 3 identical rows (indices [547, 548, 549]) = 2 extra
+  2023-07-17  RELIND   INE002A01018  Buy  qty=   1.0 price=₹2752.95    -> 3 identical rows (indices [760, 761, 762]) = 2 extra
+--- SJSENT (1 duplicate group(s)) ---
+  2026-11-25  SJSENT   INE284S01014  Buy  qty=   1.0 price=₹2089.1     -> 2 identical rows (indices [1525, 1526]) = 1 extra
+--- TIPIND (13 duplicate group(s)) ---
+  2022-09-28  TIPIND   INE716B01029  Buy  qty=  10.0 price=₹156.24     -> 2 identical rows (indices [557, 558]) = 1 extra
+  2022-10-28  TIPIND   INE716B01029  Buy  qty=  10.0 price=₹174.92     -> 2 identical rows (indices [581, 582]) = 1 extra
+  2022-12-12  TIPIND   INE716B01029  Buy  qty=  10.0 price=₹182.63     -> 2 identical rows (indices [618, 619]) = 1 extra
+  2023-05-10  TIPIND   INE716B01029  Buy  qty=   4.0 price=₹166.05     -> 2 identical rows (indices [726, 730]) = 1 extra
+  2023-06-12  TIPIND   INE716B01029  Buy  qty=   3.0 price=₹209.6      -> 5 identical rows (indices [742, 743, 745, 749, 750]) = 4 extra
+  2023-06-12  TIPIND   INE716B01029  Buy  qty=   1.0 price=₹209.6      -> 3 identical rows (indices [746, 748, 751]) = 2 extra
+  2024-02-12  TIPIND   INE716B01029  Buy  qty=   2.0 price=₹409.05     -> 2 identical rows (indices [876, 878]) = 1 extra
+  2024-07-10  TIPIND   INE716B01029  Buy  qty=   4.0 price=₹482.6      -> 2 identical rows (indices [972, 973]) = 1 extra
+  2024-11-07  TIPIND   INE716B01029  Buy  qty=   1.0 price=₹924.3      -> 3 identical rows (indices [1052, 1053, 1054]) = 2 extra
+  2025-01-06  TIPIND   INE716B01029  Buy  qty=   1.0 price=₹715.3      -> 2 identical rows (indices [1116, 1118]) = 1 extra
+  2025-05-21  TIPIND   INE716B01029  Buy  qty=   1.0 price=₹651.9      -> 2 identical rows (indices [1197, 1200]) = 1 extra
+  2025-08-19  TIPIND   INE716B01029  Buy  qty=   1.0 price=₹588.75     -> 3 identical rows (indices [1253, 1254, 1255]) = 2 extra
+  2026-06-01  TIPIND   INE716B01029  Buy  qty=   1.0 price=₹676.85     -> 2 identical rows (indices [1432, 1434]) = 1 extra
+
+  HCLTEC: 12 duplicate group(s)
+  CAPPOI: 13 duplicate group(s)
+  NESCO: 11 duplicate group(s)
+  BAJFI: 2 duplicate group(s)
+
+==============================================================================================================
+RECON_ADJUSTMENT DISPOSITION RECOMMENDATION (read-only; NO DB WRITE)
+==============================================================================================================
+
+APOHOS   APOLLO HOSPITALS ENTERPRISES L (APOLLOHOSP) ISIN=INE437A01024
+   CSV FIFO        : qty=12  ex-avg=₹8379.5417  allin-avg=₹8405.6442
+   recon broker    : qty=12  avg=₹8405.6400  status=MISMATCH  opted_in=0
+   recon ledger    : qty=14  avg=₹8385.5129  qty_diff=+2  avg_diff=-20.1271
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+APTVAL   APTUS VALUE HOUSING FIN IND (APTUS)        ISIN=INE852O01025
+   CSV FIFO        : qty=403  ex-avg=₹245.2802  allin-avg=₹246.0396
+   recon broker    : qty=403  avg=₹246.0400  status=MISMATCH  opted_in=0
+   recon ledger    : qty=446  avg=₹240.5460  qty_diff=+43  avg_diff=-5.4940
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+ARRGRE   ARROW GREENTECH LIMITED (ARROWGREEN)       ISIN=INE570D01018
+   CSV FIFO        : qty=39  ex-avg=₹632.5090  allin-avg=₹634.4933
+   recon broker    : qty=39  avg=₹634.4900  status=MISMATCH  opted_in=0
+   recon ledger    : qty=39  avg=₹635.2872  qty_diff=+0  avg_diff=+0.7972
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+AXIBAN   AXIS BANK LIMITED (AXISBANK)               ISIN=INE238A01034
+   CSV FIFO        : qty=30  ex-avg=₹1158.3200  allin-avg=₹1162.4467
+   recon broker    : qty=30  avg=₹1162.1900  status=MISMATCH  opted_in=0
+   recon ledger    : qty=1  avg=₹-255587.2800  qty_diff=-29  avg_diff=-256749.4700
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+BAJFI    BAJAJ FINANCE LIMITED (BAJFINANCE)         ISIN=INE296A01032
+   CSV FIFO        : qty=666  ex-avg=₹186.2443  allin-avg=₹186.8240
+   recon broker    : qty=666  avg=₹186.8200  status=MISMATCH  opted_in=0
+   recon ledger    : qty=664  avg=₹-384.4759  qty_diff=-2  avg_diff=-571.2959
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+BALIND   BALKRISHNA INDUSTRIES LTD (BALKRISIND)     ISIN=INE787D01026
+   CSV FIFO        : qty=20  ex-avg=₹2559.5000  allin-avg=₹2568.1505
+   recon broker    : qty=20  avg=₹2568.1500  status=MISMATCH  opted_in=0
+   recon ledger    : qty=19  avg=₹-343.8416  qty_diff=-1  avg_diff=-2911.9916
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+BANMAH   BANK OF MAHARASHTRA (MAHABANK)             ISIN=INE457A01014
+   CSV FIFO        : qty=961  ex-avg=₹80.1398  allin-avg=₹80.3911
+   recon broker    : qty=961  avg=₹80.3900  status=MISMATCH  opted_in=0
+   recon ledger    : qty=961  avg=₹80.4193  qty_diff=+0  avg_diff=+0.0293
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+CAPPOI   CAPLIN POINT LABORATORIES LTD (CAPLIPOINT) ISIN=INE475E01026
+   CSV FIFO        : qty=242  ex-avg=₹1465.1019  allin-avg=₹1469.8906
+   recon broker    : qty=242  avg=₹1459.4300  status=MISMATCH  opted_in=0
+   recon ledger    : qty=264  avg=₹636.1672  qty_diff=+22  avg_diff=-823.2628
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+DEENIT   DEEPAK NITRITE LIMITED                     ISIN=INE288B01029
+   CSV FIFO        : qty=90  ex-avg=₹2001.3656  allin-avg=₹2008.1084
+   recon broker    : qty=90  avg=₹2008.1100  status=MISMATCH  opted_in=0
+   recon ledger    : qty=89  avg=₹1898.3856  qty_diff=-1  avg_diff=-109.7244
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+DYNSYS   DYNACONS SYSTEMS & SOLUTIONS               ISIN=INE417B01040
+   CSV FIFO        : qty=43  ex-avg=₹960.7442  allin-avg=₹963.8033
+   recon broker    : qty=43  avg=₹963.8000  status=MISMATCH  opted_in=0
+   recon ledger    : qty=42  avg=₹963.5740  qty_diff=-1  avg_diff=-0.2260
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+HCLTEC   HCL TECHNOLOGIES LIMITED (HCLTECH)         ISIN=INE860A01027
+   CSV FIFO        : qty=510  ex-avg=₹1104.7072  allin-avg=₹1108.6373
+   recon broker    : qty=510  avg=₹1108.3700  status=MISMATCH  opted_in=0
+   recon ledger    : qty=524  avg=₹524.3910  qty_diff=+14  avg_diff=-583.9790
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+HDFBAN   HDFC BANK LIMITED (HDFCBANK)               ISIN=INE040A01034
+   CSV FIFO        : qty=907  ex-avg=₹676.8685  allin-avg=₹678.0909
+   recon broker    : qty=907  avg=₹678.0800  status=MISMATCH  opted_in=0
+   recon ledger    : qty=907  avg=₹649.6936  qty_diff=+0  avg_diff=-28.3864
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+LARTOU   LARSEN AND TOUBRO LIMITED (LT)             ISIN=INE018A01030
+   CSV FIFO        : qty=217  ex-avg=₹2594.7532  allin-avg=₹2603.4137
+   recon broker    : qty=217  avg=₹2603.3900  status=MISMATCH  opted_in=0
+   recon ledger    : qty=224  avg=₹2206.9690  qty_diff=+7  avg_diff=-396.4210
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+MUFNDF   MUTHOOT FIN 12.25% NCD 13SP16 (NCD - non-equity) ISIN=INE414G07100
+   CSV FIFO        : qty=20  ex-avg=₹964.5000  allin-avg=₹972.7600
+   -> recon_adjustment: NO ROW (not yet reconciled)
+
+NARHRU   NARHRU                                     ISIN=INE410P01011
+   CSV FIFO        : qty=12  ex-avg=₹2005.0000  allin-avg=₹2011.3067
+   recon broker    : qty=12  avg=₹2011.3100  status=MISMATCH  opted_in=0
+   recon ledger    : qty=12  avg=₹2013.3117  qty_diff=+0  avg_diff=+2.0017
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+NESCO    NESCO LIMITED                              ISIN=INE317F01035
+   CSV FIFO        : qty=393  ex-avg=₹781.4284  allin-avg=₹784.6801
+   recon broker    : qty=393  avg=₹778.4800  status=MISMATCH  opted_in=0
+   recon ledger    : qty=419  avg=₹498.1410  qty_diff=+26  avg_diff=-280.3390
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+RADKHA   RADICO KHAITAN (RADICO)                    ISIN=INE944F01028
+   CSV FIFO        : qty=5  ex-avg=₹4731.2000  allin-avg=₹4746.0440
+   recon broker    : qty=5  avg=₹4746.0400  status=MISMATCH  opted_in=0
+   recon ledger    : qty=5  avg=₹4750.7740  qty_diff=+0  avg_diff=+4.7340
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+RELIND   RELIANCE INDUSTRIES (RELIANCE)             ISIN=INE002A01018
+   CSV FIFO        : qty=954  ex-avg=₹725.9596  allin-avg=₹728.2949
+   recon broker    : qty=954  avg=₹725.6000  status=MISMATCH  opted_in=0
+   recon ledger    : qty=952  avg=₹352.6202  qty_diff=-2  avg_diff=-372.9798
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+SJSENT   SJSENT                                     ISIN=INE284S01014
+   CSV FIFO        : qty=11  ex-avg=₹2089.1000  allin-avg=₹2095.6527
+   recon broker    : qty=11  avg=₹2095.6500  status=MISMATCH  opted_in=0
+   recon ledger    : qty=11  avg=₹2097.7427  qty_diff=+0  avg_diff=+2.0927
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+STYIND   STYLAM INDUSTRIES LIMITED (STYLAM)         ISIN=INE239C01020
+   CSV FIFO        : qty=133  ex-avg=₹2028.6383  allin-avg=₹2035.4056
+   recon broker    : qty=133  avg=₹2035.4100  status=MISMATCH  opted_in=0
+   recon ledger    : qty=133  avg=₹2035.8447  qty_diff=+0  avg_diff=+0.4347
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+TIPIND   TIPS MUSIC LIMITED                         ISIN=INE716B01029
+   CSV FIFO        : qty=793  ex-avg=₹492.8820  allin-avg=₹494.5147
+   recon broker    : qty=793  avg=₹494.5100  status=MISMATCH  opted_in=0
+   recon ledger    : qty=785  avg=₹412.1278  qty_diff=-8  avg_diff=-82.3822
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+ZENTEC   ZEN TECHNOLOGIES LTD (ZENTEC)              ISIN=INE251B01027
+   CSV FIFO        : qty=14  ex-avg=₹1702.0000  allin-avg=₹1707.3400
+   recon broker    : qty=14  avg=₹1707.3400  status=MISMATCH  opted_in=0
+   recon ledger    : qty=14  avg=₹1709.0421  qty_diff=+0  avg_diff=+1.7021
+   CSV FIFO qty == recon broker_qty? True
+   -> DISPOSITION: KEEP as-is (opted_in_for_pnl=0). Quantity matches broker; no prune/resolve needed.
+
+==============================================================================================================
+END OF READ-ONLY AUDIT REPORT  (data/xirr.sqlite3 and recon_adjustment were NOT modified)
+==============================================================================================================
