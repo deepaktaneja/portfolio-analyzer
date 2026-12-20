@@ -3928,7 +3928,7 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
             # Debt / Arbitrage buckets have no index benchmark; use a flat
             # 6.5% benchmark XIRR regardless of cashflows.
             if r.get("bucket") in ("Debt", "Arbitrage"):
-                bm_xirr = 0.065
+                bm_xirr = 6.5
             else:
                 bench = benchmark_by_scheme.get(str_code) or []
                 sch_txs = tx_by.get(str_code, [])

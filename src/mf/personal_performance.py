@@ -641,7 +641,7 @@ BUCKET_BENCHMARK_INDEX: dict[str, list[str]] = {
     "Small Cap": ["NIFTYSMALLCAP250TRI", "NIFTY500TRI"],
     "Flexi Cap": ["NIFTY50TRI", "NIFTY500TRI", "NIFTY100TRI"],
     "Hybrid": ["NIFTY50TRI", "NIFTY500TRI"],
-    "International": ["NIFTY500TRI"],
+    "International": ["NASDAQ100TRI", "NIFTY500TRI"],
     "Debt": [],
     "Arbitrage": [],
 }
