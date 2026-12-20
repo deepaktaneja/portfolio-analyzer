@@ -75,11 +75,14 @@ def _mf_scope(ctx: AppContext):
         if code and nav:
             nav_by_scheme[code] = float(nav)
     folder = _mf_folder(ctx)
-    try:
-        from mf.service import _load_transactions_from_folder
-        mf_txs = _load_transactions_from_folder(folder)
-    except Exception:  # noqa: BLE001
-        mf_txs = []
+    if "transactions" in mf:
+        mf_txs = list(mf.get("transactions") or [])
+    else:
+        try:
+            from mf.service import _load_transactions_from_folder
+            mf_txs = _load_transactions_from_folder(folder)
+        except Exception:  # noqa: BLE001
+            mf_txs = []
     return mf, nav_by_scheme, mf_txs, folder
 
 
@@ -823,6 +826,7 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
     mf_inv_period = 0.0
     mf_val = 0.0
     canon_mf_xirr = None
+    canon_vals = {}
     mf_flows: list[tuple] = []
     if f.show_mf:
         try:
@@ -832,7 +836,12 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
                 active_mf_txs = canon_mf_txs
             if _nav_hr:
                 nav_by_scheme.update({str(k): float(v) for k, v in _nav_hr.items() if v})
-            canon_vals = _legacy_summary_values(ctx)
+            canon_vals = _legacy_summary_values(
+                ctx,
+                include_closed=True,
+                include_switches=True,
+                as_of_date=p_end if valid else f.end_date,
+            )
         except Exception:  # noqa: BLE001
             canon_vals = {"has_data": False}
 
@@ -905,6 +914,19 @@ def _render_consolidated(ctx, mf, nav_by_scheme, mf_txs) -> None:
             True,
             p_end,
         ))
+        if canon_vals.get("has_data"):
+            mf_xirr = (
+                float(canon_mf_xirr) * 100.0
+                if canon_mf_xirr is not None
+                else canon_vals.get("xirr")
+            )
+            mf_xirr_text = (
+                f"{float(mf_xirr):.2f}%" if mf_xirr is not None else "N/A"
+            )
+            st.caption(
+                f"MF XIRR: {mf_xirr_text} · LTCG/load-free corpus: "
+                f"{inr(canon_vals.get('ltcg_free_corpus') or 0.0)}"
+            )
 
     if valid and (txs or active_mf_txs):
         from datetime import date as _d

@@ -320,6 +320,60 @@ def test_weighted_bucket_allocations_include_zero_equity_funds():
     assert c["Large Cap"] == 0.0
 
 
+def test_compute_lookthrough_uses_reconciled_market_value_weights(monkeypatch):
+    from types import SimpleNamespace
+
+    import app.pages.holdings_research as hr
+    from src.mf import lookthrough
+
+    rows = [
+        {"scheme_code": "EQ", "scheme_name": "Equity Scheme",
+         "units": 10, "market_value": 900, "weight_pct": 10},
+        {"scheme_code": "DEBT", "scheme_name": "Debt Scheme",
+         "units": 10, "market_value": 100, "weight_pct": 90},
+    ]
+    monkeypatch.setattr(
+        hr, "get_mf_context",
+        lambda _ctx: {"has_mf_data": True, "scheme_rows": rows},
+    )
+    monkeypatch.setattr(
+        hr, "_scheme_rows",
+        lambda _ctx: (rows, {}, {}, 1000, 1000, []),
+    )
+    monkeypatch.setattr(
+        lookthrough, "import_monthly_disclosures_from_dir", lambda _path: None
+    )
+    monkeypatch.setattr(
+        lookthrough,
+        "fetch_scheme_allocations",
+        lambda codes, scheme_names=None: {
+            "EQ": {
+                "allocation": {
+                    "equity_pct": 100,
+                    "debt_pct": 0,
+                    "cash_other_pct": 0,
+                    "market_cap": {},
+                },
+                "source": "test",
+            },
+            "DEBT": {
+                "allocation": {
+                    "equity_pct": 0,
+                    "debt_pct": 100,
+                    "cash_other_pct": 0,
+                    "market_cap": {},
+                },
+                "source": "test",
+            },
+        },
+    )
+
+    result = hr._compute_lookthrough(SimpleNamespace())
+
+    assert result["total"]["equity_pct"] == 90.0
+    assert result["total"]["debt_pct"] == 10.0
+
+
 # ---------------------------------------------------------------------------
 # Formatting helpers (Indian Rupee / percent notation)
 # ---------------------------------------------------------------------------

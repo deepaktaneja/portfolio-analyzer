@@ -3763,10 +3763,16 @@ def _render_rule_comparison_vs_mf(
 ) -> None:
     """Compare trim_aer and trim_target_mult rule presets against canonical MF XIRR."""
     import pandas as pd
-    from app.mf_ui import get_canonical_mf_summary
+
+    from app.mf_ui import get_canonical_mf_summary, render_mf_cache_refresh_button
     from performance.stage4_backtest import BacktestConfig, run_backtest
 
-    mf_sum = get_canonical_mf_summary(ctx)
+    render_mf_cache_refresh_button("refresh_mf_cache_performance")
+    mf_sum = get_canonical_mf_summary(
+        ctx,
+        include_closed=include_closed_bool,
+        include_switches=True,
+    )
     mf_xirr_pct = mf_sum.get("xirr")
     hurdle_pct = float(mf_xirr_pct) if mf_xirr_pct is not None else 17.76
 

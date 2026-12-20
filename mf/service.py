@@ -82,6 +82,22 @@ def _mf_duplicate_key(row: dict) -> tuple[str, str, str, float, float]:
     return (folio, scheme, _flow_bucket(side), amount, units)
 
 
+def _is_closed_from_tx_balances(
+    scheme_code: str,
+    scheme_name_key: str,
+    units_by_code: dict[str, float],
+    units_by_name: dict[str, float],
+) -> bool:
+    """Prefer canonical-code balances; use a normalized name only as fallback."""
+    if scheme_code in units_by_code:
+        return units_by_code[scheme_code] <= 0.01
+    return (
+        bool(scheme_name_key)
+        and scheme_name_key in units_by_name
+        and units_by_name[scheme_name_key] <= 0.01
+    )
+
+
 def partition_new_mf_transactions(
     rows: list[dict],
     existing_rows: list[dict] | None = None,
@@ -325,12 +341,13 @@ def _load_transactions_from_folder(folder: str) -> list[dict]:
 
 def load_valuation_holdings(folder: str = "data/mf",
                             resolve_fn=None) -> dict[str, dict]:
-    """Locate and parse the registrar valuation snapshot for an investor folder.
+    """Parse and aggregate registrar valuation snapshots under an investor folder.
 
-    Scans ``<folder>/valuation/CurrentValuation*.xls*`` (or ``*.csv``) for the
-    investor's current valuation file. Each row is canonicalized to its 6-digit
-    AMFI ``scheme_code`` (via ``resolve_fn`` / ``MFDataService.resolve_amfi_code``)
-    so valuation rows line up with transaction-derived scheme codes.
+    Scans ``<folder>/**/valuation/CurrentValuation*.xls*`` (or ``*.csv``).
+    This supports folders containing multiple folios or people; rows sharing a
+    canonical AMFI ``scheme_code`` are summed across all matching snapshots.
+    Each row is canonicalized via ``resolve_fn`` /
+    ``MFDataService.resolve_amfi_code`` so valuations line up with transactions.
 
     Returns a dict keyed by canonical scheme_code with keys: ``units``, ``nav``,
     ``market_value`` (aka current_value), ``cost_value``, ``folio``, ``amc``,
@@ -354,74 +371,79 @@ def load_valuation_holdings(folder: str = "data/mf",
         candidates.extend(sorted(p.rglob(pat)))
     if not candidates:
         return {}
-    val_path = str(candidates[0])
-
-    rows = parse_current_valuation(val_path, include_zero_balance=True)
-    if not rows:
-        return {}
 
     if resolve_fn is None:
         from mf.data import MFDataService
 
         resolve_fn = MFDataService(provider="mfapi").resolve_amfi_code
-    rows = resolve_kfintech_amfi(rows, resolve_fn=resolve_fn)
 
     out: dict[str, dict] = {}
-    for r in rows or []:
-        code = str(r.get("scheme_code") or "").strip().upper()
-        if not code:
-            continue
-        # When the valuation row carries no real ISIN, fall back to the raw
-        # scheme_code as the lookup key. Valuation files may carry codes with
-        # or without the ``P`` prefix that the local amfi_code_map uses
-        # (e.g. valuation ``8145`` vs map ``P8145``), so try both forms to
-        # keep valuation codes aligned with the canonical AMFI codes used for
-        # transactions.
-        lookup_isin = r.get("isin") or ""
-        candidates = [c for c in (lookup_isin, code) if c]
-        # Valuation files may drop the leading letter of product codes
-        # (e.g. valuation "MCOGT" vs map "HMCOGT", or "8017" vs "P8017").
-        # Try adding each single-letter prefix so valuation codes align with
-        # the canonical AMFI codes used for transactions.
-        if code and len(code) <= 6:
-            import string as _string
+    for val_path in sorted(set(candidates)):
+        rows = parse_current_valuation(str(val_path), include_zero_balance=True)
+        rows = resolve_kfintech_amfi(rows or [], resolve_fn=resolve_fn)
+        for r in rows:
+            code = str(r.get("scheme_code") or "").strip().upper()
+            if not code:
+                continue
+            # When the valuation row carries no real ISIN, fall back to the raw
+            # scheme_code as the lookup key. Valuation files may carry codes with
+            # or without the ``P`` prefix that the local amfi_code_map uses
+            # (e.g. valuation ``8145`` vs map ``P8145``), so try both forms to
+            # keep valuation codes aligned with the transaction-derived codes.
+            lookup_isin = r.get("isin") or ""
+            code_candidates = [c for c in (lookup_isin, code) if c]
+            # Valuation files may drop the leading letter of product codes
+            # (e.g. valuation "MCOGT" vs map "HMCOGT", or "8017" vs "P8017").
+            if code and len(code) <= 6:
+                import string as _string
 
-            candidates.extend(
-                letter + code for letter in _string.ascii_uppercase
-            )
-        resolved = None
-        for cand in candidates:
-            resolved = resolve_fn(cand, r.get("scheme_name") or "")
+                code_candidates.extend(
+                    letter + code for letter in _string.ascii_uppercase
+                )
+            resolved = None
+            for candidate in code_candidates:
+                resolved = resolve_fn(candidate, r.get("scheme_name") or "")
+                if resolved:
+                    break
             if resolved:
-                break
-        if resolved:
-            code = resolved
-        units = float(r.get("units") or 0)
-        nav = r.get("nav")
-        try:
-            nav = float(nav) if nav is not None else None
-        except (TypeError, ValueError):
-            nav = None
-        mv = float(r.get("current_value") or 0)
-        cost = float(r.get("cost_value") or 0)
-        if mv <= 0 and nav and units > 0:
-            mv = units * nav
-        if code in out and out[code]["scheme_name"] == (r.get("scheme_name") or ""):
-            out[code]["units"] += units
-            out[code]["market_value"] += mv
-            out[code]["cost_value"] += cost
-        elif code not in out or units > out[code]["units"]:
-            out[code] = {
-                "scheme_code": code,
-                "scheme_name": r.get("scheme_name") or "",
-                "folio": r.get("folio") or "",
-                "amc": r.get("amc") or "",
-                "units": units,
-                "nav": nav,
-                "market_value": mv,
-                "cost_value": cost,
-                "nav_date": r.get("nav_date") or "",
-            }
+                code = resolved
+            units = float(r.get("units") or 0)
+            nav = r.get("nav")
+            try:
+                nav = float(nav) if nav is not None else None
+            except (TypeError, ValueError):
+                nav = None
+            mv = float(r.get("current_value") or 0)
+            cost = float(r.get("cost_value") or 0)
+            if mv <= 0 and nav and units > 0:
+                mv = units * nav
+            folio = str(r.get("folio") or "")
+            if code in out:
+                existing = out[code]
+                existing["units"] += units
+                existing["market_value"] += mv
+                existing["cost_value"] += cost
+                if folio and folio not in existing["folios"]:
+                    existing["folios"].append(folio)
+                existing["nav_date"] = max(
+                    str(existing.get("nav_date") or ""),
+                    str(r.get("nav_date") or ""),
+                )
+                if existing["units"] > 0:
+                    existing["nav"] = existing["market_value"] / existing["units"]
+            else:
+                out[code] = {
+                    "scheme_code": code,
+                    "scheme_name": r.get("scheme_name") or "",
+                    "folio": folio,
+                    "folios": [folio] if folio else [],
+                    "amc": r.get("amc") or "",
+                    "units": units,
+                    "nav": nav,
+                    "market_value": mv,
+                    "cost_value": cost,
+                    "nav_date": r.get("nav_date") or "",
+                }
     return out
 
 
@@ -527,6 +549,7 @@ def load_mf_context(folder: str = "data/mf", fetch_nav: bool = False,
     )
     ctx["has_mf_data"] = bool(txs or holdings_by_scheme or metadata)
     ctx["scheme_codes"] = scheme_codes
+    ctx["transactions"] = txs
 
     # Ground-truth active holdings from the registrar valuation snapshot, so
     # exited schemes can be zeroed out in active holdings while their

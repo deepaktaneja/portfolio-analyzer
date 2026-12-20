@@ -164,7 +164,7 @@ def test_legacy_banner_uses_section_one_canonical_values(monkeypatch):
         [], {}, {}, 59_00_000.0, 9_34_00_000.0, [],
     ))  # total_cost=₹5.90 Cr, total_mv=₹9.34 Cr
     monkeypatch.setattr(hr, "_portfolio_xirr",
-                        lambda mf_txs, total_mv: 0.132)  # 13.2%
+                        lambda mf_txs, total_mv, **kwargs: 0.132)  # 13.2%
 
     ctx = SimpleNamespace(
         xirr_db_path="data/xirr.sqlite3",
@@ -622,6 +622,66 @@ def test_valuation_holdings_parses_current_valuation():
         assert set(rec) >= {"scheme_code", "units", "nav", "market_value",
                             "cost_value", "folio", "amc", "scheme_name",
                             "nav_date"}, f"missing keys in {code}: {rec}"
+
+
+def test_valuation_holdings_aggregates_all_snapshot_files(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from mf import importers
+    from mf.service import load_valuation_holdings
+
+    folder = tmp_path / "family"
+    first = folder / "person-a" / "valuation" / "CurrentValuationA.xls"
+    second = folder / "person-b" / "valuation" / "CurrentValuationB.xls"
+    first.parent.mkdir(parents=True)
+    second.parent.mkdir(parents=True)
+    first.touch()
+    second.touch()
+
+    snapshot_rows = {
+        first.name: [{
+            "scheme_code": "123456",
+            "scheme_name": "Shared Scheme",
+            "folio": "FOLIO-A",
+            "amc": "Example AMC",
+            "units": 10,
+            "nav": 100,
+            "current_value": 1000,
+            "cost_value": 900,
+            "nav_date": "2026-12-15",
+        }],
+        second.name: [{
+            "scheme_code": "123456",
+            "scheme_name": "Shared Scheme",
+            "folio": "FOLIO-B",
+            "amc": "Example AMC",
+            "units": 20,
+            "nav": 110,
+            "current_value": 2200,
+            "cost_value": 1800,
+            "nav_date": "2026-12-16",
+        }],
+    }
+    parsed_files = []
+    monkeypatch.setattr(
+        importers,
+        "parse_current_valuation",
+        lambda path, include_zero_balance: (
+            parsed_files.append(Path(path).name)
+            or snapshot_rows[Path(path).name]
+        ),
+    )
+    monkeypatch.setattr(
+        importers, "resolve_kfintech_amfi", lambda rows, resolve_fn: rows
+    )
+
+    result = load_valuation_holdings(str(folder), resolve_fn=lambda *_args: None)
+
+    assert set(parsed_files) == {first.name, second.name}
+    assert result["123456"]["units"] == 30
+    assert result["123456"]["market_value"] == 3200
+    assert result["123456"]["cost_value"] == 2700
+    assert result["123456"]["folios"] == ["FOLIO-A", "FOLIO-B"]
 
 
 def test_valuation_holdings_excludes_exited_schemes():

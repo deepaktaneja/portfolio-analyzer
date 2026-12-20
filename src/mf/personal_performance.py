@@ -950,6 +950,318 @@ def scheme_lot_unlock_profile(
     }
 
 
+def compute_mf_ltcg_corpus(
+    transactions,
+    rows,
+    nav_series_by_scheme,
+    *,
+    person_id: int | None,
+    include_closed: bool,
+    include_switches: bool,
+    as_of_date,
+) -> dict:
+    """Return LTCG/load-free value and its matching active-lot denominator."""
+    end = to_date(as_of_date)
+    txs_by_person: list = []
+    for source in transactions or []:
+        raw_person_id = _get(source, "person_id")
+        if (
+            person_id is not None
+            and raw_person_id not in (None, "")
+            and str(raw_person_id) != str(person_id)
+        ):
+            continue
+        tx = parse_tx(source)
+        if tx is not None and tx["date"] <= end:
+            txs_by_person.append(source)
+
+    series_by = {
+        str(code).strip().upper(): normalise_nav_series(series)
+        for code, series in (nav_series_by_scheme or {}).items()
+    }
+    corpus = 0.0
+    denominator = 0.0
+    by_scheme: dict[str, dict] = {}
+    for row in rows or []:
+        try:
+            units = float(row.get("units") or 0)
+            market_value = float(row.get("market_value") or 0)
+        except (TypeError, ValueError):
+            continue
+        if units <= 0.01 or market_value <= 0:
+            continue
+        code = str(row.get("scheme_code") or "").strip()
+        if not code:
+            continue
+        nav = nav_on(series_by.get(code.upper(), []), end)
+        if nav is None:
+            try:
+                nav = float(row.get("nav") or 0)
+            except (TypeError, ValueError):
+                nav = 0.0
+        lots = get_scheme_fifo_lots(
+            txs_by_person, code, end.isoformat()
+        ) or []
+        lot_units = sum(float(lot.get("units") or 0) for lot in lots)
+        lot_value = lot_units * float(nav or 0)
+        profile = scheme_lot_unlock_profile(
+            txs_by_person, code, float(nav or 0), end, row.get("bucket")
+        )
+        ledger_value = float(profile["current_value"])
+        free_fraction = (
+            float(profile["ltcg_free_value"]) / ledger_value
+            if ledger_value > 0 else 0.0
+        )
+        coverage = min(1.0, lot_units / units) if lot_units > 0 else 0.0
+        scheme_denominator = market_value
+        scheme_corpus = scheme_denominator * free_fraction * coverage
+        profile["ltcg_free_value"] = round(scheme_corpus, 2)
+        profile["ltcg_free_pct"] = (
+            scheme_corpus / scheme_denominator * 100.0
+            if scheme_denominator > 0 else 0.0
+        )
+        profile["current_value"] = round(scheme_denominator, 2)
+        if profile["next_unlock_value"] is not None and lot_value > 0:
+            profile["next_unlock_value"] = round(
+                float(profile["next_unlock_value"])
+                * scheme_denominator / lot_value * coverage,
+                2,
+            )
+        if scheme_corpus > scheme_denominator:
+            raise AssertionError(
+                f"LTCG corpus exceeds its eligible lot value for scheme {code}"
+            )
+        by_scheme[code] = profile
+        corpus += scheme_corpus
+        denominator += scheme_denominator
+
+    if corpus > denominator:
+        raise AssertionError("LTCG corpus exceeds its matching eligible denominator")
+    return {
+        "corpus": round(corpus, 2),
+        "denominator": round(denominator, 2),
+        "percent": corpus / denominator * 100.0 if denominator > 0 else 0.0,
+        "by_scheme": by_scheme,
+    }
+
+
+def compute_mf_active_xirr(
+    transactions,
+    rows,
+    nav_series_by_scheme,
+    *,
+    person_id: int | None,
+    include_closed: bool,
+    include_switches: bool,
+    as_of_date,
+    include_charges: bool = False,
+    xirr_calculator=None,
+) -> dict:
+    """Compute XIRR using registrar-active schemes when closed holdings are excluded."""
+    active_rows = [
+        row for row in (rows or [])
+        if float(row.get("units") or 0) > 0.01
+        and float(row.get("market_value") or 0) > 0
+    ]
+    active_codes = {
+        str(row.get("scheme_code") or "").strip().upper()
+        for row in active_rows if row.get("scheme_code")
+    }
+    active_transactions = list(transactions or [])
+    if not include_closed:
+        end = to_date(as_of_date)
+        active_transactions = [
+            tx for tx in active_transactions
+            if str(_get(tx, "scheme_code", "isin", "security") or "").strip().upper()
+            in active_codes
+            and (
+                person_id is None
+                or _get(tx, "person_id") in (None, "")
+                or str(_get(tx, "person_id")) == str(person_id)
+            )
+            and (parsed_tx := parse_tx(tx)) is not None
+            and parsed_tx["date"] <= end
+        ]
+        active_codes &= {
+            str(_get(tx, "scheme_code", "isin", "security") or "").strip().upper()
+            for tx in active_transactions
+        }
+    market_value = sum(
+        float(row.get("market_value") or 0)
+        for row in active_rows
+        if include_closed
+        or str(row.get("scheme_code") or "").strip().upper() in active_codes
+    )
+    calculator = xirr_calculator or compute_mf_xirr
+    return calculator(
+        active_transactions,
+        nav_series_by_scheme or {},
+        person_id=person_id,
+        include_closed=include_closed,
+        as_of_date=as_of_date,
+        include_switches=include_switches,
+        include_charges=include_charges,
+        total_value_override=market_value,
+        active_scheme_codes=active_codes if not include_closed else None,
+    )
+
+
+def compute_mf_bucket_xirrs(
+    transactions,
+    rows,
+    lookthrough,
+    nav_series_by_scheme,
+    *,
+    person_id: int | None,
+    include_closed: bool,
+    include_switches: bool,
+    as_of_date,
+    include_charges: bool = False,
+    xirr_calculator=None,
+) -> tuple[float | None, float | None]:
+    """Compute Equity and Debt XIRR with each scheme's flows split by exposure.
+
+    NOTE: bucket XIRRs are computed only over schemes with open lots
+    (units > 0.01 and market_value > 0). They are an active-lot subset proxy,
+    not a full pooled history — exited/closed schemes are excluded because
+    bucket-level flows cannot be cleanly attributed to a single bucket when
+    a scheme transitions across buckets over its lifetime. Switch/STP legs are
+    treated as real cashflows *at the bucket level* (a switch-in is an outflow
+    into the bucket and a switch-out an inflow out of it), so cross-bucket
+    STPs (e.g. arbitrage/debt -> equity) are attributed to the bucket that
+    gained or lost the money instead of being dropped as internal recycled
+    capital.
+    """
+    allocations: dict[str, dict[str, float]] = {}
+    for fund in (lookthrough or {}).get("funds") or []:
+        allocation = fund.get("allocation")
+        if not isinstance(allocation, dict) or not allocation:
+            allocation = fund
+        code = str(fund.get("scheme_code") or "").strip().upper()
+        if code:
+            allocations[code] = {
+                "Equity": max(
+                    0.0,
+                    float(allocation.get("equity_pct", fund.get("equity_pct")) or 0.0),
+                ) / 100.0,
+                "Debt": max(
+                    0.0,
+                    float(allocation.get("debt_pct", fund.get("debt_pct")) or 0.0),
+                ) / 100.0,
+            }
+
+    calculator = xirr_calculator or compute_mf_xirr
+    results: dict[str, float | None] = {"Equity": None, "Debt": None}
+    active_rows = [
+        row for row in rows or []
+        if float(row.get("units") or 0) > 0.01
+        and float(row.get("market_value") or 0) > 0
+    ]
+    rows_by_code = {
+        str(row.get("scheme_code") or "").strip().upper(): row
+        for row in active_rows
+        if row.get("scheme_code")
+    }
+    txs = list(transactions or [])
+    end = to_date(as_of_date)
+    for bucket in ("Equity", "Debt"):
+        weights = {
+            code: allocations[code][bucket]
+            for code in rows_by_code
+            if code in allocations and allocations[code][bucket] > 0
+        }
+        if not weights:
+            continue
+        bucket_value = sum(
+            float(rows_by_code[code].get("market_value") or 0) * weight
+            for code, weight in weights.items()
+        )
+        if bucket_value <= 0:
+            continue
+        bucket_txs = []
+        for source in txs:
+            code = str(
+                _get(source, "scheme_code", "isin", "security") or ""
+            ).strip().upper()
+            if code not in weights:
+                continue
+            raw_person_id = _get(source, "person_id")
+            if (
+                person_id is not None
+                and raw_person_id not in (None, "")
+                and str(raw_person_id) != str(person_id)
+            ):
+                continue
+            tx = parse_tx(source)
+            if tx is None or tx["date"] > end:
+                continue
+            weight = weights[code]
+            if isinstance(source, dict):
+                scaled = dict(source)
+            else:
+                scaled = {
+                    "scheme_code": tx["scheme_code"],
+                    "person_id": raw_person_id,
+                    "trade_date": tx["date"],
+                    "side": tx["side"],
+                    "units": tx["units"],
+                    "amount": tx["amount"],
+                }
+            for amount_key in ("amount", "net_amount", "charges", "stt", "stamp_duty"):
+                if amount_key in scaled and scaled[amount_key] is not None:
+                    scaled[amount_key] = float(scaled[amount_key]) * weight
+            # At bucket level a switch/STP into or out of a scheme IS external
+            # cash for that bucket (money entered/left the bucket), even though
+            # it is internal recycled capital at the whole-portfolio level and
+            # compute_mf_xirr drops switch/STP sides by design. Relabel so the
+            # switch-in counts as a buy (outflow into the bucket) and the
+            # switch-out as a redemption (inflow out of the bucket). This keeps
+            # cross-bucket STPs (e.g. arbitrage/debt -> equity) from distorting
+            # the Equity / Debt bucket XIRRs.
+            _bucket_side = str(scaled.get("side") or "").strip().upper()
+            if "SWITCH" in _bucket_side or "STP" in _bucket_side:
+                if "IN" in _bucket_side:
+                    scaled["side"] = "PURCHASE"
+                elif "OUT" in _bucket_side:
+                    scaled["side"] = "REDEMPTION"
+            bucket_txs.append(scaled)
+        if not bucket_txs:
+            continue
+        parsed_dates = [
+            tx["date"] for tx in (parse_tx(tx) for tx in bucket_txs) if tx is not None
+        ]
+        if not parsed_dates or (end - min(parsed_dates)).days < MIN_HOLDING_DAYS:
+            continue
+        original_codes = {
+            str(row.get("scheme_code") or "").strip().upper(): str(
+                row.get("scheme_code") or ""
+            ).strip()
+            for row in active_rows
+            if row.get("scheme_code")
+        }
+        bucket_navs = {
+            original_codes[code]: (nav_series_by_scheme or {}).get(
+                original_codes[code],
+                (nav_series_by_scheme or {}).get(code, []),
+            )
+            for code in weights
+        }
+        result = calculator(
+            bucket_txs,
+            bucket_navs,
+            person_id=person_id,
+            include_closed=include_closed,
+            as_of_date=end,
+            include_switches=include_switches,
+            include_charges=include_charges,
+            total_value_override=bucket_value,
+            active_scheme_codes=set(weights),
+        )
+        rate = result.get("xirr")
+        results[bucket] = annualize_pct(rate) if rate is not None else None
+    return results["Equity"], results["Debt"]
+
+
 def _portfolio_calendar_year_return(txs_by_scheme, series_by_scheme, Y) -> float | None:
     merged_txs: list[dict] = []
     for lst in txs_by_scheme.values():
@@ -1023,6 +1335,7 @@ def compute_mf_xirr(
     start_date=None,
     total_value_override: float | None = None,
     cashflows_override=None,
+    active_scheme_codes: set[str] | tuple[str, ...] | None = None,
 ) -> dict:
     """Build and solve one profile-scoped MF portfolio XIRR.
 
@@ -1030,6 +1343,8 @@ def compute_mf_xirr(
     the cashflows used, and the latest NAV date contributing to the valuation.
     Transactions without a person identifier are treated as already scoped by
     the caller; identified transactions are filtered when ``person_id`` is set.
+    Switch/STP legs are internal transfers and never count as external cash
+    flows. ``include_switches`` remains accepted for caller compatibility.
     """
     end = to_date(as_of_date)
     start = to_date(start_date) if start_date is not None else None
@@ -1065,7 +1380,7 @@ def compute_mf_xirr(
         return str(_get(source, "side", "side_type", default="") or "").strip().upper().replace("-", "_").replace(" ", "_")
 
     def _unit_effect(side: str) -> int:
-        if side in BUY_SIDES or side in {"MERGER_IN", "TRANSFER_IN"}:
+        if side in BUY_SIDES or side in {"IDCW_REINVEST", "MERGER_IN", "TRANSFER_IN"}:
             return 1
         if side in SELL_SIDES or side in {"MERGER_OUT", "TRANSFER_OUT"}:
             return -1
@@ -1092,11 +1407,19 @@ def compute_mf_xirr(
         eligible = [nav_day for nav_day, _ in series_by.get(code, []) if nav_day <= day]
         return max(eligible) if eligible else None
 
-    active_codes = {
-        code for code, txs in tx_by.items()
-        if sum(_unit_effect(_side(source)) * abs(tx["units"])
-               for source, tx in zip(source_by_scheme[code], txs)) > 0.01
-    }
+    if active_scheme_codes is None:
+        active_codes = {
+            code for code, txs in tx_by.items()
+            if sum(_unit_effect(_side(source)) * abs(tx["units"])
+                   for source, tx in zip(source_by_scheme[code], txs)) > 0.01
+        }
+    else:
+        requested_codes = {
+            str(code).strip().upper() for code in active_scheme_codes if code
+        }
+        active_codes = {
+            code for code in tx_by if code.strip().upper() in requested_codes
+        }
     included_codes = set(tx_by) if include_closed else active_codes
 
     flows: list[tuple[date, float]] = []
@@ -1133,7 +1456,21 @@ def compute_mf_xirr(
                 if amount <= 0:
                     continue
                 is_switch = "SWITCH" in side or "STP" in side
-                if is_switch and not include_switches:
+                if is_switch:
+                    # At scheme level (personal_since_inception_xirr), switches
+                    # are external cashflows: money entering/leaving the scheme.
+                    # When include_switches=True, relabel them so they count as
+                    # real buys/redemptions. At portfolio level, switches remain
+                    # internal recycled capital and are dropped
+                    # (include_switches=False).
+                    if include_switches:
+                        if "IN" in side:
+                            side = "PURCHASE"
+                        elif "OUT" in side:
+                            side = "REDEMPTION"
+                    else:
+                        continue
+                if side == "IDCW_REINVEST":
                     continue
                 charge = 0.0
                 if include_charges:
@@ -1299,7 +1636,7 @@ def portfolio_since_inception_xirr(txs_by_scheme, series_by_scheme) -> float | N
         person_id=None,
         include_closed=True,
         as_of_date=T,
-        include_switches=True,
+        include_switches=False,
         include_charges=False,
         start_date=f,
     )
@@ -1598,8 +1935,9 @@ def compute_canonical_mf_summary(
     total_mv_override: float | None = None,
     person_id: int | None = None,
     include_closed: bool = True,
-    include_switches: bool = True,
+    include_switches: bool = False,
     include_charges: bool = False,
+    xirr_calculator=None,
 ) -> dict:
     """Single source of truth for canonical MF Value / Invested / Gain / XIRR across pages."""
     from datetime import date as _date
@@ -1635,7 +1973,8 @@ def compute_canonical_mf_summary(
         if callable(nav_series_loader) and codes_for_nav
         else {}
     )
-    xirr_result = compute_mf_xirr(
+    calculator = xirr_calculator or compute_mf_xirr
+    xirr_result = calculator(
         tx_pool,
         series_by,
         person_id=person_id,
@@ -1649,12 +1988,24 @@ def compute_canonical_mf_summary(
     if xirr_pct is None and callable(fallback_portfolio_xirr):
         xirr_pct = fallback_portfolio_xirr(tx_pool, total_mv)
 
+    corpus = compute_mf_ltcg_corpus(
+        tx_pool,
+        active_rows,
+        series_by,
+        person_id=person_id,
+        include_closed=include_closed,
+        include_switches=include_switches,
+        as_of_date=end_dt,
+    )
     return {
         "mf_val": float(total_mv),
         "mf_inv": float(total_cost),
         "gain": float(total_mv) - float(total_cost),
         "xirr": xirr_pct,
         "xirr_result": xirr_result,
+        "ltcg_free_corpus": corpus["corpus"],
+        "ltcg_eligible_market_value": corpus["denominator"],
+        "ltcg_free_percent": corpus["percent"],
         "as_of_date": xirr_result["as_of_date"],
         "nav_as_of_date": xirr_result["nav_as_of_date"],
         "has_data": True,

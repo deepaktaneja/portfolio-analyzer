@@ -343,6 +343,189 @@ def test_scheme_lot_unlock_profile_mixed_free_and_locked():
     assert prof["next_unlock_value"] == 50000.0
 
 
+def test_mf_ltcg_corpus_uses_person_and_as_of_scopes_and_matching_denominator():
+    as_of = dt.date(2026, 1, 1)
+    txs = [
+        {**_tx("S1", "2023-01-01", "SIP", 100, 10000), "person_id": 1},
+        {**_tx("S1", "2025-06-01", "SIP", 50, 6000), "person_id": 1},
+        {**_tx("S1", "2023-01-01", "SIP", 200, 20000), "person_id": 2},
+        {**_tx("S1", "2026-02-01", "SIP", 100, 12000), "person_id": 1},
+    ]
+    rows = [{
+        "scheme_code": "S1",
+        "units": 150,
+        "nav": 100,
+        "market_value": 15000,
+        "bucket": "Large Cap",
+    }]
+    result = pp.compute_mf_ltcg_corpus(
+        txs,
+        rows,
+        {"S1": _series([("2026-01-01", 100)])},
+        person_id=1,
+        include_closed=False,
+        include_switches=True,
+        as_of_date=as_of,
+    )
+
+    assert result["corpus"] == 10000.0
+    assert result["denominator"] == 15000.0
+    assert result["percent"] == 10000.0 / 15000.0 * 100.0
+    assert result["corpus"] <= result["denominator"]
+
+
+def test_mf_ltcg_corpus_uses_active_valuation_as_denominator():
+    as_of = dt.date(2026, 1, 1)
+    txs = [_tx("S1", "2023-01-01", "SIP", 100, 10000)]
+    rows = [{
+        "scheme_code": "S1",
+        "units": 200,
+        "nav": 100,
+        "market_value": 30000,
+        "bucket": "Large Cap",
+    }]
+    result = pp.compute_mf_ltcg_corpus(
+        txs,
+        rows,
+        {"S1": _series([("2026-01-01", 100)])},
+        person_id=None,
+        include_closed=False,
+        include_switches=True,
+        as_of_date=as_of,
+    )
+
+    assert result["corpus"] == 15000.0
+    assert result["denominator"] == 30000.0
+    assert result["percent"] == 50.0
+
+
+def test_mf_active_xirr_uses_valuation_active_schemes():
+    as_of = dt.date(2026, 1, 1)
+    txs = [
+        _tx("ACTIVE", "2023-01-01", "SIP", 10, 1000),
+        _tx("EXITED", "2023-01-01", "SIP", 20, 2000),
+    ]
+    rows = [
+        {"scheme_code": "ACTIVE", "units": 10, "market_value": 1200},
+        {"scheme_code": "EXITED", "units": 0, "market_value": 0},
+    ]
+    seen = []
+
+    def calculator(transactions, navs, **kwargs):
+        seen.append((transactions, navs, kwargs))
+        return {"xirr": 0.1, "xirr_pct": 10.0}
+
+    result = pp.compute_mf_active_xirr(
+        txs,
+        rows,
+        {},
+        person_id=None,
+        include_closed=False,
+        include_switches=True,
+        as_of_date=as_of,
+        xirr_calculator=calculator,
+    )
+
+    assert result["xirr"] == 0.1
+    assert [tx["scheme_code"] for tx in seen[0][0]] == ["ACTIVE"]
+    assert seen[0][2]["include_closed"] is False
+    assert seen[0][2]["active_scheme_codes"] == {"ACTIVE"}
+    assert seen[0][2]["total_value_override"] == 1200
+
+
+def test_mf_xirr_can_use_valuation_active_scope_with_incomplete_units():
+    as_of = dt.date(2026, 1, 1)
+    txs = [
+        _tx("ACTIVE", "2023-01-01", "SIP", 10, 1000),
+        _tx("ACTIVE", "2024-01-01", "REDEMPTION", 10, 1100),
+    ]
+    result = pp.compute_mf_xirr(
+        txs,
+        {},
+        person_id=None,
+        include_closed=False,
+        as_of_date=as_of,
+        include_switches=True,
+        include_charges=False,
+        total_value_override=100,
+        active_scheme_codes={"ACTIVE"},
+    )
+
+    assert [flow[2] for flow in result["cashflows_labeled"]] == [
+        "buy", "sell", "terminal_value"
+    ]
+
+
+def test_mf_bucket_xirr_is_person_scoped_and_passes_shared_flags():
+    as_of = dt.date(2026, 1, 1)
+    txs = [
+        {**_tx("S1", "2024-01-01", "SIP", 10, 1000), "person_id": 1},
+        {**_tx("S1", "2024-01-01", "SIP", 20, 2000), "person_id": 2},
+    ]
+    rows = [{"scheme_code": "S1", "units": 10, "market_value": 1200}]
+    seen = []
+
+    def calculator(transactions, navs, **kwargs):
+        seen.append((transactions, navs, kwargs))
+        return {"xirr": 0.1}
+
+    equity_xirr, debt_xirr = pp.compute_mf_bucket_xirrs(
+        txs,
+        rows,
+        {"funds": [{"scheme_code": "S1", "equity_pct": 100}]},
+        {"S1": _series([("2024-01-01", 100), ("2026-01-01", 120)])},
+        person_id=1,
+        include_closed=False,
+        include_switches=False,
+        as_of_date=as_of,
+        xirr_calculator=calculator,
+    )
+
+    assert equity_xirr == pp.annualize_pct(0.1)
+    assert debt_xirr is None
+    assert len(seen) == 1
+    assert [tx["person_id"] for tx in seen[0][0]] == [1]
+    assert seen[0][2]["person_id"] == 1
+    assert seen[0][2]["include_closed"] is False
+    assert seen[0][2]["include_switches"] is False
+    assert seen[0][2]["as_of_date"] == as_of
+
+
+def test_mf_bucket_xirr_weights_mixed_fund_flows_and_terminal_value():
+    as_of = dt.date(2026, 1, 1)
+    txs = [_tx("MIXED", "2024-01-01", "SIP", 10, 1000)]
+    rows = [{"scheme_code": "MIXED", "units": 10, "market_value": 2000}]
+    lookthrough = {
+        "funds": [{
+            "scheme_code": "MIXED",
+            "allocation": {"equity_pct": 70.0, "debt_pct": 30.0},
+        }]
+    }
+    seen = []
+
+    def calculator(transactions, navs, **kwargs):
+        seen.append((transactions, navs, kwargs))
+        return {"xirr": 0.1}
+
+    equity_xirr, debt_xirr = pp.compute_mf_bucket_xirrs(
+        txs,
+        rows,
+        lookthrough,
+        {"MIXED": _series([("2024-01-01", 100), ("2026-01-01", 200)])},
+        person_id=None,
+        include_closed=False,
+        include_switches=True,
+        as_of_date=as_of,
+        xirr_calculator=calculator,
+    )
+
+    assert equity_xirr == pp.annualize_pct(0.1)
+    assert debt_xirr == pp.annualize_pct(0.1)
+    assert len(seen) == 2
+    assert [call[0][0]["amount"] for call in seen] == [700.0, 300.0]
+    assert [call[2]["total_value_override"] for call in seen] == [1400.0, 600.0]
+
+
 def _daily_series(start_date, end_date, daily_ret):
     """Daily NAV series with constant daily return."""
     out = []

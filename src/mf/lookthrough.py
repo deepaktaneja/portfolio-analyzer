@@ -1338,7 +1338,7 @@ def import_monthly_disclosures_from_dir(
             if not clean_scheme_name:
                 clean_scheme_name = f"{title_blob} {sname}".strip()
 
-            if not is_target_hybrid_or_baf(clean_scheme_name, title_blob):
+            if is_debt_scheme(clean_scheme_name, title_blob):
                 continue
 
             amfi_code = resolve_amfi_scheme_code(clean_scheme_name, clean_scheme_name)
@@ -1451,5 +1451,23 @@ def import_monthly_disclosures_from_dir(
             cache.save_scheme(amfi_code, rec)
             imported_schemes += 1
             imported_rows += len(holdings)
+
+            # Also save under any other AMFI codes for the same fund (e.g.
+            # Direct vs Regular plan variants share one portfolio disclosure).
+            # This ensures portfolio data using a different AMFI code still
+            # finds the imported disclosure holdings.
+            try:
+                results = _mfapi_search_schemes(clean_scheme_name)
+                for r in results:
+                    other_code = str(r.get("scheme_code") or "")
+                    if (
+                        other_code
+                        and other_code != amfi_code
+                        and _is_amfi_scheme_code(other_code)
+                    ):
+                        cache.save_scheme(other_code, rec)
+                        imported_schemes += 1
+            except Exception:  # noqa: BLE001, S110
+                pass
 
     return {"files": len(files), "schemes": imported_schemes, "rows": imported_rows}

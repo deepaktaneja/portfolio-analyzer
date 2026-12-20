@@ -261,8 +261,14 @@ def _load_table(path):
     markers = ("tradedate", "transactiontype", "unitbalance", "schemecode", "units", "date", "navdate")
     best, best_score = 0, -1
     for i in range(min(6, len(raw))):
-        norm = [_norm_col(str(x)) for x in raw.iloc[i].tolist()]
-        nonempty = sum(1 for c in norm if c)
+        row = raw.iloc[i]
+        norm = [_norm_col(str(x)) for x in row.tolist()]
+        # Count only genuinely non-empty cells (NaN/None/blank are not "non-empty").
+        nonempty = sum(
+            1
+            for x, n in zip(row.tolist(), norm)
+            if pd.notna(x) and str(x).strip().lower() not in ("", "nan", "none", "nat")
+        )
         score = nonempty + (100 if any(m in norm for m in markers) else 0)
         if score > best_score:
             best_score, best = score, i
@@ -271,7 +277,7 @@ def _load_table(path):
     seen: dict[str, int] = {}
     cols = []
     for j, h in enumerate(header):
-        name = h if h and h.lower() not in ("nan", "none") else f"col{j}"
+        name = h if h and str(h).strip().lower() not in ("", "nan", "none", "nat") else f"col{j}"
         if name in seen:
             seen[name] += 1
             name = f"{name}_{seen[name]}"
@@ -344,13 +350,32 @@ def _normalize_cams_amc(mf_name: str) -> str:
 
 
 VAL_COLUMN_ALIASES = {
-    "scheme_code": {"schemecode", "scheme_code", "code", "productcode", "product_code"},
-    "scheme_name": {"scheme", "schemename", "scheme_name", "fund", "fund_name", "description"},
+    "scheme_code": {
+        "schemecode", "scheme_code", "code", "productcode", "product_code",
+        "isin", "ticker", "symbol", "scripcode", "securitycode", "instrumentcode",
+    },
+    "scheme_name": {
+        "scheme", "schemename", "scheme_name", "fund", "fund_name", "description",
+        "nameoftheinstrument", "instrumentname", "securityname", "stockname",
+    },
+    "isin": {"isin", "isincode", "isin_code", "schemeisin"},
     "folio": {"folio", "folionumber", "folio_number"},
-    "units": {"unitbalance", "unit_balance", "units", "unit", "balance"},
-    "nav_date": {"navdate", "nav_date", "date", "valuationdate", "valuation_date"},
-    "current_value": {"currentvaluers", "currentvalue", "current_value", "marketvalue", "value"},
-    "cost_value": {"costvaluers", "costvalue", "cost_value", "cost", "investedvalue"},
+    "units": {
+        "unitbalance", "unit_balance", "units", "unit", "balance",
+        "quantity", "qty", "holdingquantity", "unitqty",
+    },
+    "nav_date": {
+        "navdate", "nav_date", "date", "valuationdate", "valuation_date",
+        "asondate", "portfoliodate", "disclosuredate", "dateofportfolio",
+    },
+    "current_value": {
+        "currentvaluers", "currentvalue", "current_value", "marketvalue", "value",
+        "marketfairvalue", "fairvalue", "marketvalueinlakhs", "valueinlakhs",
+        "fairmarketvalue", "marketfairvaluerosinlakhs", "marketfairvaluersinlakhs",
+    },
+    "cost_value": {
+        "costvaluers", "costvalue", "cost_value", "cost", "investedvalue",
+    },
 }
 
 
@@ -1060,6 +1085,11 @@ def parse_current_valuation(path, include_zero_balance: bool = False) -> list[di
     if df is None or getattr(df, "empty", True):
         return []
     cols = _detect_val_columns(df)
+    # Fallback: when a portfolio-disclosure statement has no scheme_code column
+    # but carries ISINs, use ISIN as the scheme identifier. Downstream
+    # resolve_kfintech_amfi() maps ISIN -> AMFI code, so NAV lookup works.
+    if "scheme_code" not in cols and "isin" in cols:
+        cols["scheme_code"] = cols["isin"]
     if "scheme_code" not in cols or "units" not in cols:
         return []
     out: list[dict] = []
