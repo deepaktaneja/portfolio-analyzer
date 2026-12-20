@@ -287,12 +287,17 @@ def test_personal_benchmark_xirr_none_when_benchmark_missing():
     assert alpha is None
 
 
-def test_personal_benchmark_xirr_none_when_holding_too_short():
-    # Span < MIN_HOLDING_DAYS -> None
+def test_personal_benchmark_xirr_computed_even_for_short_holding():
+    # Benchmark XIRR is computed whenever there are txs + benchmark data,
+    # regardless of holding period (consistent with personal_since_inception_xirr).
     txs = [_tx("S1", "2026-06-01", "SIP", 10, 1000)]
     series = _series([("2026-06-01", 1000.0), ("2026-08-01", 1100.0)])
     as_of = dt.date(2026, 8, 1)
-    assert pp.personal_benchmark_xirr(txs, series, as_of) is None
+    result = pp.personal_benchmark_xirr(txs, series, as_of)
+    assert result is not None
+    # Benchmark went from 1000 -> 1100 in 2 months: ~+10% over 61 days
+    # Annualized: (1100/1000)^(365/61) - 1 ≈ 77%
+    assert 70.0 < result < 85.0
 
 
 def test_scheme_lot_unlock_profile_equity_vs_debt():
