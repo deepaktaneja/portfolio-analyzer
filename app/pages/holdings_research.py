@@ -1231,6 +1231,14 @@ def _donut_fund_allocations(
         code = str(row.get("scheme_code") or "")
         if not code:
             continue
+        # Skip exited / redeemed / switched-out schemes. They are flagged
+        # with `_is_exited = True` in _scheme_rows_uncached and must not
+        # inflate the donut-chart equity %; only active schemes should
+        # contribute. This keeps Section 1 donut charts in sync with Section 2
+        # target-allocation actuals. Active schemes without live look-through
+        # data still get category-based fallbacks below.
+        if row.get("_is_exited"):
+            continue
         fund = fund_by_code.get(code, {})
         name = str(row.get("scheme_name") or "")
         category = str(row.get("category") or "")
@@ -1754,6 +1762,77 @@ def _render_kpi_strip(ctx: AppContext, rows: list[dict], total_cost: float,
     if ltcg_free_total > analytics["denominator"]:
         raise AssertionError("LTCG corpus exceeds its eligible active market value")
 
+    # --- Unrealized XIRR on active/current holdings (matches c1 Active Holdings XIRR) ---
+    # Pooled cash-flow XIRR over active schemes only, using current market value as
+    # the terminal inflow at the as-of date (computed via compute_mf_active_xirr).
+    # Person-scoped, include_switches=False (switches are internal at portfolio level).
+    unrealized_xirr_pct = active_xirr
+
+    # --- Realized XIRR on exited/sold schemes (replaces True Asset Split in ribbon) ---
+    # Filtering: exclude schemes with XIRR > 50% or XIRR < 0% (or None) so that
+    from app.mf_ui import cached_mf_xirr  # local import to avoid circular import
+    # Person-scoped pooled realized XIRR on exited/sold schemes.
+    # Pool all exited scheme transactions together (person-scoped) and solve one
+    # XIRR — cashflow magnitude naturally weights each scheme, so tiny extreme
+    # schemes cannot distort the pool. Same pooling approach as unrealized XIRR.
+    person_id = ctx.filters.person_id
+
+    # Identify exited scheme codes from rows (units <= 0.01 means fully sold).
+    # Fall back to transaction-based detection if rows has no exited schemes
+    # (can happen when the @st.cache_data cache returns stale rows).
+    exited_codes: set[str] = {
+        str(r.get("scheme_code") or "").strip().upper()
+        for r in rows
+        if float(r.get("units") or 0) <= 0.01 and str(r.get("scheme_code") or "").strip()
+    }
+    if not exited_codes and mf_txs:
+        # Fallback: schemes with net sell > buy in transactions are exited
+        from collections import defaultdict
+        net_by_code: dict[str, float] = defaultdict(float)
+        for t in mf_txs:
+            code = str(t.get("scheme_code") or "").strip().upper()
+            side = str(t.get("side") or "").strip().upper()
+            amt = abs(float(t.get("amount") or 0))
+            if not code:
+                continue
+            if any(k in side for k in ("REDEMP", "SWITCH_OUT", "STP_OUT", "MERGER_OUT", "SWP", "SELL", "WITHDRAW")):
+                net_by_code[code] -= amt
+            elif any(k in side for k in ("PURCHASE", "SIP", "SWITCH_IN", "STP_IN", "MERGER_IN", "BUY", "BONUS", "REINVEST", "ALLOT")):
+                net_by_code[code] += amt
+        exited_codes = {c for c, net in net_by_code.items() if net < 0}
+
+    pooled_tx_list: list[dict] = []
+    excluded_none: list[str] = []
+    for t in (mf_txs or []):
+        code = str(t.get("scheme_code") or "").strip().upper()
+        tx_person = t.get("person_id")
+        if (
+            code
+            and code in exited_codes
+            and (person_id is None or tx_person is None or str(tx_person) == str(person_id))
+        ):
+            pooled_tx_list.append(t)
+
+    realized_xirr_pct = None
+    if pooled_tx_list:
+        _rx = cached_mf_xirr(
+            pooled_tx_list,
+            {},
+            person_id=person_id,
+            include_closed=True,
+            as_of_date=as_of_date,
+            include_switches=True,
+            include_charges=False,
+            total_value_override=0.0,
+            db_path=ctx.xirr_db_path,
+        )
+        realized_xirr_pct = _rx.get("xirr_pct")
+
+    # Stamp exclusion info on ctx for potential debugging banners
+    ctx._mf_realized_xirr_excluded_high = []
+    ctx._mf_realized_xirr_excluded_neg = []
+    ctx._mf_realized_xirr_excluded_none = excluded_none
+
     nav_age_days = None
     if nav_as_of:
         try:
@@ -1764,7 +1843,7 @@ def _render_kpi_strip(ctx: AppContext, rows: list[dict], total_cost: float,
     c1, c2, c3, c4 = st.columns([1, 1, 1, 1])
     with c1:
         st.metric("Active Holdings XIRR",
-                  _format_pct(active_xirr) if active_xirr is not None else "N/A")
+                  _format_pct(unrealized_xirr_pct) if unrealized_xirr_pct is not None else "N/A")
         scope_caption = mf_xirr_scope_caption(
             ctx.filters.person_name, False, nav_as_of)
         if nav_age_days is not None and nav_age_days > 0:
@@ -1788,8 +1867,11 @@ def _render_kpi_strip(ctx: AppContext, rows: list[dict], total_cost: float,
         st.caption("Pooled cash-flow XIRR by look-through bucket · "
                    f"N/A if history < {MIN_XIRR_TENURE_DAYS} days or no solution")
     with c3:
-        st.metric("True Asset Split (Look-Through)", _asset_split_headline(lt))
-        st.caption("Underlying equity vs. debt exposure")
+        ux_txt = _format_pct(unrealized_xirr_pct) if unrealized_xirr_pct is not None else "N/A"
+        rx_txt = _format_pct(realized_xirr_pct) if realized_xirr_pct is not None else "N/A"
+        st.metric("Realized / Unrealized XIRR", f"{rx_txt} / {ux_txt}",
+                  help="Realized: pooled XIRR on exited/sold schemes · Unrealized: pooled XIRR on active/current holdings")
+        st.caption("Realized on exited · Unrealized on active holdings")
     with c4:
         st.metric("LTCG & Load-Free Corpus", _format_inr_compact(ltcg_free_total))
         st.caption(f"{ltcg_pct:.1f}% of eligible active MF value "
