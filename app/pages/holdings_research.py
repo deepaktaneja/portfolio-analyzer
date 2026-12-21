@@ -2855,28 +2855,28 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 st.success("Existing plan mapped and set as active target for Tab 4 Rebalancing!")
                 st.rerun()
 
-    # Drift Table (showing both Overall % and Within-Equity % for clarity)
+    # Drift Table — Equity sleeve only (within-equity %, equity = 100%).
+    # Debt & Arbitrage is intentionally excluded so the table stays focused on
+    # the within-equity allocation the user tunes in Step B, avoiding confusion
+    # from mixing overall portfolio % (which includes debt) with within-equity %.
     drift_rows = []
-    for b in EXPOSURE_BUCKETS:
+    for b in eq_buckets:
         actual_amt = actual_exp_mv[b]
-        act_p = actual_exp_pct[b]
-        plan_p = existing_plan_pct.get(b, 0.0)
-        plan_amt = total_mf * plan_p / 100.0 if total_mf else 0.0
-        if b in eq_buckets:
-            within_str = f"{actual_within_eq[b]:.1f}% → {planned_within_eq[b]:.1f}%"
-        else:
-            within_str = "— (Debt Sleeve)"
+        act_within_p = actual_within_eq[b]
+        plan_within_p = planned_within_eq.get(b, 0.0)
+        plan_amt = total_mf * existing_plan_pct.get(b, 0.0) / 100.0 if total_mf else 0.0
         drift_rows.append({
-            "Exposure Bucket": b,
-            "Within-Equity (Act → Plan)": within_str,
+            "Equity Bucket": b,
+            "Actual Within-Eq %": round(act_within_p, 1),
+            "Plan Within-Eq %": round(plan_within_p, 1),
             "Actual ₹": round(actual_amt, 0),
-            "Actual Overall %": round(act_p, 1),
-            "Plan Overall %": round(plan_p, 1),
             "Plan Target ₹": round(plan_amt, 0),
-            "Drift %": round(plan_p - act_p, 1),
+            "Drift % (Within-Eq)": round(plan_within_p - act_within_p, 1),
             "Drift ₹": round(plan_amt - actual_amt, 0),
         })
-    st.markdown("###### Current Look-Through Actual (Matches Section 1 Pie) vs. Existing Plan Drift")
+    st.markdown(
+        "###### Current Look-Through Actual (Matches Section 1 Pie) vs. Existing Plan Drift — Equity Sleeve (Within-Equity = 100%)"
+    )
     ui.safe_dataframe(pd.DataFrame(drift_rows), empty_message="No exposure data.")
 
     if st.button(
