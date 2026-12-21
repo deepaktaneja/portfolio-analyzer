@@ -508,10 +508,15 @@ first, then four tabs:
     (Weighted Bucket % = SUM(scheme_weight × scheme bucket %),
     with scheme_weight = scheme invested (cost) or market value
     share; funds with 0% equity, e.g. arbitrage funds, are included):
-    Set 1 = Equity, Debt and Cash (only slices > 0%; International
-    is part of the Equity % and is not a top-level slice); Set 2 =
-    Large, Mid, Small, International normalized to sum to 100% of
-    the Equity portion (normalization convention).
+    Set 1 = Equity and Debt (only slices > 0%; equity is the non-debt
+    remainder, including cash/other; International is part of Equity and
+    is not a top-level slice); Set 2 = Large, Mid, Small, International,
+    normalized to sum to 100% of the Equity portion. Disclosed constituent
+    caps are used when available; otherwise the scheme mandate is the
+    fallback (Flexi Cap / Contra and unresolved domestic equity default to
+    Large Cap). Unknown ISINs are never treated as International solely
+    because of their prefix. The ICICI Prudential NASDAQ 100 fund is treated
+    as 100% International at cost and market value.
   - unified master holdings & XIRR table (horizontal segmented filter
     pills: All, Large Cap, Mid Cap, Small Cap, Hybrid, International,
     Debt, Arbitrage, Unmapped; show nil-holding funds toggle).

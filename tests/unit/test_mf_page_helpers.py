@@ -14,6 +14,7 @@ from app.pages.holdings_research import (
     _active_holding_rows,
     _asset_split_headline,
     _bucket_pie_figure,
+    _donut_fund_allocations,
     _drawdown_series,
     _filter_transactions_by_codes,
     _format_inr,
@@ -22,6 +23,8 @@ from app.pages.holdings_research import (
     _format_signed_inr,
     _indian_group,
     _is_active_holding,
+    _is_donut_debt_holding,
+    _load_donut_constituents,
     _lot_tax_category,
     _master_holdings_rows,
     _rule_based_target_allocation,
@@ -267,6 +270,236 @@ def test_set2_pie_series_skips_zero_values_and_none_total():
     assert set(s) == {"Large Cap", "Mid Cap"}
     assert s["Large Cap"] == 40.0
     assert s["Mid Cap"] == 60.0
+
+
+def test_donut_debt_classification_and_fund_definition_fallback():
+    assert _is_donut_debt_holding({
+        "isin": "IN0020240035",
+        "name": "7.34% GOI MAT 220464",
+        "weight_pct": 40.0,
+    })
+    assert _is_donut_debt_holding({
+        "isin": "INE115A07QY1",
+        "name": "LIC Housing Finance Ltd.",
+        "weight_pct": 20.0,
+    })
+    assert not _is_donut_debt_holding({
+        "isin": "INE040A01026",
+        "name": "HDFC Bank Ltd.",
+    })
+
+    rows = [
+        {
+            "scheme_code": "123456",
+            "scheme_name": "SBI Contra Fund",
+            "category": "Equity Scheme - Contra Fund",
+            "bucket": "Large Cap",
+        },
+        {
+            "scheme_code": "149219",
+            "scheme_name": "ICICI Prudential NASDAQ 100 Index Fund",
+            "category": "International",
+            "bucket": "International",
+        },
+        {
+            "scheme_code": "999999",
+            "scheme_name": "Mystery Fund",
+            "category": None,
+            "bucket": "Unmapped",
+        },
+        {
+            "scheme_code": "MID",
+            "scheme_name": "Mid Cap Fund",
+            "category": "Equity Scheme - Mid Cap Fund",
+            "bucket": "Mid Cap",
+        },
+        {
+            "scheme_code": "SMALL",
+            "scheme_name": "Small Cap Fund",
+            "category": "Equity Scheme - Small Cap Fund",
+            "bucket": "Small Cap",
+        },
+    ]
+    fund_recs = [
+        {
+            "scheme_code": "123456",
+            "equity_pct": 60.0,
+            "debt_pct": 40.0,
+            "source": "amfi_file",
+        },
+        {
+            "scheme_code": "149219",
+            "equity_pct": 40.0,
+            "debt_pct": 60.0,
+            "source": "category_estimate",
+        },
+    ]
+    constituents = {
+        "123456": [
+            {
+                "isin": "INE040A01026",
+                "name": "Known mid cap",
+                "market_cap_bucket": "Mid Cap",
+                "weight_pct": 30.0,
+            },
+            {
+                "isin": "IN9081A01010",
+                "name": "Domestic equity with legacy International label",
+                "market_cap_bucket": "International",
+                "weight_pct": 20.0,
+            },
+            {
+                "isin": "IN0020240035",
+                "name": "7.34% GOI MAT 220464",
+                "weight_pct": 40.0,
+            },
+        ],
+    }
+
+    allocations = _donut_fund_allocations(fund_recs, rows, constituents)
+    by_code = {fund["scheme_code"]: fund for fund in allocations}
+
+    contra = by_code["123456"]
+    assert contra["debt_pct"] == 40.0
+    assert contra["equity_pct"] == 60.0
+    assert contra["large_cap_pct"] == 30.0
+    assert contra["mid_cap_pct"] == 30.0
+    assert contra["international_pct"] == 0.0
+
+    nasdaq = by_code["149219"]
+    assert nasdaq["debt_pct"] == 0.0
+    assert nasdaq["equity_pct"] == 100.0
+    assert nasdaq["international_pct"] == 100.0
+
+    assert by_code["999999"]["large_cap_pct"] == 100.0
+    assert by_code["999999"]["international_pct"] == 0.0
+    assert by_code["MID"]["mid_cap_pct"] == 100.0
+    assert by_code["SMALL"]["small_cap_pct"] == 100.0
+    assert fund_recs[0]["equity_pct"] == 60.0
+
+
+def test_load_donut_constituents_reads_cache_without_changing_analytics(tmp_path, monkeypatch):
+    from src.mf import lookthrough as lt
+
+    cache_path = tmp_path / "lookthrough.sqlite3"
+    monkeypatch.setattr(lt, "DEFAULT_CACHE_DB", str(cache_path))
+    cache = lt.SchemeAllocationCache()
+    cache.save_scheme("S1", {
+        "scheme_code": "S1",
+        "as_of_date": "2026-12-20",
+        "allocation": {
+            "equity_pct": 100.0,
+            "debt_pct": 0.0,
+            "market_cap": {"Large Cap": 100.0},
+        },
+        "constituents": [{
+            "stock_isin": "INE040A01026",
+            "stock_name": "HDFC Bank Ltd.",
+            "weight_pct": 100.0,
+            "market_cap": "Large Cap",
+        }],
+        "source": lt.SOURCE_AMFI,
+    })
+    cache.close()
+    fund_recs = [{"scheme_code": "S1", "source": lt.SOURCE_AMFI}]
+
+    constituents = _load_donut_constituents(
+        fund_recs, [{"scheme_code": "S1", "scheme_name": "Test Fund"}]
+    )
+
+    assert constituents["S1"][0]["isin"] == "INE040A01026"
+    assert fund_recs == [{"scheme_code": "S1", "source": lt.SOURCE_AMFI}]
+
+
+def test_nasdaq_cost_and_market_value_are_fully_international():
+    rows = [
+        {
+            "scheme_code": "149219",
+            "scheme_name": "ICICI Prudential NASDAQ 100 Index Fund",
+            "category": "International",
+            "bucket": "International",
+            "cost": 80.0,
+            "market_value": 120.0,
+        },
+        {
+            "scheme_code": "DOMESTIC",
+            "scheme_name": "Domestic Fund",
+            "category": "Large Cap",
+            "bucket": "Large Cap",
+            "cost": 20.0,
+            "market_value": 80.0,
+        },
+    ]
+    funds = _donut_fund_allocations(
+        [{"scheme_code": "149219", "debt_pct": 0.0, "source": "category_estimate"}],
+        rows,
+    )
+    cost = _weighted_bucket_allocations(funds, rows, "cost")
+    market_value = _weighted_bucket_allocations(funds, rows, "market_value")
+
+    assert cost["International"] == 80.0
+    assert cost["Large Cap"] == 20.0
+    assert market_value["International"] == 60.0
+    assert market_value["Large Cap"] == 40.0
+
+
+def test_donut_equity_is_remainder_after_debt():
+    rows = [{
+        "scheme_code": "RESIDUAL",
+        "scheme_name": "Mystery Fund",
+        "category": None,
+        "bucket": "Unmapped",
+    }]
+    fund_recs = [{
+        "scheme_code": "RESIDUAL",
+        "equity_pct": 60.0,
+        "debt_pct": 30.0,
+        "cash_other_pct": 10.0,
+        "source": "amfi_file",
+    }]
+
+    [allocation] = _donut_fund_allocations(fund_recs, rows)
+
+    assert allocation["debt_pct"] == 30.0
+    assert allocation["equity_pct"] == 70.0
+    assert allocation["cash_other_pct"] == 0.0
+    assert allocation["large_cap_pct"] == 70.0
+
+
+def test_api_donut_debt_uses_debt_constituents():
+    rows = [{
+        "scheme_code": "API",
+        "scheme_name": "HDFC Flexi Cap Fund",
+        "category": "Equity Scheme - Flexi Cap Fund",
+        "bucket": "Large Cap",
+    }]
+    fund_recs = [{
+        "scheme_code": "API",
+        "equity_pct": 100.0,
+        "debt_pct": 0.0,
+        "source": "api_holdings",
+    }]
+    constituents = {
+        "API": [
+            {
+                "isin": "IN0020240035",
+                "name": "7.34% GOI MAT 220464",
+                "weight_pct": 40.0,
+            },
+            {
+                "isin": "INE040A01026",
+                "name": "HDFC Bank Ltd.",
+                "market_cap_bucket": "Mid Cap",
+                "weight_pct": 60.0,
+            },
+        ],
+    }
+
+    [allocation] = _donut_fund_allocations(fund_recs, rows, constituents)
+
+    assert allocation["debt_pct"] == 40.0
+    assert allocation["equity_pct"] == 60.0
+    assert allocation["mid_cap_pct"] == 60.0
 
 
 def test_weighted_bucket_allocations_cost_and_market_value():

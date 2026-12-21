@@ -1106,6 +1106,208 @@ def _set2_pie_series(alloc: dict | None) -> dict[str, float]:
     return out
 
 
+_DONUT_DEBT_HINTS = (
+    "debt", "bond", "gilt", "money market", "sdl", "overnight",
+    "fixed income", "credit risk", "ncd", "debenture", "commercial paper",
+    "certificate of deposit", "fixed deposit", "bank deposit", "treasury",
+    "t-bill", "government", "govt", "goi", "g-sec", "gsec", "sovereign",
+    "strips", "fixed maturity",
+)
+_DONUT_DEBT_ISIN_CODES = frozenset({"07", "08", "14", "15", "16"})
+
+
+def _is_donut_debt_holding(holding: dict) -> bool:
+    """Recognize disclosed debt without treating unknown ISINs as foreign."""
+    text = " ".join(
+        str(holding.get(key) or "")
+        for key in (
+            "sector", "stock_name", "name", "instrument_type", "asset_type",
+            "security_type", "asset_class", "classification_hint",
+        )
+    ).lower()
+    if any(hint in text for hint in _DONUT_DEBT_HINTS):
+        return True
+
+    isin = str(holding.get("stock_isin") or holding.get("isin") or "").strip().upper()
+    if isin.startswith("INE") and len(isin) == 12 and isin[7:9] in _DONUT_DEBT_ISIN_CODES:
+        return True
+    return (
+        isin.startswith("IN")
+        and not isin.startswith("INE")
+        and len(isin) == 12
+        and re.search(r"\b(?:mat|isd)\b", text) is not None
+    )
+
+
+def _donut_holding_weight(holding: dict) -> float:
+    try:
+        return max(0.0, float(holding.get("weight_pct") or 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _donut_scheme_fallback_bucket(
+    scheme_code: str, scheme_name: str, category: str, scheme_bucket: str
+) -> str:
+    """Use a scheme's stated mandate when a constituent cap is unavailable."""
+    if (
+        scheme_code == "149219"
+        or (
+            "icici" in scheme_name.lower()
+            and "nasdaq" in scheme_name.lower()
+            and "100" in scheme_name
+        )
+    ):
+        return "International"
+
+    text = f"{scheme_name} {category} {scheme_bucket}".lower()
+    if any(
+        marker in text
+        for marker in ("international", "overseas", "foreign", "nasdaq", "usbf")
+    ):
+        return "International"
+    if "small cap" in text:
+        return "Small Cap"
+    if "mid cap" in text and "large & mid" not in text and "large and mid" not in text:
+        return "Mid Cap"
+    if "large cap" in text or any(
+        marker in text for marker in ("flexi cap", "contra", "focused", "multi cap")
+    ):
+        return "Large Cap"
+    return "Large Cap"
+
+
+def _load_donut_constituents(
+    fund_recs: list[dict], rows: list[dict] | None = None
+) -> dict[str, list[dict]]:
+    """Read chart constituents without adding them to MF analytics inputs."""
+    from src.mf import lookthrough as lt_mod
+
+    row_by_code = {
+        str(row.get("scheme_code") or ""): row
+        for row in rows or []
+        if row.get("scheme_code")
+    }
+    cache = lt_mod.SchemeAllocationCache()
+    try:
+        constituents_by_code = {}
+        for fund in fund_recs:
+            code = str(fund.get("scheme_code") or "")
+            if not code or fund.get("source") == lt_mod.SOURCE_CATEGORY:
+                continue
+            constituents = cache.load_constituents(code)
+            if not constituents:
+                scheme_name = str(
+                    fund.get("scheme_name")
+                    or row_by_code.get(code, {}).get("scheme_name")
+                    or ""
+                )
+                canonical_code = lt_mod.resolve_amfi_scheme_code(code, scheme_name)
+                if canonical_code != code:
+                    constituents = cache.load_constituents(canonical_code)
+            constituents_by_code[code] = constituents
+        return constituents_by_code
+    finally:
+        cache.close()
+
+
+def _donut_fund_allocations(
+    fund_recs: list[dict] | None,
+    rows: list[dict] | None,
+    constituents_by_code: dict[str, list[dict]] | None = None,
+) -> list[dict]:
+    """Build chart-only records using debt-first and scheme-category fallbacks."""
+    from src.mf import lookthrough as lt_mod
+
+    fund_by_code = {
+        str(fund.get("scheme_code")): fund
+        for fund in fund_recs or []
+        if fund.get("scheme_code")
+    }
+    constituents_by_code = constituents_by_code or {}
+    donut_funds = []
+
+    for row in rows or []:
+        code = str(row.get("scheme_code") or "")
+        if not code:
+            continue
+        fund = fund_by_code.get(code, {})
+        name = str(row.get("scheme_name") or "")
+        category = str(row.get("category") or "")
+        scheme_bucket = str(row.get("bucket") or "")
+        fallback_bucket = _donut_scheme_fallback_bucket(
+            code, name, category, scheme_bucket
+        )
+        holdings = constituents_by_code.get(code) or []
+        is_pure_nasdaq = (
+            code == "149219"
+            or (
+                "icici" in name.lower()
+                and "nasdaq" in name.lower()
+                and "100" in name
+            )
+        )
+        scheme_is_debt = scheme_bucket.lower() in {"debt", "arbitrage"}
+
+        try:
+            debt_pct = float(fund.get("debt_pct") or 0.0)
+        except (TypeError, ValueError):
+            debt_pct = 0.0
+        if scheme_is_debt:
+            debt_pct = 100.0
+        elif fund.get("source") == lt_mod.SOURCE_API and holdings:
+            debt_pct = sum(
+                _donut_holding_weight(holding)
+                for holding in holdings
+                if _is_donut_debt_holding(holding)
+            )
+        if is_pure_nasdaq:
+            debt_pct = 0.0
+        debt_pct = min(100.0, max(0.0, debt_pct))
+        equity_pct = 100.0 - debt_pct
+
+        caps = {
+            "Large Cap": 0.0,
+            "Mid Cap": 0.0,
+            "Small Cap": 0.0,
+            "International": 0.0,
+        }
+        if is_pure_nasdaq:
+            caps["International"] = 100.0
+        elif fallback_bucket == "International":
+            caps["International"] = equity_pct
+        else:
+            for holding in holdings:
+                if _is_donut_debt_holding(holding):
+                    continue
+                weight = _donut_holding_weight(holding)
+                if weight <= 0:
+                    continue
+                bucket = lt_mod.holding_market_cap_bucket(holding)
+                if bucket not in {"Large Cap", "Mid Cap", "Small Cap"}:
+                    bucket = fallback_bucket
+                caps[bucket] += weight
+
+            cap_total = sum(caps.values())
+            if cap_total < equity_pct:
+                caps[fallback_bucket] += equity_pct - cap_total
+            elif cap_total > equity_pct and cap_total > 0:
+                scale = equity_pct / cap_total
+                caps = {bucket: value * scale for bucket, value in caps.items()}
+
+        donut_funds.append({
+            "scheme_code": code,
+            "equity_pct": equity_pct,
+            "debt_pct": debt_pct,
+            "cash_other_pct": 0.0,
+            "large_cap_pct": caps["Large Cap"],
+            "mid_cap_pct": caps["Mid Cap"],
+            "small_cap_pct": caps["Small Cap"],
+            "international_pct": caps["International"],
+        })
+    return donut_funds
+
+
 def _is_zero_balance_row(r) -> bool:
     """True when a scheme row has no active units (sold out / dust / negative).
 
@@ -1805,8 +2007,13 @@ def _render_allocation_charts(ctx: AppContext, lt: dict | None,
     st.markdown("##### Allocation Donut Charts (two sets)")
     if lt is not None:
         fund_recs = lt.get("funds") or []
-        weighted_cost = _weighted_bucket_allocations(fund_recs, rows, "cost")
-        weighted_mv = _weighted_bucket_allocations(fund_recs, rows, "market_value")
+        donut_funds = _donut_fund_allocations(
+            fund_recs, rows, _load_donut_constituents(fund_recs, rows)
+        )
+        weighted_cost = _weighted_bucket_allocations(donut_funds, rows, "cost")
+        weighted_mv = _weighted_bucket_allocations(
+            donut_funds, rows, "market_value"
+        )
     else:
         weighted_cost = {}
         weighted_mv = {}
@@ -1818,23 +2025,33 @@ def _render_allocation_charts(ctx: AppContext, lt: dict | None,
     with st.container():
         with s1c1:
             st.caption(
-                "Set 1 · Equity, Debt and Cash "
+                "Set 1 · Equity (all non-debt exposure) and Debt "
                 "(allocated by invested (cost) amount)"
             )
             if not set1_cost_series.empty:
                 st.plotly_chart(
-                    _bucket_pie_figure(dict(set1_cost_series)), width="stretch"
+                    _bucket_pie_figure(dict(set1_cost_series)),
+                    width="stretch",
+                    alt=(
+                        "Mutual fund portfolio split between non-debt exposure "
+                        "and debt by cost"
+                    ),
                 )
             else:
                 st.caption("No cost data.")
         with s1c2:
             st.caption(
-                "Set 1 · Equity, Debt and Cash "
+                "Set 1 · Equity (all non-debt exposure) and Debt "
                 "(allocated by market value)"
             )
             if not set1_mv_series.empty:
                 st.plotly_chart(
-                    _bucket_pie_figure(dict(set1_mv_series)), width="stretch"
+                    _bucket_pie_figure(dict(set1_mv_series)),
+                    width="stretch",
+                    alt=(
+                        "Mutual fund portfolio split between non-debt exposure "
+                        "and debt by market value"
+                    ),
                 )
             else:
                 st.caption("No market value data.")
@@ -1910,6 +2127,7 @@ def _render_allocation_charts(ctx: AppContext, lt: dict | None,
                 st.plotly_chart(
                     _bucket_pie_figure(dict(set2_cost_series), top_margin=40),
                     width="stretch",
+                    alt="Mutual fund equity allocation by market cap and international exposure at cost",
                 )
             else:
                 st.caption("No cost data.")
@@ -1922,9 +2140,14 @@ def _render_allocation_charts(ctx: AppContext, lt: dict | None,
                 st.plotly_chart(
                     _bucket_pie_figure(dict(set2_mv_series), top_margin=40),
                     width="stretch",
+                    alt="Mutual fund equity allocation by market cap and international exposure at market value",
                 )
             else:
                 st.caption("No market value data.")
+    st.caption(
+        "Unresolved domestic equity follows the fund mandate and defaults to "
+        "Large Cap; unknown holdings are not classified as International."
+    )
 
 
 def _render_section1_allocation(ctx: AppContext) -> None:
