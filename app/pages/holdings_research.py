@@ -2771,6 +2771,21 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
 
     base_eq_pct, base_within_eq = _overall_to_two_tier(base_overall)
     slug = re.sub(r"[^a-z0-9]+", "_", person_scope.lower()).strip("_") or "all"
+    eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
+
+    # --- Persist within-equity values in session state so they are captured
+    # even when the user clicks "Use Existing Plan" without first committing
+    # a number_input edit (Enter/Tab).  st.number_input only pushes its value
+    # to session state on commit; syncing here makes the drift table reflect
+    # live edits regardless of commit timing. ---
+    def _sync_within_eq(bucket: str) -> None:
+        key = f"mf_tier2_eq_{slug}_{bucket}"
+        st.session_state["mf_within_eq"][bucket] = float(st.session_state.get(key, 0.0))
+
+    if "mf_within_eq" not in st.session_state:
+        st.session_state["mf_within_eq"] = {
+            b: float(base_within_eq.get(b, 0.0)) for b in eq_buckets
+        }
 
     # Tier 1: Equity vs Debt & Arbitrage (Total = 100%)
     st.markdown("**Step A — Asset Class Split (Total = 100.0%)**")
@@ -2796,23 +2811,27 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
 
     # Tier 2: Within-Equity Cap & International Split (Equity Sleeve = 100%)
     st.markdown("**Step B — Within-Equity Allocation (Equity Sleeve = 100.0%)**")
-    eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
     cols_eq = st.columns(4)
     planned_within_eq: dict[str, float] = {}
     for idx, b in enumerate(eq_buckets):
+        key = f"mf_tier2_eq_{slug}_{b}"
         with cols_eq[idx]:
             planned_within_eq[b] = float(
                 st.number_input(
                     f"{b} (% of Equity)",
                     min_value=0.0,
                     max_value=100.0,
-                    value=float(base_within_eq.get(b, 0.0)),
+                    value=float(st.session_state["mf_within_eq"].get(b, base_within_eq.get(b, 0.0))),
                     step=1.0,
-                    key=f"mf_tier2_eq_{slug}_{b}",
+                    key=key,
+                    on_change=lambda bucket=b: _sync_within_eq(bucket),
                 )
             )
-            eff_pct = round(planned_eq_pct * planned_within_eq[b] / 100.0, 2)
-            st.caption(f"Overall portfolio: **{eff_pct:.2f}%** (Actual within-Eq: {actual_within_eq[b]:.1f}%)")
+        # Mirror widget value into session-state dict so the drift table and
+        # button handler always read a committed value.
+        st.session_state["mf_within_eq"][b] = planned_within_eq[b]
+        eff_pct = round(planned_eq_pct * planned_within_eq[b] / 100.0, 2)
+        st.caption(f"Overall portfolio: **{eff_pct:.2f}%** (Actual within-Eq: {actual_within_eq[b]:.1f}%)")
 
     within_eq_sum = round(sum(planned_within_eq.values()), 1)
     is_valid_plan = (within_eq_sum == 100.0)
