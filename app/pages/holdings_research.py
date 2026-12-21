@@ -2721,9 +2721,33 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
 
     person_scope = getattr(ctx.filters, "person_name", None) or "All people"
     lt = _compute_lookthrough(ctx)
-    actual_exp_mv, actual_exp_pct = _actual_lookthrough_exposure(rows, total_mf, lt)
-    actual_eq_pct, actual_within_eq = _overall_to_two_tier(actual_exp_pct)
-    actual_debt_pct = round(100.0 - actual_eq_pct, 1)
+    # --- Compute actual exposure using the SAME pipeline as Section 1's
+    # donut charts (_donut_fund_allocations → _weighted_bucket_allocations
+    # → _set2_pie_series) so "Actual Within-Eq %" in the drift table matches
+    # the donut Set 2 exactly.  The previous path (_actual_lookthrough_exposure
+    # → _overall_to_two_tier) used a different per-fund debt/cap computation
+    # and could diverge from the donut. ---
+    _eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
+    _fund_recs = (lt or {}).get("funds") or []
+    if _fund_recs:
+        _donut_constituents = _load_donut_constituents(_fund_recs, rows)
+        _donut_funds = _donut_fund_allocations(_fund_recs, rows, _donut_constituents)
+        _weighted_mv = _weighted_bucket_allocations(_donut_funds, rows, "market_value")
+        _set2 = _set2_pie_series(_weighted_mv)
+        actual_eq_pct = float(_weighted_mv.get("Equity", 0.0))
+        actual_debt_pct = round(100.0 - actual_eq_pct, 1)
+        actual_within_eq = {b: float(_set2.get(b, 0.0)) for b in _eq_buckets}
+        actual_exp_pct = {}
+        for b in EXPOSURE_BUCKETS:
+            if b in _eq_buckets:
+                actual_exp_pct[b] = round(actual_eq_pct * actual_within_eq[b] / 100.0, 2)
+            else:
+                actual_exp_pct[b] = actual_debt_pct
+        actual_exp_mv = {b: round(total_mf * actual_exp_pct[b] / 100.0, 2) for b in EXPOSURE_BUCKETS}
+    else:
+        actual_exp_mv, actual_exp_pct = _actual_lookthrough_exposure(rows, total_mf, lt)
+        actual_eq_pct, actual_within_eq = _overall_to_two_tier(actual_exp_pct)
+        actual_debt_pct = round(100.0 - actual_eq_pct, 1)
 
     cur_fund_bucket_mv = {b: 0.0 for b in BUCKETS}
     for r in rows:
