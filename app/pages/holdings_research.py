@@ -2853,6 +2853,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 )
                 st.session_state["mf_target_exposure_plan"] = dict(existing_plan_pct)
                 st.success("Existing plan mapped and set as active target for Tab 4 Rebalancing!")
+                st.rerun()
 
     # Drift Table (showing both Overall % and Within-Equity % for clarity)
     drift_rows = []
