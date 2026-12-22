@@ -478,8 +478,9 @@ def _scheme_rows_uncached(
     folder = _mf_folder(ctx)
     mf_txs = []
     folder_path = Path(folder)
-    if folder_path.is_dir() and any(d.is_dir() for d in folder_path.iterdir()):
-        # Viewing all people (folder = "data/mf") - load per-person with tagging
+    if str(folder) == "data/mf":
+        # Viewing all people - load transactions per-person and tag each with
+        # the person's name so STP/SIP entries can show who they belong to.
         for person_folder in sorted(folder_path.iterdir()):
             if person_folder.is_dir():
                 person_txs = _load_transactions_from_folder(str(person_folder))
@@ -2414,7 +2415,7 @@ def _render_active_stp_sip_section(
             display_amount = f"₹{amounts[0]:,.0f}–₹{amounts[-1]:,.0f}"
             avg_amount = sum(amounts) / len(amounts)
         else:
-            display_amount = amounts[0]
+            display_amount = f"₹{amounts[0]:,.0f}"
             avg_amount = amounts[0]
         freq, monthly = _frequency_and_monthly(
             dates[0], dates[-1], info["count"], avg_amount
