@@ -2379,9 +2379,12 @@ def _render_active_stp_sip_section(
             "Est. Monthly (₹)": monthly,
         })
 
-    stp_agg: dict[tuple[str, str], dict] = {}
+    stp_agg: dict[tuple[str, str, float], dict] = {}
     for e in stp_entries:
-        key = (e["source_code"], e["dest_code"])
+        # Group by source→dest AND rounded amount so that different tranche
+        # amounts (e.g. weekly ₹10K vs monthly ₹100K) show as separate rows.
+        amt_key = round(e["amount"], -2)
+        key = (e["source_code"], e["dest_code"], amt_key)
         if key not in stp_agg:
             stp_agg[key] = {
                 "source": e["source"],
