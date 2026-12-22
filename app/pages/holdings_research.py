@@ -2386,11 +2386,12 @@ def _render_active_stp_sip_section(
             "Est. Monthly (₹)": monthly,
         })
 
-    stp_agg: dict[tuple[str, str], dict] = {}
+    stp_agg: dict[tuple[str, str, str], dict] = {}
     for e in stp_entries:
-        # Group by source→dest only (not amount), so flexi STPs with varying
-        # monthly amounts appear as a single row.
-        key = (e["source_code"], e["dest_code"])
+        # Group by source→dest AND person, so flexi STPs with varying
+        # monthly amounts appear as a single row, and different persons'
+        # STPs never get mixed together.
+        key = (e["source_code"], e["dest_code"], e.get("person_name", ""))
         if key not in stp_agg:
             stp_agg[key] = {
                 "source": e["source"],
