@@ -171,7 +171,7 @@ def _override_table(conn) -> None:
     )
 
 
-def load_bucket_overrides() -> dict[str, str]:
+def _load_bucket_overrides_uncached() -> dict[str, str]:
     """Return {scheme_code: bucket} manual overrides from the MF analytics DB."""
     try:
         engine = get_mf_analytics_engine()
@@ -183,6 +183,19 @@ def load_bucket_overrides() -> dict[str, str]:
         return {str(r[0]).strip().upper(): str(r[1]) for r in rows}
     except Exception:  # noqa: BLE001 — DB may be absent/uninitialised offline
         return {}
+
+
+@st.cache_data(max_entries=8)
+def load_bucket_overrides(
+    nav_cache_mtime: int | None = None,
+) -> dict[str, str]:
+    """Return {scheme_code: bucket} manual overrides from the MF analytics DB.
+
+    Cached persistently — invalidated when the MF analytics DB mtime changes.
+    ``nav_cache_mtime`` is passed as a cache-input key so any DB/table change
+    forces a refresh.
+    """
+    return _load_bucket_overrides_uncached()
 
 
 def save_bucket_override(scheme_code: str, bucket: str, source: str = "manual") -> None:
@@ -225,7 +238,7 @@ def _allocation_plan_table(conn) -> None:
     )
 
 
-def load_allocation_plan(person_scope: str) -> dict | None:
+def _load_allocation_plan_uncached(person_scope: str) -> dict | None:
     """Return saved allocation plan metadata/weights for ``person_scope``, or None."""
     try:
         engine = get_mf_analytics_engine()
@@ -243,6 +256,20 @@ def load_allocation_plan(person_scope: str) -> dict | None:
         return {"weights_json": row[0], "updated_at": row[1]}
     except Exception:  # noqa: BLE001
         return None
+
+
+@st.cache_data(max_entries=8)
+def load_allocation_plan(
+    person_scope: str,
+    nav_cache_mtime: int | None = None,
+) -> dict | None:
+    """Return saved allocation plan metadata/weights for ``person_scope``, or None.
+
+    Cached persistently — invalidated when the MF analytics DB mtime changes.
+    ``nav_cache_mtime`` is passed as a cache-input key so any DB/table change
+    forces a refresh.
+    """
+    return _load_allocation_plan_uncached(person_scope)
 
 
 def save_allocation_plan(
@@ -297,7 +324,7 @@ def delete_bucket_override(scheme_code: str) -> None:
         pass
 
 
-def load_fund_house_map() -> dict[str, str]:
+def _load_fund_house_map_uncached() -> dict[str, str]:
     """Return {scheme_code: fund_house} from the MF analytics DB."""
     try:
         engine = get_mf_analytics_engine()
@@ -308,6 +335,17 @@ def load_fund_house_map() -> dict[str, str]:
         return {str(r[0]).strip().upper(): str(r[1]).strip() for r in rows if r[1]}
     except Exception:  # noqa: BLE001
         return {}
+
+
+@st.cache_data(max_entries=8)
+def load_fund_house_map(
+    nav_cache_mtime: int | None = None,
+) -> dict[str, str]:
+    """Return {scheme_code: fund_house} from the MF analytics DB.
+
+    Cached persistently — invalidated when the MF analytics DB mtime changes.
+    """
+    return _load_fund_house_map_uncached()
 
 
 def classify_bucket(
@@ -421,6 +459,7 @@ def _scheme_rows_uncached(
     include_switches: bool,
     include_charges: bool,
     as_of_date: date,
+    nav_cache_mtime: int | None = None,
 ) -> tuple[list[dict], dict, dict, float, float, list]:
     """Person-scoped scheme rows enriched with bucket + FIFO cost basis.
 
@@ -437,8 +476,22 @@ def _scheme_rows_uncached(
         return [], {}, {}, 0.0, 0.0, []
 
     folder = _mf_folder(ctx)
-    if "transactions" in mf:
+    if "transactions" in mf and str(folder) != "data/mf":
         mf_txs = list(mf.get("transactions") or [])
+    elif str(folder) == "data/mf":
+        # Viewing all people - load transactions per-person and tag each with
+        # the person's name so STP/SIP entries can show who they belong to.
+        mf_txs = []
+        for person_folder in sorted(Path("data/mf").iterdir()):
+            if person_folder.is_dir():
+                person_txs = _load_transactions_from_folder(str(person_folder))
+                person_name = person_folder.name
+                for t in person_txs:
+                    t["person_name"] = person_name
+                mf_txs.extend(person_txs)
+        mf_txs = resolve_kfintech_amfi(
+            mf_txs, resolve_fn=MFDataService(provider="mfapi").resolve_amfi_code
+        )
     else:
         mf_txs = _load_transactions_from_folder(folder)
         mf_txs = resolve_kfintech_amfi(
@@ -455,8 +508,8 @@ def _scheme_rows_uncached(
     nav_data = {code: Decimal(str(v)) for code, v in nav_by_scheme.items() if v}
     gains_by_code = calculate_realized_unrealized_gains(mf_txs, nav_data) or {}
 
-    overrides = load_bucket_overrides()
-    fund_houses = load_fund_house_map()
+    overrides = load_bucket_overrides(nav_cache_mtime=nav_cache_mtime)
+    fund_houses = load_fund_house_map(nav_cache_mtime=nav_cache_mtime)
     rows: list[dict] = []
     clamped_folios: list[str] = []
     for r in mf.get("scheme_rows", []):
@@ -937,6 +990,7 @@ def _cached_scheme_rows(
         include_switches=include_switches,
         include_charges=include_charges,
         as_of_date=date.fromisoformat(as_of_date),
+        nav_cache_mtime=nav_cache_mtime,
     )
 
 
@@ -1177,6 +1231,7 @@ def _donut_scheme_fallback_bucket(
     return "Large Cap"
 
 
+@st.cache_data(max_entries=16)
 def _load_donut_constituents(
     fund_recs: list[dict], rows: list[dict] | None = None
 ) -> dict[str, list[dict]]:
@@ -1211,6 +1266,7 @@ def _load_donut_constituents(
         cache.close()
 
 
+@st.cache_data(max_entries=16)
 def _donut_fund_allocations(
     fund_recs: list[dict] | None,
     rows: list[dict] | None,
@@ -1475,7 +1531,7 @@ def _asset_split_headline(lt: dict | None) -> str:
     return f"{eq:.1f}% Eq / {de:.1f}% Debt"
 
 
-def _compute_lookthrough(ctx: AppContext) -> dict | None:
+def _compute_lookthrough_uncached(ctx: AppContext) -> dict | None:
     """Compute the look-through allocation without rendering.
 
     Uses the look-through engine (src.mf.lookthrough) with the disclosed
@@ -1572,6 +1628,61 @@ def _compute_lookthrough(ctx: AppContext) -> dict | None:
         "est_codes": est_codes,
         "codes": codes,
     }
+
+
+@st.cache_data(max_entries=8)
+def _cached_compute_lookthrough(
+    _ctx: AppContext,
+    person_id: int | None,
+    folder: str,
+    as_of_date: str,
+    db_mtime: int | None,
+    nav_cache_mtime: int | None,
+    source_stamp: tuple,
+) -> dict | None:
+    """Cached wrapper around ``_compute_lookthrough_uncached``.
+
+    Cache inputs keyed on MF statement files, analytics DB mtime, nav cache
+    mtime, and the as-of date so the expensive look-through computation is
+    only re-run when underlying data changes.
+    """
+    return _compute_lookthrough_uncached(_ctx)
+
+
+def _compute_lookthrough(ctx: AppContext) -> dict | None:
+    """Compute the look-through allocation (cached).
+
+    Thin wrapper that computes cache-input keys and delegates to
+    ``_cached_compute_lookthrough`` so the expensive look-through computation
+    is not repeated on every page load.  Non-``AppContext`` callers (e.g.
+    unit tests with a simple namespace) bypass the cache and call the
+    uncached implementation directly.
+    """
+    from app.mf_ui import _mf_cache_inputs
+
+    if not isinstance(ctx, AppContext):
+        return _compute_lookthrough_uncached(ctx)
+
+    mf = get_mf_context(ctx)
+    if not isinstance(mf, dict) or not mf.get("has_mf_data"):
+        return None
+
+    folder = _mf_folder(ctx)
+    target_date = getattr(ctx.filters, "end_date", None) or date.today()
+    if not isinstance(target_date, date):
+        target_date = date.fromisoformat(str(target_date)[:10])
+    db_mtime, nav_cache_mtime, source_stamp = _mf_cache_inputs(
+        folder, getattr(ctx, "xirr_db_path", None)
+    )
+    return _cached_compute_lookthrough(
+        ctx,
+        getattr(ctx.filters, "person_id", None),
+        folder,
+        target_date.isoformat(),
+        db_mtime,
+        nav_cache_mtime,
+        source_stamp,
+    )
 
 
 def _render_bucket_overrides_ui() -> None:
@@ -2046,6 +2157,275 @@ def _master_holdings_rows(rows: list[dict] | None, total_cost: float,
     return out
 
 
+def _active_stp_sip_entries(
+    mf_txs: list[dict] | None,
+    bucket_by_code: dict[str, str],
+    lookback_days: int = 180,
+) -> tuple[list[dict], list[dict]]:
+    """Infer active SIPs and STPs into equity & hybrid funds from transaction history.
+
+    Only schemes whose bucket is equity (Large/Mid/Small/International) or
+    Hybrid are included — Arbitrage and Debt buckets are ignored.  There is
+    no explicit STP/SIP registry, so "active" is inferred from recent
+    systematic transactions:
+
+    - **SIP**: schemes with >= 2 SIP transactions, most recent within
+      ``lookback_days``.
+    - **STP**: source→destination scheme pairs where an outflow (REDEMPTION /
+      SWITCH_OUT / STP_OUT) from a non-equity source (Debt / Arbitrage) matches
+      an inflow (PURCHASE / SWITCH_IN / STP_IN) to an equity/hybrid destination
+      by amount and date.  Most recent within ``lookback_days``.
+
+    Returns ``(sip_entries, stp_entries)`` where each entry is a dict with
+    keys: ``type``, ``scheme`` (or ``source``/``dest`` for STP), ``amount``,
+    ``count``, ``first_date``, ``last_date``, ``next_est``.
+    """
+    from datetime import date as _date, timedelta as _td
+
+    EQUITY_HYBRID = {"Large Cap", "Mid Cap", "Small Cap", "International", "Hybrid"}
+
+    # Outflow sides (money leaving a scheme) usable as STP sources.
+    stp_out_sides = {"REDEMPTION", "SWITCH_OUT", "STP_OUT"}
+    # Inflow sides (money entering a scheme) usable as STP destinations or SIPs.
+    stp_in_sides = {"PURCHASE", "SWITCH_IN", "STP_IN"}
+    sip_sides = {"SIP"}
+    systematic_sides = stp_out_sides | stp_in_sides | sip_sides
+    txs = [t for t in (mf_txs or []) if t.get("side") in systematic_sides]
+    if not txs:
+        return [], []
+
+    cutoff = _date.today() - _td(days=lookback_days)
+
+    def _tx_date(t) -> _date | None:
+        d = t.get("trade_date")
+        if isinstance(d, _date):
+            return d
+        if isinstance(d, str):
+            try:
+                return _date.fromisoformat(d[:10])
+            except ValueError:
+                return None
+        return None
+
+    def _amt(t) -> float:
+        """Absolute transaction amount (SWITCH_OUT can be negative)."""
+        try:
+            return abs(float(t.get("amount") or 0))
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _is_equity_hybrid(code: str) -> bool:
+        return bucket_by_code.get(code, "") in EQUITY_HYBRID
+
+    def _is_non_equity(code: str) -> bool:
+        b = bucket_by_code.get(code, "")
+        return b not in EQUITY_HYBRID and b != ""
+
+    # ---- SIPs: group SIP transactions by scheme ----
+    by_scheme: dict[str, list[dict]] = {}
+    for t in txs:
+        if t.get("side") not in sip_sides:
+            continue
+        code = str(t.get("scheme_code") or "").strip().upper()
+        if not code or not _is_equity_hybrid(code):
+            continue
+        by_scheme.setdefault(code, []).append(t)
+
+    sip_entries: list[dict] = []
+    for code, entries in by_scheme.items():
+        # Only consider recent transactions for "active" determination
+        recent = [e for e in entries if _tx_date(e) and _tx_date(e) >= cutoff]
+        if len(entries) < 2 or not recent:
+            continue
+        # Installment = median of recent amounts (not all-time amounts)
+        recent_amounts = [_amt(e) for e in recent]
+        sorted_amt = sorted(recent_amounts)
+        installment = sorted_amt[len(sorted_amt) // 2]
+        dates = [_tx_date(e) for e in recent if _tx_date(e)]
+        last_date = max(dates) if dates else None
+        first_date = min(dates) if dates else None
+        sip_entries.append({
+            "type": "SIP",
+            "scheme_code": code,
+            "scheme": str(entries[0].get("scheme_name") or code),
+            "person_name": str(entries[0].get("person_name", "")),
+            "amount": round(installment, 2),
+            "count": len(recent),
+            "first_date": first_date.isoformat() if first_date else "",
+            "last_date": last_date.isoformat() if last_date else "",
+            "next_est": "",
+        })
+
+    # ---- STPs: match outflows (REDEMPTION/SWITCH_OUT/STP_OUT) from a
+    # non-equity source to inflows (PURCHASE/SWITCH_IN/STP_IN) into an
+    # equity/hybrid destination by amount (±2%) and date (±3 days). ----
+    stp_outs: list[dict] = []
+    stp_ins: list[dict] = []
+    for t in txs:
+        d = _tx_date(t)
+        if d and d < cutoff:
+            continue
+        side = t.get("side")
+        code = str(t.get("scheme_code") or "").strip().upper()
+        if side in stp_out_sides and code and _is_non_equity(code):
+            stp_outs.append(t)
+        elif side in stp_in_sides and code and _is_equity_hybrid(code):
+            stp_ins.append(t)
+
+    stp_entries: list[dict] = []
+    used_in: set[int] = set()
+    for out in stp_outs:
+        out_amt = _amt(out)
+        out_code = str(out.get("scheme_code") or "").strip().upper()
+        out_date = _tx_date(out)
+        if not out_code or not out_date or out_amt <= 0:
+            continue
+        best_idx = None
+        best_score = None
+        for idx, inc in enumerate(stp_ins):
+            if idx in used_in:
+                continue
+            inc_code = str(inc.get("scheme_code") or "").strip().upper()
+            # Destination must be equity/hybrid
+            if not inc_code or not _is_equity_hybrid(inc_code):
+                continue
+            inc_amt = _amt(inc)
+            inc_date = _tx_date(inc)
+            if not inc_date or inc_amt <= 0:
+                continue
+            amt_diff = abs(out_amt - inc_amt)
+            if amt_diff > max(1.0, out_amt * 0.02):
+                continue
+            date_diff = abs((out_date - inc_date).days)
+            if date_diff > 3:
+                continue
+            score = amt_diff + date_diff
+            if best_score is None or score < best_score:
+                best_score = score
+                best_idx = idx
+        if best_idx is not None:
+            used_in.add(best_idx)
+            inc = stp_ins[best_idx]
+            inc_date = _tx_date(inc)
+            last_date = max(out_date, inc_date) if inc_date else out_date
+            stp_entries.append({
+                "type": "STP",
+                "source_code": out_code,
+                "source": str(out.get("scheme_name") or out_code),
+                "dest_code": inc_code,
+                "dest": str(inc.get("scheme_name") or inc.get("scheme_code") or ""),
+                "person_name": str(out.get("person_name", "")),
+                "amount": round(out_amt, 2),
+                "count": 1,
+                "first_date": out_date.isoformat(),
+                "last_date": last_date.isoformat() if last_date else "",
+                "next_est": "",
+            })
+
+    return sip_entries, stp_entries
+
+
+def _render_active_stp_sip_section(
+    ctx: AppContext, mf_txs: list[dict] | None,
+    bucket_by_code: dict[str, str],
+) -> None:
+    """Section D: Active STPs & SIPs inferred from transaction history."""
+    sip_entries, stp_entries = _active_stp_sip_entries(mf_txs, bucket_by_code)
+
+    def _frequency_and_monthly(
+        first_date: str, last_date: str, count: int, tranche: float
+    ) -> tuple[str, float]:
+        """Infer frequency from date gaps and estimate monthly amount.
+
+        Assumes 4 weeks per month for weekly/fortnightly cadence.
+        """
+        try:
+            f = datetime.fromisoformat(first_date[:10])
+            l = datetime.fromisoformat(last_date[:10])
+        except (TypeError, ValueError):
+            return "—", round(tranche, 2)
+        if count <= 1 or l <= f:
+            return "—", round(tranche, 2)
+        avg_gap_days = (l - f).days / (count - 1)
+        if avg_gap_days <= 10:
+            return "Weekly", round(tranche * 4, 2)
+        if avg_gap_days <= 20:
+            return "Fortnightly", round(tranche * 2, 2)
+        if avg_gap_days <= 45:
+            return "Monthly", round(tranche, 2)
+        if avg_gap_days <= 100:
+            return "Quarterly", round(tranche / 3, 2)
+        return "Ad-hoc", round(tranche * 30 / max(avg_gap_days, 1), 2)
+
+    st.markdown("##### Active STPs & SIPs")
+    if not sip_entries and not stp_entries:
+        st.info("No active SIPs or STPs detected in the last 180 days of transaction history.")
+        return
+
+    # Build rows and accumulate frequency-weighted monthly totals first.
+    sip_rows = []
+    total_sip_monthly = 0.0
+    for e in sorted(sip_entries, key=lambda x: x["scheme"]):
+        freq, monthly = _frequency_and_monthly(
+            e["first_date"], e["last_date"], e["count"], e["amount"]
+        )
+        total_sip_monthly += monthly
+        sip_rows.append({
+            "Person": e.get("person_name", ""),
+            "Scheme": e["scheme"],
+            "Code": e["scheme_code"],
+            "Installment (₹)": e["amount"],
+            "Frequency": freq,
+            "Est. Monthly (₹)": monthly,
+        })
+
+    stp_agg: dict[tuple[str, str], dict] = {}
+    for e in stp_entries:
+        key = (e["source_code"], e["dest_code"])
+        if key not in stp_agg:
+            stp_agg[key] = {
+                "source": e["source"],
+                "dest": e["dest"],
+                "person_name": e.get("person_name", ""),
+                "amount": e["amount"],
+                "dates": [],
+                "count": 0,
+            }
+        stp_agg[key]["dates"].append(e["first_date"])
+        stp_agg[key]["count"] += 1
+    stp_rows = []
+    total_stp_monthly = 0.0
+    for info in sorted(stp_agg.values(), key=lambda x: x["source"]):
+        dates = sorted(info["dates"])
+        freq, monthly = _frequency_and_monthly(
+            dates[0], dates[-1], info["count"], info["amount"]
+        )
+        total_stp_monthly += monthly
+        stp_rows.append({
+            "Person": info.get("person_name", ""),
+            "From (Source)": info["source"],
+            "To (Destination)": info["dest"],
+            "Tranche (₹)": info["amount"],
+            "Frequency": freq,
+            "Est. Monthly (₹)": monthly,
+        })
+
+    total_sys = round(total_sip_monthly + total_stp_monthly, 2)
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Active SIPs", len(sip_entries))
+    c2.metric("Active STPs", len(stp_rows))
+    c3.metric("Est. Monthly Systematic Outflow", _format_inr(total_sys))
+
+    if sip_rows:
+        st.markdown("###### Systematic Investment Plans (SIP)")
+        ui.safe_dataframe(pd.DataFrame(sip_rows), empty_message="No SIPs.")
+
+    if stp_rows:
+        st.markdown("###### Systematic Transfer Plans (STP)")
+        ui.safe_dataframe(pd.DataFrame(stp_rows), empty_message="No STPs.")
+
+
 def _render_master_holdings_table(ctx: AppContext, rows: list[dict] | None,
                                   total_cost: float, total_mv: float,
                                   lt: dict | None,
@@ -2274,6 +2654,12 @@ def _render_section1_allocation(ctx: AppContext) -> None:
         # Section A: net-new active-portfolio KPIs.
         _render_kpi_strip(ctx, rows, total_cost, total_mv, lt, xirr_pct,
                           mf_txs=mf_txs, as_of_date=_as_of)
+        # Section D: active STPs & SIPs inferred from transaction history.
+        bucket_by_code = {
+            str(r.get("scheme_code") or "").strip().upper(): str(r.get("bucket") or "")
+            for r in rows if r.get("scheme_code")
+        }
+        _render_active_stp_sip_section(ctx, mf_txs, bucket_by_code)
         # Section B: the two allocation donut sets (driven by look-through).
         if lt is not None:
             _render_allocation_charts(ctx, lt, rows)
@@ -2801,6 +3187,16 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         st.info("Add MF data to set a target allocation.")
         return
 
+    from app.mf_ui import _mf_cache_inputs
+
+    _folder = _mf_folder(ctx)
+    _target_date = getattr(ctx.filters, "end_date", None) or date.today()
+    if not isinstance(_target_date, date):
+        _target_date = date.fromisoformat(str(_target_date)[:10])
+    _db_mtime, _nav_cache_mtime, _source_stamp = _mf_cache_inputs(
+        _folder, getattr(ctx, "xirr_db_path", None)
+    )
+
     person_scope = getattr(ctx.filters, "person_name", None) or "All people"
     lt = _compute_lookthrough(ctx)
     # --- Compute actual exposure using the SAME pipeline as Section 1's
@@ -2849,10 +3245,14 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             return _migrate_to_exposure_buckets(raw_plan), ts
         return None, ts
 
-    saved_weights, saved_updated_at = _parse_saved(load_allocation_plan(person_scope))
+    saved_weights, saved_updated_at = _parse_saved(
+        load_allocation_plan(person_scope, nav_cache_mtime=_nav_cache_mtime)
+    )
     family_weights: dict[str, float] | None = None
     if person_scope != "All people":
-        family_weights, _ = _parse_saved(load_allocation_plan("All people"))
+        family_weights, _ = _parse_saved(
+            load_allocation_plan("All people", nav_cache_mtime=_nav_cache_mtime)
+        )
 
     # ===================================================================
     # STAGE 1: Two-Tier Existing Allocation Plan
