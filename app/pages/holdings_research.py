@@ -476,27 +476,26 @@ def _scheme_rows_uncached(
         return [], {}, {}, 0.0, 0.0, []
 
     folder = _mf_folder(ctx)
-    if "transactions" in mf and str(folder) != "data/mf":
-        mf_txs = list(mf.get("transactions") or [])
-    elif str(folder) == "data/mf":
-        # Viewing all people - load transactions per-person and tag each with
-        # the person's name so STP/SIP entries can show who they belong to.
-        mf_txs = []
-        for person_folder in sorted(Path("data/mf").iterdir()):
+    mf_txs = []
+    folder_path = Path(folder)
+    if folder_path.is_dir() and any(d.is_dir() for d in folder_path.iterdir()):
+        # Viewing all people (folder = "data/mf") - load per-person with tagging
+        for person_folder in sorted(folder_path.iterdir()):
             if person_folder.is_dir():
                 person_txs = _load_transactions_from_folder(str(person_folder))
                 person_name = person_folder.name
                 for t in person_txs:
                     t["person_name"] = person_name
                 mf_txs.extend(person_txs)
-        mf_txs = resolve_kfintech_amfi(
-            mf_txs, resolve_fn=MFDataService(provider="mfapi").resolve_amfi_code
-        )
     else:
+        # Viewing specific person - load from their folder directly
         mf_txs = _load_transactions_from_folder(folder)
-        mf_txs = resolve_kfintech_amfi(
-            mf_txs, resolve_fn=MFDataService(provider="mfapi").resolve_amfi_code
-        )
+        person_name = folder_path.name
+        for t in mf_txs:
+            t["person_name"] = person_name
+    mf_txs = resolve_kfintech_amfi(
+        mf_txs, resolve_fn=MFDataService(provider="mfapi").resolve_amfi_code
+    )
 
     nav_by_scheme: dict[str, float] = {}
     for r in mf.get("scheme_rows", []):
