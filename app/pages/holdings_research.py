@@ -2297,7 +2297,7 @@ def _active_stp_sip_entries(
             if amt_diff > max(1.0, out_amt * 0.02):
                 continue
             date_diff = abs((out_date - inc_date).days)
-            if date_diff > 3:
+            if date_diff > 7:
                 continue
             score = amt_diff + date_diff
             if best_score is None or score < best_score:
