@@ -2396,38 +2396,51 @@ def _render_active_stp_sip_section(
                 "source": e["source"],
                 "dest": e["dest"],
                 "person_name": e.get("person_name", ""),
-                "amount": e["amount"],
                 "dates": [],
                 "count": 0,
                 "amounts": set(),
+                "amount_dates": {},
             }
         stp_agg[key]["dates"].append(e["first_date"])
         stp_agg[key]["count"] += 1
-        stp_agg[key]["amounts"].add(round(e["amount"], -2))
+        amt = round(e["amount"], -2)
+        stp_agg[key]["amounts"].add(amt)
+        stp_agg[key]["amount_dates"].setdefault(amt, []).append(e["first_date"])
     stp_rows = []
     total_stp_monthly = 0.0
     for info in sorted(stp_agg.values(), key=lambda x: x["source"]):
         dates = sorted(info["dates"])
+        amounts = sorted(info["amounts"])
         # For flexi STPs (varying amounts), show min–max range.
         # For fixed STPs (same amount), show that amount.
-        amounts = sorted(info["amounts"])
         if len(amounts) > 1:
             display_amount = f"₹{amounts[0]:,.0f}–₹{amounts[-1]:,.0f}"
-            avg_amount = sum(amounts) / len(amounts)
         else:
             display_amount = f"₹{amounts[0]:,.0f}"
-            avg_amount = amounts[0]
-        freq, monthly = _frequency_and_monthly(
-            dates[0], dates[-1], info["count"], avg_amount
-        )
-        total_stp_monthly += monthly
+        # Calculate monthly total per distinct amount, then sum them up.
+        # E.g. weekly ₹10K → ₹40K/month, monthly ₹100K → ₹100K/month.
+        monthly_total = 0.0
+        all_freqs = set()
+        for amt in amounts:
+            amt_dates = sorted(info["amount_dates"][amt])
+            _, amt_monthly = _frequency_and_monthly(
+                amt_dates[0], amt_dates[-1], len(amt_dates), amt
+            )
+            monthly_total += amt_monthly
+            # Determine frequency from the largest amount's transaction count
+            if amt == max(amounts):
+                freq, _ = _frequency_and_monthly(
+                    amt_dates[0], amt_dates[-1], len(amt_dates), amt
+                )
+                all_freqs.add(freq)
+        total_stp_monthly += monthly_total
         stp_rows.append({
             "Person": info.get("person_name", ""),
             "From (Source)": info["source"],
             "To (Destination)": info["dest"],
             "Tranche (₹)": display_amount,
-            "Frequency": freq,
-            "Est. Monthly (₹)": monthly,
+            "Frequency": ", ".join(sorted(all_freqs)) if all_freqs else "—",
+            "Est. Monthly (₹)": round(monthly_total),
         })
 
     total_sys = round(total_sip_monthly + total_stp_monthly, 2)
