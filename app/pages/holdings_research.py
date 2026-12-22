@@ -2299,6 +2299,13 @@ def _active_stp_sip_entries(
             date_diff = abs((out_date - inc_date).days)
             if date_diff > 7:
                 continue
+            # Match only within the same person to avoid cross-person false
+            # matches when viewing "All People" (e.g. Reema's HDFC Arbitrage
+            # ₹10K outflow matching Deepak's NASDAQ ₹10K inflow).
+            out_person = str(out.get("person_name", "")).strip()
+            inc_person = str(inc.get("person_name", "")).strip()
+            if out_person and inc_person and out_person != inc_person:
+                continue
             score = amt_diff + date_diff
             if best_score is None or score < best_score:
                 best_score = score
@@ -2379,12 +2386,11 @@ def _render_active_stp_sip_section(
             "Est. Monthly (₹)": monthly,
         })
 
-    stp_agg: dict[tuple[str, str, float], dict] = {}
+    stp_agg: dict[tuple[str, str], dict] = {}
     for e in stp_entries:
-        # Group by source→dest AND rounded amount so that different tranche
-        # amounts (e.g. weekly ₹10K vs monthly ₹100K) show as separate rows.
-        amt_key = round(e["amount"], -2)
-        key = (e["source_code"], e["dest_code"], amt_key)
+        # Group by source→dest only (not amount), so flexi STPs with varying
+        # monthly amounts appear as a single row.
+        key = (e["source_code"], e["dest_code"])
         if key not in stp_agg:
             stp_agg[key] = {
                 "source": e["source"],
@@ -2393,22 +2399,27 @@ def _render_active_stp_sip_section(
                 "amount": e["amount"],
                 "dates": [],
                 "count": 0,
+                "amounts": set(),
             }
         stp_agg[key]["dates"].append(e["first_date"])
         stp_agg[key]["count"] += 1
+        stp_agg[key]["amounts"].add(round(e["amount"], -2))
     stp_rows = []
     total_stp_monthly = 0.0
     for info in sorted(stp_agg.values(), key=lambda x: x["source"]):
         dates = sorted(info["dates"])
+        # Use the most common (or latest) amount as the display tranche
+        amounts = sorted(info["amounts"], reverse=True)
+        display_amount = amounts[0] if amounts else info["amount"]
         freq, monthly = _frequency_and_monthly(
-            dates[0], dates[-1], info["count"], info["amount"]
+            dates[0], dates[-1], info["count"], display_amount
         )
         total_stp_monthly += monthly
         stp_rows.append({
             "Person": info.get("person_name", ""),
             "From (Source)": info["source"],
             "To (Destination)": info["dest"],
-            "Tranche (₹)": info["amount"],
+            "Tranche (₹)": display_amount,
             "Frequency": freq,
             "Est. Monthly (₹)": monthly,
         })
