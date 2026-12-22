@@ -2434,7 +2434,7 @@ def _render_active_stp_sip_section(
             "To (Destination)": info["dest"],
             "Tranche (₹)": display_amount,
             "Frequency": ", ".join(sorted(all_freqs)) if all_freqs else "—",
-            "Est. Monthly (₹)": round(monthly_total),
+            "Est. Monthly (₹)": round(monthly),
         })
 
     total_sys = round(total_sip_monthly + total_stp_monthly, 2)
