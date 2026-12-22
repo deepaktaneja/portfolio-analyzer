@@ -2408,11 +2408,17 @@ def _render_active_stp_sip_section(
     total_stp_monthly = 0.0
     for info in sorted(stp_agg.values(), key=lambda x: x["source"]):
         dates = sorted(info["dates"])
-        # Use the most common (or latest) amount as the display tranche
-        amounts = sorted(info["amounts"], reverse=True)
-        display_amount = amounts[0] if amounts else info["amount"]
+        # For flexi STPs (varying amounts), show min–max range.
+        # For fixed STPs (same amount), show that amount.
+        amounts = sorted(info["amounts"])
+        if len(amounts) > 1:
+            display_amount = f"₹{amounts[0]:,.0f}–₹{amounts[-1]:,.0f}"
+            avg_amount = sum(amounts) / len(amounts)
+        else:
+            display_amount = amounts[0]
+            avg_amount = amounts[0]
         freq, monthly = _frequency_and_monthly(
-            dates[0], dates[-1], info["count"], display_amount
+            dates[0], dates[-1], info["count"], avg_amount
         )
         total_stp_monthly += monthly
         stp_rows.append({
