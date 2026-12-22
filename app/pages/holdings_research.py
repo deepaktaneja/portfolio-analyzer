@@ -2418,16 +2418,39 @@ def _render_active_stp_sip_section(
             display_amount = f"₹{amounts[0]:,.0f}–₹{amounts[-1]:,.0f}"
         else:
             display_amount = f"₹{amounts[0]:,.0f}"
-        # For flexi STPs with varying amounts, calculate monthly using the
-        # average amount (not sum of each amount's monthly).
-        # E.g. ICICI Arbitrage → Nifty 50: amounts [2L, 2.5L, 4L, 5.2L]
-        # → avg ₹3.42L × monthly frequency = ₹3.42L/month.
-        avg_amount = sum(amounts) / len(amounts)
-        freq, monthly = _frequency_and_monthly(
-            dates[0], dates[-1], len(dates), avg_amount
-        )
-        all_freqs = {freq}
-        total_stp_monthly += monthly
+        # Calculate monthly total per distinct amount, then sum them up.
+        # This handles both flexi STPs (varying amounts, same frequency) and
+        # multi-rate STPs (different amounts with different frequencies):
+        # - ICICI Arbitrage → Nifty 50: amounts [2L, 2.5L, 4L, 5.2L] → avg ₹3.42L/month
+        # - HDFC Arbitrage → HDFC Balanced Advantage: weekly ₹10K → ₹40K/mo,
+        #   monthly ₹100K → ₹100K/mo = ₹140K/mo
+        monthly_total = 0.0
+        all_freqs = set()
+        amount_counts = {amt: len(info["amount_dates"][amt]) for amt in amounts}
+        max_count = max(amount_counts.values())
+        min_count = min(amount_counts.values())
+        if len(amounts) > 1 and max_count > min_count * 2:
+            # Different amounts appear with different frequencies → treat as
+            # separate STPs and sum their monthly amounts.
+            for amt in amounts:
+                amt_dates = sorted(info["amount_dates"][amt])
+                _, amt_monthly = _frequency_and_monthly(
+                    amt_dates[0], amt_dates[-1], len(amt_dates), amt
+                )
+                monthly_total += amt_monthly
+                freq, _ = _frequency_and_monthly(
+                    amt_dates[0], amt_dates[-1], len(amt_dates), amt
+                )
+                all_freqs.add(freq)
+        else:
+            # Same frequency for all amounts → use average amount.
+            avg_amount = sum(amounts) / len(amounts)
+            freq, monthly = _frequency_and_monthly(
+                dates[0], dates[-1], len(dates), avg_amount
+            )
+            monthly_total = monthly
+            all_freqs = {freq}
+        total_stp_monthly += monthly_total
         stp_rows.append({
             "Person": info.get("person_name", ""),
             "From (Source)": info["source"],
