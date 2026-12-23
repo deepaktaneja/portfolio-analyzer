@@ -2484,7 +2484,8 @@ def _render_active_stp_sip_section(
 
         # Split by amount so each STP pair+amount gets its own row
         if len(amounts) > 1 and max_count > min_count * 2:
-            # Different amounts with differe            # Different amounts with differe            #r amt in amounts:
+            # Different amounts with different frequencies — one row per amount.
+            for amt in amounts:
                 amt_dates = sorted(info["amount_dates"][amt])
                 _, amt_monthly = _frequency_and_monthly(
                     amt_dates[0], amt_dates[-1], len(amt_dates), amt
@@ -2503,6 +2504,10 @@ def _render_active_stp_sip_section(
                 })
                 total_stp_monthly += monthly_total
                 continue
+
+            # Skip the single average-amount row when we already emitted one row
+            # per distinct amount above.
+            continue
 
         # Same frequency for all amounts → use average amount.
         avg_amount = sum(amounts) / len(amounts)
