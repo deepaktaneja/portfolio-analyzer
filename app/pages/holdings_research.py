@@ -3439,79 +3439,98 @@ def _bucket_to_exposure(b: str) -> str:
     return b
 
 
-def _monthly_from_stp_matches(
-    entries: list[dict], all_dates: list[str], all_amounts: list[float]
-) -> float:
+def _monthly_from_stp_matches(entries: list[dict]) -> float:
     """Compute monthly STP total from individual match entries.
 
     Uses the same frequency-aware logic as Section 1's STP table:
-    groups matches by amount, infers frequency from date gaps within each
-    amount group, then sums monthly amounts.
+    groups matches by (source_code, dest_code, person_name), then by amount,
+    infers frequency from date gaps within each amount group, and sums
+    monthly amounts.
     """
-    if not entries or not all_amounts:
+    if not entries:
         return 0.0
-    if not all_dates:
-        # No dates available — sum amounts as monthly total
-        return sum(all_amounts)
 
-    # Group entries by rounded amount
-    amt_to_entries: dict[float, list[dict]] = {}
+    # Group entries by (source_code, dest_code, person_name) — same as Section 1
+    groups: dict[tuple[str, str, str], list[dict]] = {}
     for e in entries:
-        amt = round(float(e.get("amount", 0) or 0), -2)
-        amt_to_entries.setdefault(amt, []).append(e)
+        key = (
+            str(e.get("source_code") or "").strip().upper(),
+            str(e.get("dest_code") or "").strip().upper(),
+            str(e.get("person_name") or "").strip(),
+        )
+        groups.setdefault(key, []).append(e)
 
-    amounts_unique = sorted(amt_to_entries.keys())
+    total_monthly = 0.0
 
-    if len(amounts_unique) > 1:
-        counts = [len(amt_to_entries[a]) for a in amounts_unique]
-        if max(counts) > min(counts) * 2:
-            # Different amounts with different frequencies → sum individually
-            total = 0.0
-            for amt in amounts_unique:
-                grp = amt_to_entries[amt]
-                grp_dates = [e.get("first_date", "") for e in grp if e.get("first_date")]
-                try:
-                    f_d = datetime.fromisoformat(grp_dates[0][:10])
-                    l_d = datetime.fromisoformat(grp_dates[-1][:10])
-                except (TypeError, ValueError):
-                    total += amt * len(grp)
-                    continue
-                if len(grp) <= 1 or l_d <= f_d:
-                    total += amt * len(grp)
-                    continue
-                ag = (l_d - f_d).days / (len(grp) - 1)
-                if ag <= 10:
-                    total += amt * 4
-                elif ag <= 20:
-                    total += amt * 2
-                elif ag <= 45:
-                    total += amt
-                elif ag <= 100:
-                    total += amt / 3
-                else:
-                    total += amt * 30 / ag
-            return total
+    for grp in groups.values():
+        # Within each group, group by rounded amount
+        amt_to_entries: dict[float, list[dict]] = {}
+        for e in grp:
+            amt = round(float(e.get("amount", 0) or 0), -2)
+            amt_to_entries.setdefault(amt, []).append(e)
 
-    # Same frequency → use average amount with overall date range
-    avg_amount = sum(all_amounts) / len(all_amounts)
-    try:
-        f_d = datetime.fromisoformat(all_dates[0][:10])
-        l_d = datetime.fromisoformat(all_dates[-1][:10])
-    except (TypeError, ValueError):
-        return avg_amount * len(all_amounts)
-    if len(all_dates) <= 1 or l_d <= f_d:
-        return avg_amount * len(all_amounts)
-    ag = (l_d - f_d).days / (len(all_dates) - 1)
-    if ag <= 10:
-        return avg_amount * 4
-    if ag <= 20:
-        return avg_amount * 2
-    if ag <= 45:
-        return avg_amount
-    if ag <= 100:
-        return avg_amount / 3
-    return avg_amount * 30 / ag
+        amounts_unique = sorted(amt_to_entries.keys())
 
+        if len(amounts_unique) > 1:
+            counts = [len(amt_to_entries[a]) for a in amounts_unique]
+            if max(counts) > min(counts) * 2:
+                # Different amounts with different frequencies → sum individually
+                for amt in amounts_unique:
+                    grp_entries = amt_to_entries[amt]
+                    grp_dates = [e.get("first_date", "") for e in grp_entries if e.get("first_date")]
+                    if not grp_dates:
+                        total_monthly += amt * len(grp_entries)
+                        continue
+                    try:
+                        f_d = datetime.fromisoformat(grp_dates[0][:10])
+                        l_d = datetime.fromisoformat(grp_dates[-1][:10])
+                    except (TypeError, ValueError):
+                        total_monthly += amt * len(grp_entries)
+                        continue
+                    if len(grp_entries) <= 1 or l_d <= f_d:
+                        total_monthly += amt * len(grp_entries)
+                        continue
+                    ag = (l_d - f_d).days / (len(grp_entries) - 1)
+                    if ag <= 10:
+                        total_monthly += amt * 4
+                    elif ag <= 20:
+                        total_monthly += amt * 2
+                    elif ag <= 45:
+                        total_monthly += amt
+                    elif ag <= 100:
+                        total_monthly += amt / 3
+                    else:
+                        total_monthly += amt * 30 / ag
+                continue
+
+        # Same frequency → use average amount with overall date range
+        grp_dates = [e.get("first_date", "") for e in grp if e.get("first_date")]
+        avg_amount = sum(float(e.get("amount", 0) or 0) for e in grp) / len(grp)
+        if not grp_dates:
+            total_monthly += avg_amount * len(grp)
+            continue
+        try:
+            f_d = datetime.fromisoformat(grp_dates[0][:10])
+            l_d = datetime.fromisoformat(grp_dates[-1][:10])
+        except (TypeError, ValueError):
+            total_monthly += avg_amount * len(grp)
+            continue
+        if len(grp_dates) <= 1 or l_d <= f_d:
+            total_monthly += avg_amount * len(grp)
+            continue
+        ag = (l_d - f_d).days / (len(grp_dates) - 1)
+        if ag <= 10:
+            total_monthly += avg_amount * 4
+        elif ag <= 20:
+            total_monthly += avg_amount * 2
+        elif ag <= 45:
+            total_monthly += avg_amount
+        elif ag <= 100:
+            total_monthly += avg_amount / 3
+        else:
+            total_monthly += avg_amount * 30 / ag
+
+    return total_monthly
 
 def _compute_stp_adjustments(
     rows: list[dict],
@@ -3563,9 +3582,7 @@ def _compute_stp_adjustments(
 
         # Calculate total current monthly STP into this fund using frequency-aware logic
         # (same logic as Section 1's STP table: group matches by date gaps)
-        all_dates = [e.get("first_date", "") for e in entries if e.get("first_date")]
-        all_amounts = [float(e.get("amount", 0) or 0) for e in entries]
-        monthly_total = _monthly_from_stp_matches(entries, all_dates, all_amounts)
+        monthly_total = _monthly_from_stp_matches(entries)
 
         if monthly_total <= 0:
             continue
