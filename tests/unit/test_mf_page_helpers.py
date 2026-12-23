@@ -13,8 +13,13 @@ from app.pages.holdings_research import (
     BUCKETS,
     _active_holding_rows,
     _asset_split_headline,
+    _bucket_flow_from_sips_stps,
     _bucket_pie_figure,
+    _bucket_to_exposure,
+    _build_tax_aware_rebalance_plan,
+    _compute_stp_adjustments,
     _donut_fund_allocations,
+    _normalize_plan_midpoints,
     _drawdown_series,
     _filter_transactions_by_codes,
     _format_inr,
@@ -27,6 +32,7 @@ from app.pages.holdings_research import (
     _load_donut_constituents,
     _lot_tax_category,
     _master_holdings_rows,
+    _project_position_1yr,
     _rule_based_target_allocation,
     _set1_pie_series,
     _set2_pie_series,
@@ -123,14 +129,19 @@ def test_rule_based_target_allocation_sums_to_100():
                                (45, "Aggressive", 20), (50, "Moderate", 5)):
         alloc = _rule_based_target_allocation(age, risk, horizon, 12.0)
         assert sorted(alloc) == sorted(BUCKETS)
-        assert round(sum(alloc.values()), 1) == 100.0
-        assert all(v >= 0 for v in alloc.values())
+        # Ranges should bracket 100%: sum of mins ≤ 100 ≤ sum of maxs
+        min_sum = sum(v["min"] if isinstance(v, dict) else v for v in alloc.values())
+        max_sum = sum(v["max"] if isinstance(v, dict) else v for v in alloc.values())
+        assert min_sum <= 100.0 <= max_sum, f"min_sum={min_sum}, max_sum={max_sum}"
+        assert all((v["min"] if isinstance(v, dict) else v) >= 0 for v in alloc.values())
 
 
 def test_rule_based_target_allocation_horizon_effect():
     a = _rule_based_target_allocation(35, "Moderate", 7, 12.0)
     b = _rule_based_target_allocation(35, "Moderate", 3, 12.0)
-    assert b["Debt"] > a["Debt"]  # shorter horizon -> less equity -> more debt
+    a_debt_mid = (a["Debt"]["min"] + a["Debt"]["max"]) / 2 if isinstance(a["Debt"], dict) else a["Debt"]
+    b_debt_mid = (b["Debt"]["min"] + b["Debt"]["max"]) / 2 if isinstance(b["Debt"], dict) else b["Debt"]
+    assert b_debt_mid > a_debt_mid  # shorter horizon -> less equity -> more debt
 
 
 def test_lot_tax_category_equity():
@@ -750,3 +761,419 @@ def test_filter_transactions_by_codes_keeps_known_and_orphan():
            {"side": "X"}]
     kept = _filter_transactions_by_codes(txs, ["B"])
     assert [t.get("scheme_code") for t in kept] == ["B", None]
+
+
+def test_bucket_flow_from_sips_stps_maps_sips_and_stps():
+    bucket_by_code = {
+        "L1": "Large Cap", "M1": "Mid Cap", "D1": "Debt",
+        "A1": "Arbitrage", "H1": "Hybrid", "I1": "International",
+    }
+    sip_entries = [
+        {"scheme_code": "L1", "amount": 1000.0},
+        {"scheme_code": "M1", "amount": 2000.0},
+        {"scheme_code": "H1", "amount": 1000.0},  # 65% Large / 35% Debt & Arbitrage
+    ]
+    stp_entries = [
+        {"source_code": "D1", "dest_code": "L1", "amount": 500.0},  # Debt -> Large Cap
+        {"source_code": "A1", "dest_code": "M1", "amount": 300.0},  # Arbitrage -> Mid Cap
+    ]
+    flow = _bucket_flow_from_sips_stps(sip_entries, stp_entries, bucket_by_code)
+    # Large Cap: SIP 1000 + Hybrid 650 + STP dest 500
+    assert flow["Large Cap"] == 2150.0
+    # Mid Cap: SIP 2000 + STP dest 300
+    assert flow["Mid Cap"] == 2300.0
+    # Debt & Arbitrage: Hybrid 350 - STP source Debt 500 - STP source Arbitrage 300
+    assert flow["Debt & Arbitrage"] == -450.0
+    assert flow["International"] == 0.0
+    assert flow["Small Cap"] == 0.0
+
+
+def test_bucket_flow_from_sips_stps_ignores_unmapped_and_empty():
+    assert _bucket_flow_from_sips_stps([], {}, {}) == {
+        b: 0.0 for b in ("Large Cap", "Mid Cap", "Small Cap",
+                         "International", "Debt & Arbitrage")
+    }
+    bucket_by_code = {"U1": None}
+    flow = _bucket_flow_from_sips_stps(
+        [{"scheme_code": "U1", "amount": 100.0}], [], bucket_by_code
+    )
+    assert all(v == 0.0 for v in flow.values())
+
+
+def test_project_position_1yr_adds_twelve_months_of_flows():
+    actual = {
+        "Large Cap": 1000.0, "Mid Cap": 500.0, "Small Cap": 0.0,
+        "International": 0.0, "Debt & Arbitrage": 500.0,
+    }
+    flow = {
+        "Large Cap": 100.0, "Mid Cap": -50.0, "Small Cap": 0.0,
+        "International": 0.0, "Debt & Arbitrage": 0.0,
+    }
+    proj = _project_position_1yr(actual, flow)
+    assert proj["Large Cap"] == 1000.0 + 12 * 100.0  # 2200
+    assert proj["Mid Cap"] == 500.0 + 12 * -50.0      # -100
+    assert proj["Debt & Arbitrage"] == 500.0          # no flow -> unchanged
+
+
+def test_build_tax_aware_rebalance_plan_uses_projected_position():
+    rows = [
+        {"scheme_code": "L1", "bucket": "Large Cap", "market_value": 1000.0,
+         "cost": 800.0, "unrealized": 200.0},
+    ]
+    actual_exp_mv = {
+        "Large Cap": 1000.0, "Mid Cap": 0.0, "Small Cap": 0.0,
+        "International": 0.0, "Debt & Arbitrage": 0.0,
+    }
+    target_exp_pct = {
+        "Large Cap": {"min": 50.0, "max": 50.0},
+        "Mid Cap": {"min": 50.0, "max": 50.0},
+        "Small Cap": {"min": 0.0, "max": 0.0},
+        "International": {"min": 0.0, "max": 0.0},
+        "Debt & Arbitrage": {"min": 0.0, "max": 0.0},
+    }
+    total_mf = 1000.0
+    # Projected: Large Cap balloons to 2200 (overweight), Mid Cap stays 0 (underweight)
+    projected_exp_mv = {
+        "Large Cap": 2200.0, "Mid Cap": 0.0, "Small Cap": 0.0,
+        "International": 0.0, "Debt & Arbitrage": 0.0,
+    }
+
+    rows_current, _sum_current, _harvest_current = _build_tax_aware_rebalance_plan(
+        rows, actual_exp_mv, target_exp_pct, total_mf)
+    rows_proj, _sum_proj, _harvest_proj = _build_tax_aware_rebalance_plan(
+        rows, actual_exp_mv, target_exp_pct, total_mf,
+        projected_exp_mv=projected_exp_mv)
+
+    cur_large = next(r for r in rows_current if r["Exposure Bucket"] == "Large Cap")
+    proj_large = next(r for r in rows_proj if r["Exposure Bucket"] == "Large Cap")
+    # Drift is measured against the projected (12-mo) position when supplied.
+    assert proj_large["Projected ₹ (12 mo)"] == 2200.0
+    assert proj_large["Actual ₹ (Today)"] == 1000.0
+    assert proj_large["Drift ₹ (vs 12-mo projected)"] < cur_large["Drift ₹ (vs 12-mo projected)"]
+    # More overweight projected -> more tax-free sell.
+    assert proj_large["Tax-Free Sell ₹"] > cur_large["Tax-Free Sell ₹"]
+
+
+def test_build_tax_aware_rebalance_plan_skips_trades_when_projected_in_range():
+    # Projected position already inside the target range -> no trades at all.
+    rows = [
+        {"scheme_code": "L1", "bucket": "Large Cap", "market_value": 500.0,
+         "cost": 400.0, "unrealized": 100.0},
+        {"scheme_code": "M1", "bucket": "Mid Cap", "market_value": 500.0,
+         "cost": 400.0, "unrealized": 100.0},
+    ]
+    actual_exp_mv = {
+        "Large Cap": 500.0, "Mid Cap": 500.0, "Small Cap": 0.0,
+        "International": 0.0, "Debt & Arbitrage": 0.0,
+    }
+    target_exp_pct = {
+        "Large Cap": {"min": 40.0, "max": 60.0},
+        "Mid Cap": {"min": 40.0, "max": 60.0},
+        "Small Cap": {"min": 0.0, "max": 0.0},
+        "International": {"min": 0.0, "max": 0.0},
+        "Debt & Arbitrage": {"min": 0.0, "max": 0.0},
+    }
+    total_mf = 1000.0
+    # Projected equals actual: 50% Large / 50% Mid -> both inside range.
+    projected_exp_mv = {
+        "Large Cap": 500.0, "Mid Cap": 500.0, "Small Cap": 0.0,
+        "International": 0.0, "Debt & Arbitrage": 0.0,
+    }
+
+    rows_plan, _sum_plan, _harvest_plan = _build_tax_aware_rebalance_plan(
+        rows, actual_exp_mv, target_exp_pct, total_mf,
+        projected_exp_mv=projected_exp_mv,
+    )
+    for row in rows_plan:
+        assert row["Action"] == "Within Range (No Trade)"
+        assert row["Tax-Free Sell ₹"] == 0
+        assert row["Buy via Harvest ₹"] == 0
+        assert row["Fresh Buy / SIP ₹"] == 0
+    assert _sum_plan["total_tax_free_sell"] == 0
+    assert _sum_plan["total_fresh_buy"] == 0
+
+
+def test_bucket_to_exposure_mapping():
+    assert _bucket_to_exposure("Debt") == "Debt & Arbitrage"
+    assert _bucket_to_exposure("Arbitrage") == "Debt & Arbitrage"
+    assert _bucket_to_exposure("Hybrid") == "Large Cap"
+    assert _bucket_to_exposure("Large Cap") == "Large Cap"
+    assert _bucket_to_exposure("Mid Cap") == "Mid Cap"
+    assert _bucket_to_exposure("International") == "International"
+
+
+def test_compute_stp_adjustments_reduce_when_above_max():
+    stp_entries = [
+        {"source_code": "A1", "source": "HDFC Arbitrage", "dest_code": "L1", "dest": "HDFC Large Cap", "amount": 10000.0},
+        {"source_code": "A2", "source": "ICICI Arbitrage", "dest_code": "L1", "dest": "ICICI Large Cap", "amount": 5000.0},
+    ]
+    rows = [
+        {"scheme_code": "L1", "scheme_name": "HDFC Large Cap", "bucket": "Large Cap"},
+    ]
+    projected_exp_pct = {"Large Cap": 70.0, "Mid Cap": 10.0, "Small Cap": 0.0,
+                         "International": 0.0, "Debt & Arbitrage": 20.0}
+    target_ranges = {"Large Cap": {"min": 40.0, "max": 60.0},
+                     "Mid Cap": {"min": 20.0, "max": 40.0},
+                     "Small Cap": {"min": 0.0, "max": 0.0},
+                     "International": {"min": 0.0, "max": 0.0},
+                     "Debt & Arbitrage": {"min": 0.0, "max": 0.0}}
+    proj_total = 100000.0
+
+    adj = _compute_stp_adjustments(rows, stp_entries, projected_exp_pct, target_ranges, proj_total)
+    assert len(adj) == 2  # one row per destination fund (2 different funds)
+    dest_funds = {a["Destination Fund"] for a in adj}
+    assert dest_funds == {"HDFC Large Cap", "ICICI Large Cap"}
+    for a in adj:
+        assert a["Bucket"] == "Large Cap"
+        assert a["Change STP ₹/mo"] < 0  # reduction
+        assert a["Recommended STP ₹/mo"] < a["Current STP ₹/mo"]
+
+
+def test_compute_stp_adjustments_increase_when_below_min():
+    stp_entries = [
+        {"source_code": "D1", "source": "HDFC Debt", "dest_code": "M1", "dest": "HDFC Mid Cap", "amount": 5000.0},
+    ]
+    rows = [
+        {"scheme_code": "M1", "scheme_name": "HDFC Mid Cap", "bucket": "Mid Cap"},
+    ]
+    projected_exp_pct = {"Large Cap": 50.0, "Mid Cap": 10.0, "Small Cap": 0.0,
+                         "International": 0.0, "Debt & Arbitrage": 40.0}
+    target_ranges = {"Large Cap": {"min": 40.0, "max": 60.0},
+                     "Mid Cap": {"min": 25.0, "max": 45.0},
+                     "Small Cap": {"min": 0.0, "max": 0.0},
+                     "International": {"min": 0.0, "max": 0.0},
+                     "Debt & Arbitrage": {"min": 0.0, "max": 0.0}}
+    proj_total = 100000.0
+
+    adj = _compute_stp_adjustments(rows, stp_entries, projected_exp_pct, target_ranges, proj_total)
+    assert len(adj) == 1
+    assert adj[0]["Bucket"] == "Mid Cap"
+    assert adj[0]["Destination Fund"] == "HDFC Mid Cap"
+    assert adj[0]["Change STP ₹/mo"] > 0  # increase
+    assert adj[0]["Recommended STP ₹/mo"] > adj[0]["Current STP ₹/mo"]
+
+
+def test_compute_stp_adjustments_no_change_when_in_range():
+    stp_entries = [
+        {"source_code": "D1", "source": "HDFC Debt", "dest_code": "L1", "dest": "HDFC Large Cap", "amount": 5000.0},
+    ]
+    rows = [{"scheme_code": "L1", "scheme_name": "HDFC Large Cap", "bucket": "Large Cap"}]
+    projected_exp_pct = {"Large Cap": 50.0, "Mid Cap": 25.0, "Small Cap": 0.0,
+                         "International": 0.0, "Debt & Arbitrage": 25.0}
+    target_ranges = {"Large Cap": {"min": 40.0, "max": 60.0},
+                     "Mid Cap": {"min": 20.0, "max": 40.0},
+                     "Small Cap": {"min": 0.0, "max": 0.0},
+                     "International": {"min": 0.0, "max": 0.0},
+                     "Debt & Arbitrage": {"min": 0.0, "max": 0.0}}
+    proj_total = 100000.0
+
+    adj = _compute_stp_adjustments(rows, stp_entries, projected_exp_pct, target_ranges, proj_total)
+    assert adj == []  # no adjustments needed when in range
+
+
+def test_compute_stp_adjustments_empty_inputs():
+    assert _compute_stp_adjustments([], [], {}, {}, 0.0) == []
+    assert _compute_stp_adjustments(None, None, {}, {}, 0.0) == []
+
+
+def test_compute_stp_adjustments_includes_annual_amounts():
+    stp_entries = [
+        {"source_code": "D1", "source": "HDFC Debt", "dest_code": "M1", "dest": "HDFC Mid Cap", "amount": 5000.0},
+    ]
+    rows = [{"scheme_code": "M1", "scheme_name": "HDFC Mid Cap", "bucket": "Mid Cap"}]
+    projected_exp_pct = {"Large Cap": 50.0, "Mid Cap": 10.0, "Small Cap": 0.0,
+                         "International": 0.0, "Debt & Arbitrage": 40.0}
+    target_ranges = {"Large Cap": {"min": 40.0, "max": 60.0},
+                     "Mid Cap": {"min": 25.0, "max": 45.0},
+                     "Small Cap": {"min": 0.0, "max": 0.0},
+                     "International": {"min": 0.0, "max": 0.0},
+                     "Debt & Arbitrage": {"min": 0.0, "max": 0.0}}
+    proj_total = 100000.0
+
+    adj = _compute_stp_adjustments(rows, stp_entries, projected_exp_pct, target_ranges, proj_total)
+    assert len(adj) == 1
+    assert "Recommended STP ₹/yr" in adj[0]
+    assert "Change STP ₹/yr" in adj[0]
+    assert adj[0]["Recommended STP ₹/yr"] == adj[0]["Recommended STP ₹/mo"] * 12
+    assert adj[0]["Change STP ₹/yr"] == adj[0]["Change STP ₹/mo"] * 12
+
+
+def test_harvest_rows_aggregate_by_scheme():
+    rows = [
+        {"scheme_code": "SC1", "scheme_name": "HDFC Small Cap Fund", "bucket": "Small Cap",
+         "market_value": 14000000.0, "cost": 10000000.0, "unrealized": 4000000.0},
+    ]
+    actual_exp_mv = {
+        "Large Cap": 0.0, "Mid Cap": 0.0, "Small Cap": 14000000.0,
+        "International": 0.0, "Debt & Arbitrage": 0.0,
+    }
+    target_exp_pct = {
+        "Large Cap": {"min": 40.0, "max": 60.0},
+        "Mid Cap": {"min": 20.0, "max": 40.0},
+        "Small Cap": {"min": 5.0, "max": 10.0},
+        "International": {"min": 0.0, "max": 0.0},
+        "Debt & Arbitrage": {"min": 0.0, "max": 0.0},
+    }
+    total_mf = 14000000.0
+
+    _rows_plan, _sum_plan, harvest_rows = _build_tax_aware_rebalance_plan(
+        rows, actual_exp_mv, target_exp_pct, total_mf)
+
+    # Each scheme should appear at most once
+    schemes = [r["Scheme"] for r in harvest_rows]
+    assert len(schemes) == len(set(schemes)), f"Duplicate schemes found: {schemes}"
+
+
+def test_normalize_plan_midpoints_sums_to_100():
+    ranges = {
+        "Large Cap": {"min": 40.0, "max": 60.0},
+        "Mid Cap": {"min": 20.0, "max": 40.0},
+        "Small Cap": {"min": 0.0, "max": 0.0},
+        "International": {"min": 0.0, "max": 0.0},
+        "Debt & Arbitrage": {"min": 0.0, "max": 0.0},
+    }
+    mids = _normalize_plan_midpoints(ranges)
+    assert round(sum(mids.values()), 2) == 100.0
+
+
+def test_normalize_plan_midpoints_below_100_boosts_large_cap_first():
+    # Midpoints sum to 90: Large Cap 30, Mid Cap 20, Small 20, Intl 0, Debt 20
+    ranges = {
+        "Large Cap": {"min": 30.0, "max": 60.0},
+        "Mid Cap": {"min": 20.0, "max": 40.0},
+        "Small Cap": {"min": 20.0, "max": 20.0},
+        "International": {"min": 0.0, "max": 0.0},
+        "Debt & Arbitrage": {"min": 20.0, "max": 20.0},
+    }
+    mids = _normalize_plan_midpoints(ranges)
+    assert round(sum(mids.values()), 2) == 100.0
+    # Gap of 10 goes to Large Cap first (has 30pp headroom to max 60)
+    assert mids["Large Cap"] == 40.0
+    assert mids["Mid Cap"] == 20.0
+    assert mids["Small Cap"] == 20.0
+    assert mids["International"] == 0.0
+    assert mids["Debt & Arbitrage"] == 20.0
+
+
+def test_normalize_plan_midpoints_below_100_spills_to_mid_cap():
+    # Large Cap already at max (60), total is 95, gap of 5 spills to Mid Cap
+    ranges = {
+        "Large Cap": {"min": 60.0, "max": 60.0},
+        "Mid Cap": {"min": 20.0, "max": 50.0},
+        "Small Cap": {"min": 5.0, "max": 5.0},
+        "International": {"min": 0.0, "max": 0.0},
+        "Debt & Arbitrage": {"min": 10.0, "max": 10.0},
+    }
+    mids = _normalize_plan_midpoints(ranges)
+    assert round(sum(mids.values()), 2) == 100.0
+    # Large Cap stays at max (60), Mid Cap gets the +5 boost
+    assert mids["Large Cap"] == 60.0
+    assert mids["Mid Cap"] == 25.0
+
+
+def test_normalize_plan_midpoints_above_100_cuts_mid_cap_first():
+    # Midpoints sum to 110: Large Cap 50, Mid Cap 40, Small 10, Intl 0, Debt 10
+    ranges = {
+        "Large Cap": {"min": 40.0, "max": 60.0},
+        "Mid Cap": {"min": 20.0, "max": 50.0},
+        "Small Cap": {"min": 10.0, "max": 10.0},
+        "International": {"min": 0.0, "max": 0.0},
+        "Debt & Arbitrage": {"min": 10.0, "max": 10.0},
+    }
+    mids = _normalize_plan_midpoints(ranges)
+    assert round(sum(mids.values()), 2) == 100.0
+    # Gap of 10 comes from Mid Cap first (down to min 20)
+    assert mids["Mid Cap"] == 30.0
+    assert mids["Large Cap"] == 50.0
+
+
+def test_normalize_plan_midpoints_above_100_spills_to_large_cap():
+    # Mid Cap already at min (20), total is 105, gap of 5 comes from Large Cap
+    ranges = {
+        "Large Cap": {"min": 30.0, "max": 60.0},
+        "Mid Cap": {"min": 20.0, "max": 20.0},
+        "Small Cap": {"min": 25.0, "max": 25.0},
+        "International": {"min": 0.0, "max": 0.0},
+        "Debt & Arbitrage": {"min": 10.0, "max": 10.0},
+    }
+    mids = _normalize_plan_midpoints(ranges)
+    assert round(sum(mids.values()), 2) == 100.0
+    # Mid Cap stays at min (20), Large Cap takes the -5 cut
+    assert mids["Mid Cap"] == 20.0
+    assert mids["Large Cap"] == 45.0
+
+
+def test_build_tax_aware_rebalance_plan_sells_most_overweight_bucket_first():
+    # Small Cap is 40L overweight; Large Cap is 5L overweight.
+    # Small Cap should get priority for the LTCG budget even if it has a
+    # higher gain ratio (less tax-efficient) than Large Cap.
+    rows = [
+        {"scheme_code": "SC1", "bucket": "Small Cap", "market_value": 14000000.0,
+         "cost": 10000000.0, "unrealized": 4000000.0},   # gain ratio 40%
+        {"scheme_code": "LC1", "bucket": "Large Cap", "market_value": 10500000.0,
+         "cost": 10000000.0, "unrealized": 500000.0},     # gain ratio ~4.8%
+    ]
+    actual_exp_mv = {
+        "Large Cap": 10500000.0, "Mid Cap": 0.0, "Small Cap": 14000000.0,
+        "International": 0.0, "Debt & Arbitrage": 0.0,
+    }
+    target_exp_pct = {
+        "Large Cap": {"min": 40.0, "max": 60.0},
+        "Mid Cap": {"min": 20.0, "max": 40.0},
+        "Small Cap": {"min": 10.0, "max": 20.0},
+        "International": {"min": 0.0, "max": 0.0},
+        "Debt & Arbitrage": {"min": 0.0, "max": 0.0},
+    }
+    total_mf = 24500000.0
+
+    rows_plan, _sum_plan, _harvest = _build_tax_aware_rebalance_plan(
+        rows, actual_exp_mv, target_exp_pct, total_mf)
+
+    actions = {r["Exposure Bucket"]: r for r in rows_plan}
+    # Small Cap (drift ~ -9.55M) is far more overweight than Large Cap.
+    # Small Cap should be processed first and get the LTCG budget.
+    sc = actions["Small Cap"]
+    lc = actions["Large Cap"]
+    assert sc["Tax-Free Sell ₹"] > 0, "Small Cap should get tax-free sell"
+    # Small Cap's sell should be >= Large Cap's sell (priority for most overweight)
+    assert sc["Tax-Free Sell ₹"] >= lc["Tax-Free Sell ₹"], (
+        f"Small Cap sell {sc['Tax-Free Sell ₹']} should be >= Large Cap sell {lc['Tax-Free Sell ₹']}"
+    )
+
+
+def test_build_tax_aware_rebalance_plan_trades_only_out_of_range_buckets():
+    # Large Cap in range (no trade), Mid Cap out of range (still trades).
+    # Percentages must sum to 100% across the two equity buckets.
+    rows = [
+        {"scheme_code": "L1", "bucket": "Large Cap", "market_value": 500.0,
+         "cost": 400.0, "unrealized": 100.0},
+        {"scheme_code": "M1", "bucket": "Mid Cap", "market_value": 500.0,
+         "cost": 400.0, "unrealized": 100.0},
+    ]
+    actual_exp_mv = {
+        "Large Cap": 500.0, "Mid Cap": 500.0, "Small Cap": 0.0,
+        "International": 0.0, "Debt & Arbitrage": 0.0,
+    }
+    target_exp_pct = {
+        "Large Cap": {"min": 40.0, "max": 60.0},
+        "Mid Cap": {"min": 20.0, "max": 40.0},
+        "Small Cap": {"min": 0.0, "max": 0.0},
+        "International": {"min": 0.0, "max": 0.0},
+        "Debt & Arbitrage": {"min": 0.0, "max": 0.0},
+    }
+    total_mf = 1000.0
+    # Projected 50/50: Large Cap 50% -> in range 40-60 (no trade).
+    #                  Mid Cap 50% -> above max 40% (overweight, trades).
+    projected_exp_mv = {
+        "Large Cap": 500.0, "Mid Cap": 500.0, "Small Cap": 0.0,
+        "International": 0.0, "Debt & Arbitrage": 0.0,
+    }
+
+    rows_plan, _sum_plan, _harvest_plan = _build_tax_aware_rebalance_plan(
+        rows, actual_exp_mv, target_exp_pct, total_mf,
+        projected_exp_mv=projected_exp_mv,
+    )
+    actions = {r["Exposure Bucket"]: r["Action"] for r in rows_plan}
+    assert actions["Large Cap"] == "Within Range (No Trade)"
+    assert actions["Mid Cap"].startswith("Sell")
+    assert rows_plan[1]["Tax-Free Sell ₹"] > 0

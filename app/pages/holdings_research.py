@@ -89,6 +89,51 @@ EQUITY_LTCG_RATE = 0.125     # equity MF LTCG (> 12 months), above ₹1.25L exem
 MIN_XIRR_TENURE_DAYS = 365
 
 
+# ---------------------------------------------------------------------------
+# Range helpers — target allocation now uses min/max ranges instead of fixed
+# single-point percentages everywhere in Section 2 (Target Allocation).
+# ---------------------------------------------------------------------------
+RangeDict = dict[str, float]  # {"min": x, "max": y}
+
+
+def _as_range(v: float | RangeDict | None) -> RangeDict:
+    """Normalise a fixed float or {min, max} dict into a {min, max} range dict.
+
+    Backward-compatible: a plain float becomes {"min": v, "max": v}.
+    """
+    if v is None:
+        return {"min": 0.0, "max": 0.0}
+    if isinstance(v, dict):
+        return {
+            "min": round(float(v.get("min", v.get("value", 0.0))), 1),
+            "max": round(float(v.get("max", v.get("value", 0.0))), 1),
+        }
+    f = float(v)
+    return {"min": round(f, 1), "max": round(f, 1)}
+
+
+def _range_midpoint(v: float | RangeDict | None) -> float:
+    """Return the midpoint of a range (or the value itself if it's a float)."""
+    r = _as_range(v)
+    return round((r["min"] + r["max"]) / 2.0, 1)
+
+
+def _range_display(v: float | RangeDict | None) -> str:
+    """Human-readable ``min–max%`` string (or just ``x%`` if min == max)."""
+    r = _as_range(v)
+    if r["min"] == r["max"]:
+        return f"{r['min']:.1f}%"
+    return f"{r['min']:.1f}%–{r['max']:.1f}%"
+
+
+def _ranges_sum_min(ranges: dict[str, float | RangeDict]) -> float:
+    return round(sum(_as_range(v)["min"] for v in ranges.values()), 1)
+
+
+def _ranges_sum_max(ranges: dict[str, float | RangeDict]) -> float:
+    return round(sum(_as_range(v)["max"] for v in ranges.values()), 1)
+
+
 def _mf_folder(ctx: AppContext) -> str:
     """Person-scoped MF statement folder (mirrors app/pages/portfolio.py)."""
     person = resolve_person_name(
@@ -273,12 +318,22 @@ def load_allocation_plan(
 
 
 def save_allocation_plan(
-    person_scope: str, weights: dict[str, float], updated_at: str | None = None
+    person_scope: str, weights: dict[str, float | RangeDict], updated_at: str | None = None
 ) -> None:
-    """Persist (upsert) target allocation plan weights for ``person_scope``."""
+    """Persist (upsert) target allocation plan weights for ``person_scope``.
+
+    Accepts both flat floats and {min, max} range dicts — ranges are serialized
+    as-is (they are already JSON-serialisable dicts).
+    """
     try:
         engine = get_mf_analytics_engine()
         ts = updated_at or datetime.now(UTC).isoformat()
+        serialisable = {}
+        for k, v in weights.items():
+            if isinstance(v, dict):
+                serialisable[str(k)] = {"min": float(v["min"]), "max": float(v["max"])}
+            else:
+                serialisable[str(k)] = float(v)
         with engine.begin() as conn:
             _allocation_plan_table(conn)
             conn.execute(
@@ -290,7 +345,7 @@ def save_allocation_plan(
                 ),
                 {
                     "scope": str(person_scope or "All people"),
-                    "weights": json.dumps({str(k): float(v) for k, v in weights.items()}),
+                    "weights": json.dumps(serialisable),
                     "updated_at": ts,
                 },
             )
@@ -2272,6 +2327,7 @@ def _active_stp_sip_entries(
         elif side in stp_in_sides and code and _is_equity_hybrid(code):
             stp_ins.append(t)
 
+    # ---- STPs: match outflows to inflows (source→dest pairs) ---
     stp_entries: list[dict] = []
     used_in: set[int] = set()
     for out in stp_outs:
@@ -2286,7 +2342,6 @@ def _active_stp_sip_entries(
             if idx in used_in:
                 continue
             inc_code = str(inc.get("scheme_code") or "").strip().upper()
-            # Destination must be equity/hybrid
             if not inc_code or not _is_equity_hybrid(inc_code):
                 continue
             inc_amt = _amt(inc)
@@ -2299,9 +2354,6 @@ def _active_stp_sip_entries(
             date_diff = abs((out_date - inc_date).days)
             if date_diff > 7:
                 continue
-            # Match only within the same person to avoid cross-person false
-            # matches when viewing "All People" (e.g. Reema's HDFC Arbitrage
-            # ₹10K outflow matching Deepak's NASDAQ ₹10K inflow).
             out_person = str(out.get("person_name", "")).strip()
             inc_person = str(inc.get("person_name", "")).strip()
             if out_person and inc_person and out_person != inc_person:
@@ -2724,12 +2776,14 @@ def _render_section1_allocation(ctx: AppContext) -> None:
 
 
 def _rule_based_target_allocation(age: int, risk: str, horizon: int,
-                                  target_return: float) -> dict[str, float]:
+                                  target_return: float) -> dict[str, RangeDict]:
     """Deterministic rule-based target allocation (always reproducible).
 
+    Returns ``{bucket: {"min": x, "max": y}}`` ranges instead of fixed floats.
     Arbitrage funds are now a separate bucket (not Debt), so a portion
     of the equity allocation is reserved for Arbitrage (5% fixed),
     with the remaining equity split across Large/Mid/Small/International.
+    Each equity / debt bucket gets a ±5pp range around the base target.
     """
     equity = max(20, min(90, 110 - int(age)))
     if horizon >= 10:
@@ -2745,26 +2799,30 @@ def _rule_based_target_allocation(age: int, risk: str, horizon: int,
         "Moderate": {"Large Cap": 0.50, "Mid Cap": 0.25, "Small Cap": 0.15, "International": 0.10},
         "Aggressive": {"Large Cap": 0.40, "Mid Cap": 0.30, "Small Cap": 0.20, "International": 0.10},
     }.get(risk, {"Large Cap": 0.50, "Mid Cap": 0.25, "Small Cap": 0.15, "International": 0.10})
-    alloc = {b: round(equity_adjusted * splits[b], 1) for b in
-             ("Large Cap", "Mid Cap", "Small Cap", "International")}
-    alloc["Arbitrage"] = round(arb_share, 1)
-    alloc["Hybrid"] = 0.0
-    alloc["Debt"] = round(debt, 1)
-    total = round(sum(alloc.values()), 1)
-    if total != 100:
-        key = max(alloc, key=alloc.get)
-        alloc[key] = round(alloc[key] + round(100 - total, 1), 1)
+    alloc: dict[str, RangeDict] = {}
+    for b in ("Large Cap", "Mid Cap", "Small Cap", "International"):
+        base = round(equity_adjusted * splits[b], 1)
+        alloc[b] = {"min": round(max(0.0, base - 5.0), 1), "max": round(min(100.0, base + 5.0), 1)}
+    alloc["Arbitrage"] = {"min": round(arb_share, 1), "max": round(arb_share, 1)}
+    alloc["Hybrid"] = {"min": 0.0, "max": 0.0}
+    alloc["Debt"] = {"min": round(max(0.0, debt - 5.0), 1), "max": round(min(100.0, debt + 5.0), 1)}
     return alloc
 
 
 def _deterministic_rationale(age: int, risk: str, horizon: int, target_return: float,
-                             alloc: dict[str, float]) -> str:
+                             alloc: dict[str, RangeDict]) -> str:
+    lc = _as_range(alloc.get("Large Cap", 0.0))
+    mc = _as_range(alloc.get("Mid Cap", 0.0))
+    sc = _as_range(alloc.get("Small Cap", 0.0))
+    intl = _as_range(alloc.get("International", 0.0))
+    debt = _as_range(alloc.get("Debt", 0.0))
     return (
         f"Rule-based glide path: equity ≈ {110 - age}% (age-based), "
         f"{'raised' if horizon >= 10 else 'moderated'} for a {horizon}-year horizon. "
         f"'{risk}' profile splits equity "
-        f"{alloc['Large Cap']}/{alloc['Mid Cap']}/{alloc['Small Cap']}/{alloc['International']}% "
-        f"across Large/Mid/Small/International; debt {alloc['Debt']}%. "
+        f"{lc['min']:.0f}–{lc['max']:.0f}% / {mc['min']:.0f}–{mc['max']:.0f}% / "
+        f"{sc['min']:.0f}–{sc['max']:.0f}% / {intl['min']:.0f}–{intl['max']:.0f}% "
+        f"across Large/Mid/Small/International; debt {debt['min']:.0f}–{debt['max']:.0f}%. "
         f"Target {target_return}% p.a. is a sanity reference only "
         f"({'above typical long-term equity expectations' if target_return > 12 else 'within a reasonable band'})."
     )
@@ -2863,69 +2921,207 @@ def _actual_lookthrough_exposure(
     return exp_mv, exp_pct
 
 
-def _migrate_to_exposure_buckets(weights: dict[str, float]) -> dict[str, float]:
-    """Convert any 7-bucket or 5-bucket overall portfolio weight dict into EXPOSURE_BUCKETS."""
-    out = {b: float(weights.get(b, 0.0) or 0.0) for b in EXPOSURE_BUCKETS}
-    if "Hybrid" in weights and float(weights.get("Hybrid") or 0.0) > 0:
-        hyb = float(weights["Hybrid"])
-        out["Large Cap"] += hyb * 0.65
-        out["Debt & Arbitrage"] += hyb * 0.35
+def _migrate_to_exposure_buckets(weights: dict[str, float | RangeDict]) -> dict[str, float | RangeDict]:
+    """Convert any 7-bucket or 5-bucket overall portfolio weight dict into EXPOSURE_BUCKETS.
+
+    Accepts both flat floats and {min, max} range dicts.  Ranges are preserved
+    as-is (Hybrid/Debt/Arbitrage are collapsed to midpoints only when they are
+    flat floats — range dicts pass through unchanged for the equity buckets).
+    """
+    out: dict[str, float | RangeDict] = {}
+    for b in EXPOSURE_BUCKETS:
+        v = weights.get(b, 0.0)
+        out[b] = _as_range(v) if isinstance(v, dict) else float(v or 0.0)
+
+    # Handle Hybrid → Large Cap + Debt & Arbitrage split (only for flat values)
+    hyb = weights.get("Hybrid", 0.0)
+    if isinstance(hyb, dict):
+        hyb_val = _range_midpoint(hyb)
+    else:
+        hyb_val = float(hyb or 0.0)
+    if hyb_val > 0:
+        if isinstance(out["Large Cap"], dict):
+            out["Large Cap"] = {
+                "min": round(out["Large Cap"]["min"] + hyb_val * 0.65, 1),
+                "max": round(out["Large Cap"]["max"] + hyb_val * 0.65, 1),
+            }
+        else:
+            out["Large Cap"] = round(float(out["Large Cap"]) + hyb_val * 0.65, 2)
+        if isinstance(out["Debt & Arbitrage"], dict):
+            out["Debt & Arbitrage"] = {
+                "min": round(out["Debt & Arbitrage"]["min"] + hyb_val * 0.35, 1),
+                "max": round(out["Debt & Arbitrage"]["max"] + hyb_val * 0.35, 1),
+            }
+        else:
+            out["Debt & Arbitrage"] = round(float(out["Debt & Arbitrage"]) + hyb_val * 0.35, 2)
+
+    # Handle Debt + Arbitrage → Debt & Arbitrage (only when D&A key absent)
     if ("Debt" in weights or "Arbitrage" in weights) and "Debt & Arbitrage" not in weights:
-        out["Debt & Arbitrage"] += float(weights.get("Debt", 0.0) or 0.0) + float(weights.get("Arbitrage", 0.0) or 0.0)
-    total = sum(out.values())
-    if total > 0:
-        out = {b: round(out[b] / total * 100.0, 2) for b in EXPOSURE_BUCKETS}
-        diff = round(100.0 - sum(out.values()), 2)
-        if diff != 0.0:
-            top_b = max(EXPOSURE_BUCKETS, key=lambda k: out[k])
-            out[top_b] = round(out[top_b] + diff, 2)
+        d_val = weights.get("Debt", 0.0)
+        a_val = weights.get("Arbitrage", 0.0)
+        da_val = _range_midpoint(d_val) if isinstance(d_val, dict) else float(d_val or 0.0)
+        da_val += _range_midpoint(a_val) if isinstance(a_val, dict) else float(a_val or 0.0)
+        if isinstance(out["Debt & Arbitrage"], dict):
+            out["Debt & Arbitrage"] = {
+                "min": round(out["Debt & Arbitrage"]["min"] + da_val, 1),
+                "max": round(out["Debt & Arbitrage"]["max"] + da_val, 1),
+            }
+        else:
+            out["Debt & Arbitrage"] = round(float(out["Debt & Arbitrage"]) + da_val, 2)
+
+    # Normalize flat values to sum to 100 (ranges are left as-is)
+    flat_keys = [b for b in EXPOSURE_BUCKETS if not isinstance(out[b], dict)]
+    if flat_keys:
+        total = sum(float(out[b]) for b in flat_keys)
+        if total > 0:
+            for b in flat_keys:
+                out[b] = round(out[b] / total * 100.0, 2)
+            diff = round(100.0 - sum(float(out[b]) for b in flat_keys), 2)
+            if diff != 0.0:
+                top_b = max(flat_keys, key=lambda k: float(out[k]))
+                out[top_b] = round(out[top_b] + diff, 2)
     return out
 
 
-def _overall_to_two_tier(overall_weights: dict[str, float]) -> tuple[float, dict[str, float]]:
-    """Decompose overall EXPOSURE_BUCKETS weights into (target_equity_pct, within_equity_100_pct)."""
+def _overall_to_two_tier(overall_weights: dict[str, float | RangeDict]) -> tuple[float | RangeDict, dict[str, float | RangeDict]]:
+    """Decompose overall EXPOSURE_BUCKETS weights/ranges into (target_equity_pct, within_equity_100_pct).
+
+    Accepts both flat floats (backward-compat) and {min, max} range dicts.
+    Returns the same type as the input (flat → flat, range → range).
+    """
     eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
-    eq_total = sum(float(overall_weights.get(b, 0.0) or 0.0) for b in eq_buckets)
-    eq_total = round(max(0.0, min(100.0, eq_total)), 1)
-    if eq_total > 0:
-        within_eq = {
-            b: round(float(overall_weights.get(b, 0.0) or 0.0) / eq_total * 100.0, 1)
+
+    has_ranges = any(isinstance(overall_weights.get(b), dict) for b in eq_buckets + ["Debt & Arbitrage"])
+
+    if has_ranges:
+        eq_min = sum(_as_range(overall_weights.get(b, 0.0))["min"] for b in eq_buckets)
+        eq_max = sum(_as_range(overall_weights.get(b, 0.0))["max"] for b in eq_buckets)
+        eq_range = {"min": round(eq_min, 1), "max": round(eq_max, 1)}
+        within_eq: dict[str, RangeDict] = {}
+        for b in eq_buckets:
+            r = _as_range(overall_weights.get(b, 0.0))
+            if eq_max > 0:
+                wmin = round(r["min"] / eq_max * 100.0, 1)
+            else:
+                wmin = 0.0
+            if eq_min > 0:
+                wmax = round(r["max"] / eq_min * 100.0, 1)
+            else:
+                wmax = 0.0
+            within_eq[b] = {"min": max(0.0, min(100.0, wmin)), "max": max(0.0, min(100.0, wmax))}
+        return eq_range, within_eq
+    else:
+        eq_total = sum(float(overall_weights.get(b, 0.0) or 0.0) for b in eq_buckets)
+        eq_total = round(max(0.0, min(100.0, eq_total)), 1)
+        if eq_total > 0:
+            within_eq = {
+                b: round(float(overall_weights.get(b, 0.0) or 0.0) / eq_total * 100.0, 1)
+                for b in eq_buckets
+            }
+            diff = round(100.0 - sum(within_eq.values()), 1)
+            if diff != 0.0:
+                top_b = max(eq_buckets, key=lambda k: within_eq[k])
+                within_eq[top_b] = round(within_eq[top_b] + diff, 1)
+        else:
+            within_eq = {"Large Cap": 50.0, "Mid Cap": 25.0, "Small Cap": 15.0, "International": 10.0}
+        return eq_total, within_eq
+
+
+def _two_tier_to_overall(target_eq_pct: float | RangeDict, within_eq_pct: dict[str, float | RangeDict]) -> dict[str, float | RangeDict]:
+    """Combine (target_equity_pct, within_equity_100_pct) into overall portfolio EXPOSURE_BUCKETS.
+
+    Accepts both flat floats (backward-compat) and {min, max} range dicts.
+    Returns the same type as the input.
+    """
+    eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
+
+    is_range = isinstance(target_eq_pct, dict) or any(isinstance(v, dict) for v in within_eq_pct.values())
+
+    if is_range:
+        eq_r = _as_range(target_eq_pct)
+        overall: dict[str, RangeDict] = {}
+        for b in eq_buckets:
+            wr = _as_range(within_eq_pct.get(b, 0.0))
+            overall[b] = {
+                "min": round(eq_r["min"] * wr["min"] / 100.0, 1),
+                "max": round(eq_r["max"] * wr["max"] / 100.0, 1),
+            }
+        overall["Debt & Arbitrage"] = {
+            "min": round(100.0 - eq_r["max"], 1),
+            "max": round(100.0 - eq_r["min"], 1),
+        }
+        return overall
+    else:
+        eq_f = max(0.0, min(100.0, float(target_eq_pct)))
+        debt_f = round(100.0 - eq_f, 2)
+        overall = {
+            b: round(eq_f * (float(within_eq_pct.get(b, 0.0) or 0.0) / 100.0), 2)
             for b in eq_buckets
         }
-        diff = round(100.0 - sum(within_eq.values()), 1)
+        overall["Debt & Arbitrage"] = debt_f
+        diff = round(100.0 - sum(overall.values()), 2)
         if diff != 0.0:
-            top_b = max(eq_buckets, key=lambda k: within_eq[k])
-            within_eq[top_b] = round(within_eq[top_b] + diff, 1)
+            top_b = max(EXPOSURE_BUCKETS, key=lambda k: overall[k])
+            overall[top_b] = round(overall[top_b] + diff, 2)
+        return overall
+
+
+def _normalize_plan_midpoints(
+    target_ranges: dict[str, float | RangeDict],
+) -> dict[str, float]:
+    """Return bucket midpoints that sum to exactly 100%.
+
+    Adjustment order (per user rules):
+    - If total < 100: add to Large Cap up to its max, then Mid Cap up to its max.
+    - If total > 100: subtract from Mid Cap down to its min, then Large Cap down to its min.
+    - Stop as soon as the total hits 100%; never adjust beyond range bounds.
+    """
+    mids = {b: _range_midpoint(target_ranges.get(b, 0.0)) for b in EXPOSURE_BUCKETS}
+    total = round(sum(mids.values()), 2)
+
+    if abs(total - 100.0) < 0.01:
+        return mids
+
+    if total < 100.0:
+        gap = round(100.0 - total, 2)
+        # Large Cap first, up to its max
+        lc_max = _as_range(target_ranges.get("Large Cap", 0.0))["max"]
+        add_lc = min(gap, lc_max - mids["Large Cap"])
+        mids["Large Cap"] = round(mids["Large Cap"] + add_lc, 2)
+        gap = round(gap - add_lc, 2)
+        if gap > 0.01:
+            mc_max = _as_range(target_ranges.get("Mid Cap", 0.0))["max"]
+            add_mc = min(gap, mc_max - mids["Mid Cap"])
+            mids["Mid Cap"] = round(mids["Mid Cap"] + add_mc, 2)
+            gap = round(gap - add_mc, 2)
     else:
-        within_eq = {"Large Cap": 50.0, "Mid Cap": 25.0, "Small Cap": 15.0, "International": 10.0}
-    return eq_total, within_eq
+        gap = round(total - 100.0, 2)
+        # Mid Cap first, down to its min
+        mc_min = _as_range(target_ranges.get("Mid Cap", 0.0))["min"]
+        sub_mc = min(gap, mids["Mid Cap"] - mc_min)
+        mids["Mid Cap"] = round(mids["Mid Cap"] - sub_mc, 2)
+        gap = round(gap - sub_mc, 2)
+        if gap > 0.01:
+            lc_min = _as_range(target_ranges.get("Large Cap", 0.0))["min"]
+            sub_lc = min(gap, mids["Large Cap"] - lc_min)
+            mids["Large Cap"] = round(mids["Large Cap"] - sub_lc, 2)
+            gap = round(gap - sub_lc, 2)
 
-
-def _two_tier_to_overall(target_eq_pct: float, within_eq_pct: dict[str, float]) -> dict[str, float]:
-    """Combine (target_equity_pct, within_equity_100_pct) into overall portfolio EXPOSURE_BUCKETS."""
-    eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
-    eq_f = max(0.0, min(100.0, float(target_eq_pct)))
-    debt_f = round(100.0 - eq_f, 2)
-    overall = {
-        b: round(eq_f * (float(within_eq_pct.get(b, 0.0) or 0.0) / 100.0), 2)
-        for b in eq_buckets
-    }
-    overall["Debt & Arbitrage"] = debt_f
-    diff = round(100.0 - sum(overall.values()), 2)
-    if diff != 0.0:
-        top_b = max(EXPOSURE_BUCKETS, key=lambda k: overall[k])
-        overall[top_b] = round(overall[top_b] + diff, 2)
-    return overall
+    return mids
 
 
 def _exposure_to_fund_buckets(
-    exp_weights: dict[str, float], cur_fund_bucket_mv: dict[str, float]
+    exp_weights: dict[str, float | RangeDict], cur_fund_bucket_mv: dict[str, float]
 ) -> dict[str, float]:
-    """Map 5 exposure targets back into the 7 BUCKETS expected by Tab 4 rebalancing."""
+    """Map 5 exposure targets back into the 7 BUCKETS expected by Tab 4 rebalancing.
+
+    Accepts both flat floats and {min, max} range dicts — ranges are collapsed
+    to their midpoint for rebalancing math.
+    """
     fund_w = {b: 0.0 for b in BUCKETS}
     for b in ("Large Cap", "Mid Cap", "Small Cap", "International"):
-        fund_w[b] = round(float(exp_weights.get(b, 0.0) or 0.0), 2)
-    da_target = float(exp_weights.get("Debt & Arbitrage", 0.0) or 0.0)
+        fund_w[b] = round(_range_midpoint(exp_weights.get(b, 0.0)), 2)
+    da_target = round(_range_midpoint(exp_weights.get("Debt & Arbitrage", 0.0)), 2)
     cur_debt = float(cur_fund_bucket_mv.get("Debt", 0.0) or 0.0)
     cur_arb = float(cur_fund_bucket_mv.get("Arbitrage", 0.0) or 0.0)
     debt_share = (cur_debt / (cur_debt + cur_arb)) if (cur_debt + cur_arb) > 0 else 0.5
@@ -2997,15 +3193,29 @@ def _ai_recommend_allocation(
     horizon: int,
     target_return: float,
     ctx: AppContext,
-    existing_plan: dict[str, float] | None = None,
+    existing_plan: dict[str, float | RangeDict] | None = None,
     actual_pct: dict[str, float] | None = None,
     drift_pct: dict[str, float] | None = None,
     liquidity_buffer_lakh: float = 0.0,
     goals_notes: str = "",
     total_mf: float = 0.0,
-    family_plan: dict[str, float] | None = None,
+    family_plan: dict[str, float | RangeDict] | None = None,
+    target_ranges: dict[str, float | RangeDict] | None = None,
+    sip_entries: list[dict] | None = None,
+    stp_entries: list[dict] | None = None,
+    sip_stp_flow: dict[str, float] | None = None,
+    projected_exp_mv: dict[str, float] | None = None,
+    projected_exp_pct: dict[str, float] | None = None,
+    harvest_rows: list[dict] | None = None,
+    stp_adjustments: list[dict] | None = None,
 ) -> tuple[dict[str, float], str, dict[str, str], bool]:
-    """Review Existing Two-Tier MF Allocation Plan vs. Actual Look-Through Exposure."""
+    """Review Existing Two-Tier MF Allocation Plan vs. Actual Look-Through Exposure.
+
+    Also weighs the user's target RANGE (min–max per bucket), active SIPs/STPs,
+    the 12-month projected position (current + systematic flows), specific
+    fund-level LTCG harvesting candidates, and specific STP adjustment
+    recommendations so the advice is concrete and fund-specific.
+    """
     alloc = _rule_based_target_allocation_with_liquidity(
         age,
         risk,
@@ -3032,35 +3242,45 @@ def _ai_recommend_allocation(
     )
     debt_act = round(100.0 - eq_act, 1)
 
+    def _fmt(v: float | RangeDict) -> str:
+        r = _as_range(v)
+        if r["min"] == r["max"]:
+            return f"{r['min']:.1f}%"
+        return f"{r['min']:.0f}–{r['max']:.0f}%"
+
     if existing_plan:
         eq_plan, within_eq_plan = _overall_to_two_tier(existing_plan)
-        debt_plan = round(100.0 - eq_plan, 1)
-        eq_gap_vs_bench = round(eq_plan - eq_sug, 1)
-        eq_drift_vs_act = round(eq_plan - eq_act, 1)
+        eq_plan_mid = _range_midpoint(eq_plan) if isinstance(eq_plan, dict) else float(eq_plan)
+        eq_gap_vs_bench = round(eq_plan_mid - eq_sug, 1)
+        eq_drift_vs_act = round(eq_plan_mid - eq_act, 1)
         cap_notes = []
         for cap in ("Large Cap", "Mid Cap", "Small Cap", "International"):
-            d_cap = round(within_eq_plan[cap] - within_eq_act[cap], 1)
+            p_cap = within_eq_plan[cap]
+            p_cap_mid = _range_midpoint(p_cap) if isinstance(p_cap, dict) else float(p_cap)
+            a_cap = within_eq_act[cap]
+            d_cap = round(p_cap_mid - a_cap, 1)
             if abs(d_cap) >= 2.0:
                 direction = "underweight" if d_cap > 0 else "overweight"
                 cap_notes.append(
                     f"{cap} is {abs(d_cap):.1f}pp {direction} within equity "
-                    f"({within_eq_act[cap]:.1f}% actual vs. {within_eq_plan[cap]:.1f}% plan)"
+                    f"({a_cap:.1f}% actual vs. {_fmt(p_cap)} plan)"
                 )
         cap_summary = "; ".join(cap_notes) if cap_notes else "within-equity cap weights are closely aligned with actuals"
         fam_note = ""
         if family_plan:
             fam_eq, _ = _overall_to_two_tier(family_plan)
+            fam_eq_mid = _range_midpoint(fam_eq) if isinstance(fam_eq, dict) else float(fam_eq)
             fam_note = (
-                f" Compared to the overall Family policy ({fam_eq:.1f}% : {100.0 - fam_eq:.1f}%), "
-                f"this scope is {eq_plan - fam_eq:+.1f}pp on Equity."
+                f" Compared to the overall Family policy ({fam_eq_mid:.1f}% : {100.0 - fam_eq_mid:.1f}%), "
+                f"this scope is {eq_plan_mid - fam_eq_mid:+.1f}pp on Equity."
             )
         critique = (
-            f"**1. Asset Class Ratio & Goal Fit (Equity : Debt & Arbitrage):** Your plan sets **{eq_plan:.1f}% : {debt_plan:.1f}%** "
+            f"**1. Asset Class Ratio & Goal Fit (Equity : Debt & Arbitrage):** Your plan sets **{_fmt(eq_plan)}** "
             f"(vs. actual look-through **{eq_act:.1f}% : {debt_act:.1f}%**, drift {eq_drift_vs_act:+.1f}pp on Equity) "
             f"and sits {eq_gap_vs_bench:+.1f}pp vs. the {eq_sug:.1f}% : {debt_sug:.1f}% goal-calibrated benchmark.{fam_note}\n\n"
             f"**2. Within-Equity Cap & International Split (100% Equity Sleeve):** Your target split is "
-            f"**{within_eq_plan['Large Cap']:.1f}% Large / {within_eq_plan['Mid Cap']:.1f}% Mid / "
-            f"{within_eq_plan['Small Cap']:.1f}% Small / {within_eq_plan['International']:.1f}% International**. "
+            f"**{_fmt(within_eq_plan['Large Cap'])} Large / {_fmt(within_eq_plan['Mid Cap'])} Mid / "
+            f"{_fmt(within_eq_plan['Small Cap'])} Small / {_fmt(within_eq_plan['International'])} International**. "
             f"Currently, {cap_summary}.\n\n"
             f"**3. Compounding & Tax-Aware Execution:** Reaching a higher corpus target in the shortest feasible window "
             f"relies on high equity compounding plus steady SIP step-ups rather than holding excess debt; harvest up to "
@@ -3083,17 +3303,59 @@ def _ai_recommend_allocation(
         "2) Evaluate ONLY Tier 1 (Equity vs. Debt & Arbitrage %) and Tier 2 (Within-Equity = 100% split across "
         "Large Cap, Mid Cap, Small Cap, International) against the user's current corpus, horizon, risk, and goal. "
         "3) Do NOT invoke or mimic a trade execution engine, do NOT output JSON/key-value tables or 'cash_available', "
-        "and format your advice in 3 concise, high-signal bullet points (Equity:Debt & Goal Math, Within-Equity Split, and Tax-Aware Execution)."
+        "and format your advice in 3 concise, high-signal bullet points (Equity:Debt & Goal Math, Within-Equity Split, and Tax-Aware Execution). "
+        "4) Weigh the user's target RANGE (min–max % per bucket), their active SIPs/STPs (monthly ₹ per bucket), and the "
+        "12-month projected exposure (current corpus plus systematic flows). If the projected position lands outside the "
+        "target range, prefer redirecting future SIPs/STPs and tax-free LTCG trims over immediate taxable sells; never "
+        "suggest selling purely to hit a midpoint when the projection stays within range."
     )
     eq_p_v, w_p_v = _overall_to_two_tier(existing_plan) if existing_plan else (eq_act, within_eq_act)
+    eq_p_v_mid = _range_midpoint(eq_p_v) if isinstance(eq_p_v, dict) else float(eq_p_v)
+    # --- SIP/STP + 1-year projection context for the AI advisor ---
+    _sip_monthly = sum(float(e.get("amount") or 0.0) for e in (sip_entries or []))
+    _stp_monthly = sum(float(e.get("amount") or 0.0) for e in (stp_entries or []))
+    _flow = sip_stp_flow or {b: 0.0 for b in EXPOSURE_BUCKETS}
+    _flow_desc = "; ".join(
+        f"{b}: ₹{_flow.get(b, 0.0):,.0f}/mo" for b in EXPOSURE_BUCKETS if abs(_flow.get(b, 0.0)) >= 1.0
+    ) or "₹0/mo (no material systematic flows)"
+    _proj_desc = "; ".join(
+        f"{b} {projected_exp_pct.get(b, 0.0):.1f}%" for b in EXPOSURE_BUCKETS
+    ) if projected_exp_pct else "n/a"
+    _range_flags = []
+    if target_ranges and projected_exp_pct:
+        for b in EXPOSURE_BUCKETS:
+            r = _as_range(target_ranges.get(b, 0.0))
+            pc = projected_exp_pct.get(b, 0.0)
+            flag = "within" if r["min"] - 0.5 <= pc <= r["max"] + 0.5 else "BREACH"
+            _range_flags.append(f"{b} {pc:.1f}% (range {r['min']:.0f}–{r['max']:.0f}%): {flag}")
+    _range_desc = "; ".join(_range_flags) if _range_flags else "no target range set"
+
+    # Fund-level harvesting summary for AI context
+    _harvest_desc = "; ".join(
+        f"{r['Scheme']} ({r['Bucket']}): redeem {r['Units to redeem']} units @ ₹{r['NAV ₹']} = ₹{r['Proceeds ₹']:,.0f}, gain ₹{r['Gain ₹']:,.0f}"
+        for r in (harvest_rows or [])
+    ) or "no specific lots within ₹1.25L LTCG cap"
+
+    # STP adjustment summary for AI context
+    _stp_desc = "; ".join(
+        f"{r['Source → Dest']} ({r['Bucket']}): ₹{r['Current ₹/mo']:,.0f}/mo → ₹{r['Recommended ₹/mo']:,.0f}/mo ({r['Change ₹/mo']:+,.0f}/mo)"
+        for r in (stp_adjustments or [])
+    ) or "no STP changes needed"
+
     user_prompt = (
         f"Scope: {person_label} | Current MF Corpus: ₹{total_mf:,.0f} (Direct equity excluded)\n"
         f"Profile: Age {age}, Risk {risk}, Horizon {horizon} yrs, Target Return {target_return}% p.a., Liquidity Buffer ₹{liquidity_buffer_lakh:.1f}L\n"
         f"User Goal & Notes (future wealth objective, NOT current cash): {goals_notes or 'None'}\n"
         f"Actual Look-Through: {eq_act:.1f}% Equity : {debt_act:.1f}% Debt & Arbitrage | Within-Equity (100%): {within_eq_act}\n"
-        f"User Existing Plan: {eq_p_v:.1f}% Equity : {100.0 - eq_p_v:.1f}% Debt & Arbitrage | Within-Equity (100%): {w_p_v}\n"
+        f"User Existing Plan: {eq_p_v_mid:.1f}% Equity : {100.0 - eq_p_v_mid:.1f}% Debt & Arbitrage | Within-Equity (100%): {w_p_v}\n"
         f"Family Policy (if individual scope): {family_plan or 'N/A (Family scope)'}\n"
-        f"Goal-Calibrated Benchmark: {eq_sug:.1f}% Equity : {debt_sug:.1f}% Debt & Arbitrage | Within-Equity (100%): {within_eq_sug}"
+        f"Goal-Calibrated Benchmark: {eq_sug:.1f}% Equity : {debt_sug:.1f}% Debt & Arbitrage | Within-Equity (100%): {within_eq_sug}\n"
+        f"Target range (min–max % per bucket): {target_ranges or 'None set'}\n"
+        f"Active SIPs/STPs (monthly ₹ per bucket): {_flow_desc} | total SIP ₹{_sip_monthly:,.0f}/mo, STP ₹{_stp_monthly:,.0f}/mo\n"
+        f"Projected exposure in 12 months (current + SIP/STP flows): {_proj_desc}\n"
+        f"Projected vs target range: {_range_desc}\n"
+        f"Fund-level LTCG harvest candidates (specific lots, tax-free within ₹1.25L): {_harvest_desc}\n"
+        f"STP adjustment recommendations (specific pairs, ₹/mo): {_stp_desc}\n"
     )
     llm_reply = _call_direct_advisor_llm(sys_prompt, user_prompt)
     if llm_reply:
@@ -3103,19 +3365,279 @@ def _ai_recommend_allocation(
     return alloc, rationale, {"critique": critique}, used_llm
 
 
+def _bucket_flow_from_sips_stps(
+    sip_entries: list[dict],
+    stp_entries: list[dict],
+    bucket_by_code: dict[str, str],
+) -> dict[str, float]:
+    """Aggregate monthly SIP/STP flow (₹) per EXPOSURE_BUCKET.
+
+    SIPs are new external money into the destination scheme's bucket.
+    STPs recycle money within the portfolio: outflow from a non-equity
+    source (Debt & Arbitrage) reduces Debt & Arbitrage, inflow into an
+    equity/hybrid destination tops up that bucket.  Hybrid flows are split
+    65% Large Cap / 35% Debt & Arbitrage, mirroring
+    _build_tax_aware_rebalance_plan.  Unmapped buckets are ignored.
+    """
+    flow = {b: 0.0 for b in EXPOSURE_BUCKETS}
+
+    def _add(bucket: str, amt: float) -> None:
+        if bucket in ("Large Cap", "Mid Cap", "Small Cap", "International"):
+            flow[bucket] += amt
+        elif bucket in ("Debt", "Arbitrage"):
+            flow["Debt & Arbitrage"] += amt
+        elif bucket == "Hybrid":
+            flow["Large Cap"] += amt * 0.65
+            flow["Debt & Arbitrage"] += amt * 0.35
+
+    for e in (sip_entries or []):
+        code = str(e.get("scheme_code") or "").strip().upper()
+        b = bucket_by_code.get(code, "")
+        if b:
+            _add(b, float(e.get("amount") or 0.0))
+
+    for e in (stp_entries or []):
+        amt = float(e.get("amount") or 0.0)
+        src = str(e.get("source_code") or "").strip().upper()
+        dst = str(e.get("dest_code") or "").strip().upper()
+        sb = bucket_by_code.get(src, "")
+        db = bucket_by_code.get(dst, "")
+        if sb:
+            _add(sb, -amt)  # source bucket depleted (typically Debt & Arbitrage)
+        if db:
+            _add(db, amt)  # destination bucket topped up (equity / hybrid)
+
+    return {b: round(v, 2) for b, v in flow.items()}
+
+
+def _project_position_1yr(
+    actual_exp_mv: dict[str, float],
+    monthly_flow_by_bucket: dict[str, float],
+) -> dict[str, float]:
+    """Project each exposure bucket's value 12 months ahead.
+
+    Flow-only projection: current market value plus 12 months of the current
+    SIP/STP run-rate.  No market-return assumption is applied, so the figure
+    conservatively reflects where fresh systematic investing alone takes the
+    portfolio — the basis for forward-looking rebalancing.
+    """
+    return {
+        b: round(
+            float(actual_exp_mv.get(b, 0.0)) + 12.0 * float(monthly_flow_by_bucket.get(b, 0.0)),
+            2,
+        )
+        for b in EXPOSURE_BUCKETS
+    }
+
+
+def _bucket_to_exposure(b: str) -> str:
+    """Map a 7-bucket label to an EXPOSURE_BUCKET label."""
+    if b in ("Debt", "Arbitrage"):
+        return "Debt & Arbitrage"
+    if b == "Hybrid":
+        return "Large Cap"  # hybrid equity sleeve approximates large cap
+    return b
+
+
+def _monthly_from_stp_matches(
+    entries: list[dict], all_dates: list[str], all_amounts: list[float]
+) -> float:
+    """Compute monthly STP total from individual match entries.
+
+    Uses the same frequency-aware logic as Section 1's STP table:
+    groups matches by amount, infers frequency from date gaps within each
+    amount group, then sums monthly amounts.
+    """
+    if not entries or not all_amounts:
+        return 0.0
+    if not all_dates:
+        # No dates available — sum amounts as monthly total
+        return sum(all_amounts)
+
+    # Group entries by rounded amount
+    amt_to_entries: dict[float, list[dict]] = {}
+    for e in entries:
+        amt = round(float(e.get("amount", 0) or 0), -2)
+        amt_to_entries.setdefault(amt, []).append(e)
+
+    amounts_unique = sorted(amt_to_entries.keys())
+
+    if len(amounts_unique) > 1:
+        counts = [len(amt_to_entries[a]) for a in amounts_unique]
+        if max(counts) > min(counts) * 2:
+            # Different amounts with different frequencies → sum individually
+            total = 0.0
+            for amt in amounts_unique:
+                grp = amt_to_entries[amt]
+                grp_dates = [e.get("first_date", "") for e in grp if e.get("first_date")]
+                try:
+                    f_d = datetime.fromisoformat(grp_dates[0][:10])
+                    l_d = datetime.fromisoformat(grp_dates[-1][:10])
+                except (TypeError, ValueError):
+                    total += amt * len(grp)
+                    continue
+                if len(grp) <= 1 or l_d <= f_d:
+                    total += amt * len(grp)
+                    continue
+                ag = (l_d - f_d).days / (len(grp) - 1)
+                if ag <= 10:
+                    total += amt * 4
+                elif ag <= 20:
+                    total += amt * 2
+                elif ag <= 45:
+                    total += amt
+                elif ag <= 100:
+                    total += amt / 3
+                else:
+                    total += amt * 30 / ag
+            return total
+
+    # Same frequency → use average amount with overall date range
+    avg_amount = sum(all_amounts) / len(all_amounts)
+    try:
+        f_d = datetime.fromisoformat(all_dates[0][:10])
+        l_d = datetime.fromisoformat(all_dates[-1][:10])
+    except (TypeError, ValueError):
+        return avg_amount * len(all_amounts)
+    if len(all_dates) <= 1 or l_d <= f_d:
+        return avg_amount * len(all_amounts)
+    ag = (l_d - f_d).days / (len(all_dates) - 1)
+    if ag <= 10:
+        return avg_amount * 4
+    if ag <= 20:
+        return avg_amount * 2
+    if ag <= 45:
+        return avg_amount
+    if ag <= 100:
+        return avg_amount / 3
+    return avg_amount * 30 / ag
+
+
+def _compute_stp_adjustments(
+    rows: list[dict],
+    stp_entries: list[dict],
+    projected_exp_pct: dict[str, float],
+    target_ranges: dict[str, float | RangeDict],
+    proj_total: float,
+) -> list[dict]:
+    """Recommend STP amount changes so 12-month projected exposure stays in target range.
+
+    - Projected above max → reduce inflow STPs into that bucket.
+    - Projected below min → increase inflow STPs into that bucket.
+    Uses Section 1's frequency-aware monthly STP calculation.
+    One row per destination fund (consolidated across all source funds).
+    Bucket is looked up from rows by matching scheme_code to dest_code.
+    """
+    adjustments: list[dict] = []
+    if not stp_entries or proj_total <= 0:
+        return adjustments
+
+    # Build code→bucket lookup from rows
+    code_to_bucket: dict[str, str] = {}
+    for r in (rows or []):
+        code = str(r.get("scheme_code") or "").strip().upper()
+        b = r.get("bucket")
+        if code and b:
+            code_to_bucket[code] = b
+
+    # Group STPs by destination fund name
+    stps_by_dest_fund: dict[str, list[dict]] = {}
+    for e in (stp_entries or []):
+        dest_name = str(e.get("dest") or "").strip()
+        dest_code = str(e.get("dest_code") or "").strip().upper()
+        if not dest_name or not dest_code:
+            continue
+        stps_by_dest_fund.setdefault(dest_name, []).append(e)
+
+    for dest_name, entries in stps_by_dest_fund.items():
+        # Look up bucket from rows by matching dest_code to scheme_code
+        dest_code = str(entries[0].get("dest_code") or "").strip().upper()
+        bucket = code_to_bucket.get(dest_code)
+        if not bucket:
+            continue
+        b = _bucket_to_exposure(bucket)
+        if b not in EXPOSURE_BUCKETS:
+            continue
+        r = _as_range(target_ranges.get(b, 0.0))
+        pp = float(projected_exp_pct.get(b, 0.0))
+
+        # Calculate total current monthly STP into this fund using frequency-aware logic
+        # (same logic as Section 1's STP table: group matches by date gaps)
+        all_dates = [e.get("first_date", "") for e in entries if e.get("first_date")]
+        all_amounts = [float(e.get("amount", 0) or 0) for e in entries]
+        monthly_total = _monthly_from_stp_matches(entries, all_dates, all_amounts)
+
+        if monthly_total <= 0:
+            continue
+
+        if pp > r["max"] + 0.5:
+            # Above max: reduce inflow
+            excess_pct = pp - r["max"]
+            excess_value = excess_pct / 100.0 * proj_total
+            monthly_reduction = excess_value / 12.0
+            if monthly_reduction <= 0:
+                continue
+            recommended_total = max(0.0, monthly_total - monthly_reduction)
+            adjustments.append({
+                "Destination Fund": dest_name,
+                "Bucket": b,
+                "Current STP ₹/mo": round(monthly_total, 0),
+                "Recommended STP ₹/mo": round(recommended_total, 0),
+                "Recommended STP ₹/yr": round(recommended_total * 12, 0),
+                "Change STP ₹/mo": round(recommended_total - monthly_total, 0),
+                "Change STP ₹/yr": round((recommended_total - monthly_total) * 12, 0),
+                "Reason": f"Projected {pp:.1f}% above max {r['max']:.1f}%",
+            })
+        elif pp < r["min"] - 0.5:
+            # Below min: increase inflow
+            shortfall_pct = r["min"] - pp
+            shortfall_value = shortfall_pct / 100.0 * proj_total
+            monthly_increase = shortfall_value / 12.0
+            if monthly_increase <= 0:
+                continue
+            recommended_total = monthly_total + monthly_increase
+            adjustments.append({
+                "Destination Fund": dest_name,
+                "Bucket": b,
+                "Current STP ₹/mo": round(monthly_total, 0),
+                "Recommended STP ₹/mo": round(recommended_total, 0),
+                "Recommended STP ₹/yr": round(recommended_total * 12, 0),
+                "Change STP ₹/mo": round(recommended_total - monthly_total, 0),
+                "Change STP ₹/yr": round((recommended_total - monthly_total) * 12, 0),
+                "Reason": f"Projected {pp:.1f}% below min {r['min']:.1f}%",
+            })
+    return adjustments
+
+
 def _build_tax_aware_rebalance_plan(
     rows: list[dict],
     actual_exp_mv: dict[str, float],
-    target_exp_pct: dict[str, float],
+    target_exp_pct: dict[str, float | RangeDict],
     total_mf: float,
     ltcg_exempt_limit: float = 1_25_000.0,
-) -> tuple[list[dict], dict[str, float]]:
+    projected_exp_mv: dict[str, float] | None = None,
+    sip_stp_flow: dict[str, float] | None = None,
+    ctx: AppContext | None = None,
+    mf_txs: list[dict] | None = None,
+    end_date: date | None = None,
+) -> tuple[list[dict], dict[str, float], list[dict]]:
     """Compute a buy-biased, LTCG-capped (₹1.25L) rebalancing plan across EXPOSURE_BUCKETS.
 
     - Overweight buckets: only sell up to the amount whose proportional unrealized gain
       stays within ``ltcg_exempt_limit`` (₹1.25L); hold the rest to avoid taxable LTCG.
     - Underweight buckets: allocate harvested proceeds + fresh capital / SIPs proportionally
       to close the shortfall without forced taxable selling.
+
+    When ``projected_exp_mv`` is supplied (current + 12 months of SIP/STP flows), drift
+    and targets are computed against the projected 12-month position so the plan is
+    forward-looking about where systematic investing takes the portfolio.  LTCG/gain math
+    still uses current lots (what can actually be sold today).
+
+    When ``ctx``, ``mf_txs`` and ``end_date`` are supplied, also returns fund-level
+    ``harvest_rows`` naming specific schemes/lots to redeem within the LTCG exemption.
+
+    Accepts both flat floats and {min, max} range dicts in ``target_exp_pct`` — ranges
+    are collapsed to their midpoint for rebalancing math.
     """
     bucket_mv_sum = {b: 0.0 for b in EXPOSURE_BUCKETS}
     bucket_gain_sum = {b: 0.0 for b in EXPOSURE_BUCKETS}
@@ -3149,15 +3671,38 @@ def _build_tax_aware_rebalance_plan(
     drifts = {}
     target_mvs = {}
 
+    # Forward-looking basis: 12-month projected position (current + SIP/STP flows)
+    # when available, else current actuals.  This is what drift/actions are based on.
+    plan_basis = projected_exp_mv if projected_exp_mv is not None else actual_exp_mv
+
+    # Projected share of total per bucket — used both to scale target values to the
+    # projected portfolio and to skip trades for any bucket whose projection already
+    # sits inside its target range.
+    proj_total = sum(float(v) for v in (projected_exp_mv or {}).values()) if projected_exp_mv else 0.0
+    proj_pct = {
+        b: round(float(projected_exp_mv.get(b, 0.0)) / proj_total * 100.0, 1)
+        if projected_exp_mv else 0.0
+        for b in EXPOSURE_BUCKETS
+    }
+
     for b in EXPOSURE_BUCKETS:
-        act = float(actual_exp_mv.get(b, 0.0))
-        tgt = float(total_mf) * float(target_exp_pct.get(b, 0.0)) / 100.0
+        act = float(plan_basis.get(b, 0.0))
+        tgt_pct = _range_midpoint(target_exp_pct.get(b, 0.0))
+        # When a projection is supplied, target values scale with the projected
+        # portfolio so a % range stays meaningful as SIPs/STPs grow the corpus.
+        tgt_base = proj_total if projected_exp_mv is not None else float(total_mf)
+        tgt = tgt_base * tgt_pct / 100.0
         target_mvs[b] = tgt
         drifts[b] = tgt - act
 
+    # Sell from the most overweight bucket first so allocation drift is
+    # corrected before tax efficiency is considered.  Within the LTCG cap,
+    # the bucket that needs the most selling (Small Cap with a 40L drift)
+    # gets priority over a less-overweight bucket (Large Cap) even if the
+    # latter has a lower gain ratio.
     overweight_buckets = sorted(
         [b for b in EXPOSURE_BUCKETS if drifts[b] < -1.0],
-        key=lambda k: gain_ratio[k],
+        key=lambda k: (drifts[k], gain_ratio[k]),
     )
     for b in overweight_buckets:
         overweight_amt = abs(drifts[b])
@@ -3179,10 +3724,24 @@ def _build_tax_aware_rebalance_plan(
 
     table_rows = []
     for b in EXPOSURE_BUCKETS:
-        act = float(actual_exp_mv.get(b, 0.0))
+        act = float(plan_basis.get(b, 0.0))  # projected 12-mo position when supplied
         tgt = target_mvs[b]
         drift = drifts[b]
-        if drift < -1.0:
+
+        # If the projected position already sits inside the target range,
+        # skip ALL rebalancing trades for this bucket (no sells, no buys).
+        _in_range = False
+        if projected_exp_mv is not None:
+            _r = _as_range(target_exp_pct.get(b, 0.0))
+            _pp = proj_pct[b]
+            _in_range = _r["min"] - 0.5 <= _pp <= _r["max"] + 0.5
+
+        if _in_range:
+            sell_amt = 0.0
+            buy_harvest = 0.0
+            fresh_buy = 0.0
+            action = "Within Range (No Trade)"
+        elif drift < -1.0:
             sell_amt = sells_by_bucket[b]
             held_amt = max(0.0, abs(drift) - sell_amt)
             action = (
@@ -3206,9 +3765,10 @@ def _build_tax_aware_rebalance_plan(
 
         table_rows.append({
             "Exposure Bucket": b,
-            "Actual ₹": round(act, 0),
+            "Actual ₹ (Today)": round(float(actual_exp_mv.get(b, 0.0)), 0),
+            "Projected ₹ (12 mo)": round(act, 0),
             "Target ₹": round(tgt, 0),
-            "Drift ₹": round(drift, 0),
+            "Drift ₹ (vs 12-mo projected)": round(drift, 0),
             "Action": action,
             "Tax-Free Sell ₹": round(sell_amt, 0),
             "Est. LTCG ₹": round(est_ltcg_by_bucket[b], 0),
@@ -3222,7 +3782,76 @@ def _build_tax_aware_rebalance_plan(
         "total_fresh_buy": round(sum(r["Fresh Buy / SIP ₹"] for r in table_rows), 0),
         "ltcg_limit": ltcg_exempt_limit,
     }
-    return table_rows, summary
+
+    # ---- Fund-level harvesting: specific schemes/lots to redeem within LTCG cap ----
+    harvest_rows: list[dict] = []
+    if ctx is not None and mf_txs is not None and end_date is not None:
+        try:
+            all_lots = _lot_tax_rows(ctx, rows, mf_txs, end_date) or []
+        except Exception:  # noqa: BLE001
+            all_lots = []
+        # Overweight equity buckets eligible for tax-free LTCG harvest
+        equity_overweight = {
+            b for b in EXPOSURE_BUCKETS
+            if b in ("Large Cap", "Mid Cap", "Small Cap", "International")
+            and drifts.get(b, 0.0) < -1.0
+        }
+        if equity_overweight:
+            candidates = [
+                l for l in all_lots
+                if l.get("bucket") in equity_overweight
+                and str(l.get("tax_category") or "").startswith("Equity LTCG")
+                and float(l.get("gain_if_redeemed") or 0) > 0
+            ]
+            # Harvest lowest gain-per-unit lots first → more units per ₹ of exemption
+            candidates.sort(key=lambda l: float(l.get("gain_per_unit") or 0))
+            remaining_ltcg = {b: float(est_ltcg_by_bucket.get(b, 0.0)) for b in equity_overweight}
+            sell_target = {b: float(sells_by_bucket.get(b, 0.0)) for b in equity_overweight}
+            # Aggregate by scheme so each fund appears once with total one-time harvest
+            harvest_agg: dict[str, dict] = {}
+            for lot in candidates:
+                b = lot["bucket"]
+                if sell_target.get(b, 0.0) <= 0 or remaining_ltcg.get(b, 0.0) <= 0:
+                    continue
+                nav = float(lot.get("nav") or 0)
+                units = float(lot.get("units") or 0)
+                gpu = float(lot.get("gain_per_unit") or 0)
+                if nav <= 0 or units <= 0:
+                    continue
+                target_amt = sell_target[b]
+                ltcg_space = remaining_ltcg[b]
+                lot_proceeds = units * nav
+                lot_gain = units * gpu
+                if lot_proceeds <= target_amt and lot_gain <= ltcg_space:
+                    redeem_units = units
+                else:
+                    units_by_ltcg = ltcg_space / gpu if gpu > 0 else 0.0
+                    units_by_target = target_amt / nav if nav > 0 else 0.0
+                    redeem_units = min(units_by_ltcg, units_by_target, units)
+                if redeem_units <= 0:
+                    continue
+                proceeds = redeem_units * nav
+                gain = redeem_units * gpu
+                sell_target[b] -= proceeds
+                remaining_ltcg[b] -= gain
+                scheme = lot.get("scheme_name") or lot.get("scheme_code")
+                if scheme not in harvest_agg:
+                    harvest_agg[scheme] = {
+                        "Scheme": scheme,
+                        "Bucket": b,
+                        "Units to redeem": 0.0,
+                        "NAV ₹": round(nav, 2),
+                        "Proceeds ₹": 0.0,
+                        "Gain ₹": 0.0,
+                        "Tax ₹ (within exemption)": 0.0,
+                    }
+                h = harvest_agg[scheme]
+                h["Units to redeem"] = round(h["Units to redeem"] + redeem_units, 4)
+                h["Proceeds ₹"] = round(h["Proceeds ₹"] + proceeds, 0)
+                h["Gain ₹"] = round(h["Gain ₹"] + gain, 0)
+            harvest_rows = list(harvest_agg.values())
+
+    return table_rows, summary, harvest_rows
 
 
 def _render_section2_ai_target(ctx: AppContext) -> None:
@@ -3232,7 +3861,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         "Step A: Set Equity vs. Debt & Arbitrage (100%). Step B: Split Equity across Caps & International (100%).",
     )
 
-    rows, _nav, _gains, _total_cost, total_mf, _mf_txs = _scheme_rows(ctx)
+    rows, _nav, _gains, _total_cost, total_mf, mf_txs = _scheme_rows(ctx)
     if not rows:
         st.info("Add MF data to set a target allocation.")
         return
@@ -3277,13 +3906,36 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         actual_eq_pct, actual_within_eq = _overall_to_two_tier(actual_exp_pct)
         actual_debt_pct = round(100.0 - actual_eq_pct, 1)
 
+    # --- SIP / STPS: infer active systematic flows and project where they take
+    # the portfolio in 12 months (flow-only, no market-return assumption). ---
+    bucket_by_code = {
+        str(r.get("scheme_code") or "").strip().upper(): r.get("bucket")
+        for r in rows
+        if r.get("scheme_code")
+    }
+    sip_entries, stp_entries = _active_stp_sip_entries(mf_txs, bucket_by_code)
+    monthly_flow_by_bucket = _bucket_flow_from_sips_stps(sip_entries, stp_entries, bucket_by_code)
+    projected_exp_mv = _project_position_1yr(actual_exp_mv, monthly_flow_by_bucket)
+    _proj_total = sum(projected_exp_mv.values()) or 0.0
+    projected_exp_pct = (
+        {b: round(projected_exp_mv[b] / _proj_total * 100.0, 1) for b in EXPOSURE_BUCKETS}
+        if _proj_total
+        else {b: 0.0 for b in EXPOSURE_BUCKETS}
+    )
+    _sip_monthly = sum(float(e.get("amount") or 0.0) for e in (sip_entries or []))
+    _stp_monthly = sum(float(e.get("amount") or 0.0) for e in (stp_entries or []))
+    # Initialized here so they're available for the AI Review button even if
+    # the Tax-Aware button hasn't been clicked yet.
+    harvest_rows: list[dict] = []
+    stp_adj: list[dict] = []
+
     cur_fund_bucket_mv = {b: 0.0 for b in BUCKETS}
     for r in rows:
         b = r.get("bucket")
         if b in cur_fund_bucket_mv:
             cur_fund_bucket_mv[b] += float(r.get("market_value") or 0.0)
 
-    def _parse_saved(raw_plan: dict | None) -> tuple[dict[str, float] | None, str]:
+    def _parse_saved(raw_plan: dict | None) -> tuple[dict[str, float | RangeDict] | None, str]:
         if not isinstance(raw_plan, dict):
             return None, ""
         ts = str(raw_plan.get("updated_at") or "")[:10]
@@ -3311,10 +3963,10 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     if saved_weights:
         suffix = f" (updated {saved_updated_at})" if saved_updated_at else ""
         st.success(f"Loaded saved MF exposure plan for **{person_scope}**{suffix}.")
-        base_overall = {b: float(saved_weights.get(b, 0.0)) for b in EXPOSURE_BUCKETS}
+        base_overall = {b: saved_weights.get(b, 0.0) for b in EXPOSURE_BUCKETS}
     else:
         st.info(f"No saved MF exposure plan for **{person_scope}** — pre-populated from Section 1 look-through actuals.")
-        base_overall = {b: float(actual_exp_pct.get(b, 0.0)) for b in EXPOSURE_BUCKETS}
+        base_overall = {b: actual_exp_pct.get(b, 0.0) for b in EXPOSURE_BUCKETS}
 
     if person_scope != "All people" and family_weights:
         fam_eq, fam_within = _overall_to_two_tier(family_weights)
@@ -3336,81 +3988,117 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     # live edits regardless of commit timing. ---
     def _sync_within_eq(bucket: str) -> None:
         key = f"mf_tier2_eq_{slug}_{bucket}"
+        st.session_state["mf_within_eq"].setdefault(bucket, 0.0)
         st.session_state["mf_within_eq"][bucket] = float(st.session_state.get(key, 0.0))
 
-    if "mf_within_eq" not in st.session_state:
-        st.session_state["mf_within_eq"] = {
-            b: float(base_within_eq.get(b, 0.0)) for b in eq_buckets
-        }
+    # Initialize range-based session state (backward-compat with flat mf_within_eq)
+    if "mf_eq_range" not in st.session_state:
+        # base_eq_pct can be float or RangeDict; base_within_eq values can be float or RangeDict
+        beq = _as_range(base_eq_pct) if isinstance(base_eq_pct, dict) else {"min": float(base_eq_pct), "max": float(base_eq_pct)}
+        st.session_state["mf_eq_range"] = beq
+    if "mf_within_eq_range" not in st.session_state:
+        st.session_state["mf_within_eq_range"] = {}
+        for b in eq_buckets:
+            bw = base_within_eq.get(b, 0.0)
+            st.session_state["mf_within_eq_range"][b] = (
+                _as_range(bw) if isinstance(bw, dict) else {"min": float(bw), "max": float(bw)}
+            )
 
-    # Tier 1: Equity vs Debt & Arbitrage (Total = 100%)
+    # --- Keep legacy flat mf_within_eq in sync for any downstream readers ---
+    if "mf_within_eq" not in st.session_state:
+        st.session_state["mf_within_eq"] = {}
+    for b in eq_buckets:
+        st.session_state["mf_within_eq"][b] = _range_midpoint(st.session_state["mf_within_eq_range"].get(b, 0.0))
+
+    # Tier 1: Equity vs Debt & Arbitrage (Total = 100%) — now a range
     st.markdown("**Step A — Asset Class Split (Total = 100.0%)**")
     t1_c1, t1_c2, t1_c3, t1_c4 = st.columns(4)
     with t1_c1:
-        planned_eq_pct = float(
-            st.number_input(
-                "Target Equity (%)",
-                min_value=0.0,
-                max_value=100.0,
-                value=float(base_eq_pct),
-                step=1.0,
-                key=f"mf_tier1_eq_{slug}",
-            )
+        st.markdown("**Equity Range (% of portfolio)**")
+        eq_min = st.number_input(
+            "Equity Min %",
+            min_value=0.0,
+            max_value=100.0,
+            value=float(st.session_state["mf_eq_range"]["min"]),
+            step=1.0,
+            key=f"mf_tier1_eq_min_{slug}",
         )
-    planned_debt_pct = round(100.0 - planned_eq_pct, 1)
+        eq_max = st.number_input(
+            "Equity Max %",
+            min_value=0.0,
+            max_value=100.0,
+            value=float(st.session_state["mf_eq_range"]["max"]),
+            step=1.0,
+            key=f"mf_tier1_eq_max_{slug}",
+        )
+    planned_eq_range = {"min": round(eq_min, 1), "max": round(eq_max, 1)}
+    st.session_state["mf_eq_range"] = planned_eq_range
+    planned_debt_range = {"min": round(100.0 - planned_eq_range["max"], 1), "max": round(100.0 - planned_eq_range["min"], 1)}
     with t1_c2:
-        st.metric("Target Debt & Arbitrage (%)", f"{planned_debt_pct:.1f}%")
+        st.metric("Target Debt & Arbitrage (% range)", f"{planned_debt_range['min']:.1f}–{planned_debt_range['max']:.1f}%")
     with t1_c3:
         st.metric("Actual Look-Through Eq : Debt", f"{actual_eq_pct:.1f}% : {actual_debt_pct:.1f}%")
     with t1_c4:
         st.metric("MF Corpus (Scope)", _fmt_inr_l_cr(total_mf))
 
-    # Tier 2: Within-Equity Cap & International Split (Equity Sleeve = 100%)
-    st.markdown("**Step B — Within-Equity Allocation (Equity Sleeve = 100.0%)**")
+    # Tier 2: Within-Equity Cap & International Split (Equity Sleeve = 100%) — now ranges
+    st.markdown("**Step B — Within-Equity Allocation (Equity Sleeve = 100%)**")
     cols_eq = st.columns(4)
-    planned_within_eq: dict[str, float] = {}
+    planned_within_eq_range: dict[str, RangeDict] = {}
     for idx, b in enumerate(eq_buckets):
-        key = f"mf_tier2_eq_{slug}_{b}"
         with cols_eq[idx]:
-            planned_within_eq[b] = float(
-                st.number_input(
-                    f"{b} (% of Equity)",
-                    min_value=0.0,
-                    max_value=100.0,
-                    value=float(st.session_state["mf_within_eq"].get(b, base_within_eq.get(b, 0.0))),
-                    step=1.0,
-                    key=key,
-                    on_change=lambda bucket=b: _sync_within_eq(bucket),
-                )
+            st.markdown(f"**{b} (% of Equity)**")
+            w_min = st.number_input(
+                f"{b} Min %",
+                min_value=0.0,
+                max_value=100.0,
+                value=float(st.session_state["mf_within_eq_range"].get(b, {}).get("min", 0.0)),
+                step=1.0,
+                key=f"mf_tier2_eq_min_{slug}_{b}",
             )
-        # Mirror widget value into session-state dict so the drift table and
-        # button handler always read a committed value.
-        st.session_state["mf_within_eq"][b] = planned_within_eq[b]
-        eff_pct = round(planned_eq_pct * planned_within_eq[b] / 100.0, 2)
-        st.caption(f"Overall portfolio: **{eff_pct:.2f}%** (Actual within-Eq: {actual_within_eq[b]:.1f}%)")
+            w_max = st.number_input(
+                f"{b} Max %",
+                min_value=0.0,
+                max_value=100.0,
+                value=float(st.session_state["mf_within_eq_range"].get(b, {}).get("max", 0.0)),
+                step=1.0,
+                key=f"mf_tier2_eq_max_{slug}_{b}",
+            )
+        planned_within_eq_range[b] = {"min": round(w_min, 1), "max": round(w_max, 1)}
+        st.session_state["mf_within_eq_range"][b] = planned_within_eq_range[b]
+        # Keep legacy flat in sync
+        st.session_state["mf_within_eq"][b] = _range_midpoint(planned_within_eq_range[b])
+        eff_mid = round(_range_midpoint(planned_eq_range) * _range_midpoint(planned_within_eq_range[b]) / 100.0, 2)
+        st.caption(f"Overall portfolio (midpoint): **{eff_mid:.2f}%** (Actual within-Eq: {actual_within_eq[b]:.1f}%)")
 
-    within_eq_sum = round(sum(planned_within_eq.values()), 1)
-    is_valid_plan = (within_eq_sum == 100.0)
-    existing_plan_pct = _two_tier_to_overall(planned_eq_pct, planned_within_eq)
+    # Validate: within-equity mins should sum ≤ 100 and maxs should sum ≥ 100
+    within_eq_min_sum = _ranges_sum_min(planned_within_eq_range)
+    within_eq_max_sum = _ranges_sum_max(planned_within_eq_range)
+    is_valid_plan = (within_eq_min_sum <= 100.0 <= within_eq_max_sum)
+    existing_plan_pct = _two_tier_to_overall(planned_eq_range, planned_within_eq_range)
+    # Normalize plan midpoints to sum to exactly 100% (Large Cap first, then Mid Cap)
+    existing_plan_pct_mid = _normalize_plan_midpoints(existing_plan_pct)
 
     c_val, c_save, c_use = st.columns([0.34, 0.33, 0.33])
     with c_val:
         st.metric(
-            "Within-Equity Total %",
-            f"{within_eq_sum:.1f}%",
-            delta="Valid (100% of Equity)" if is_valid_plan else f"{within_eq_sum - 100.0:+.1f}% vs 100%",
+            "Within-Equity Total % (Min–Max)",
+            f"{within_eq_min_sum:.1f}–{within_eq_max_sum:.1f}%",
+            delta="Valid (brackets 100%)" if is_valid_plan else f"Range [{within_eq_min_sum:.1f}, {within_eq_max_sum:.1f}] does not bracket 100%",
         )
     with c_save:
         st.markdown("")
         if st.button("Save Existing Plan", key="save_existing_plan_btn", use_container_width=True):
             if not is_valid_plan:
-                st.warning(f"Within-Equity splits sum to {within_eq_sum}%. Adjust them to 100.0% before saving.")
+                st.warning(
+                    f"Within-Equity min sum {within_eq_min_sum}% / max sum {within_eq_max_sum}% must bracket 100.0%. Adjust ranges before saving."
+                )
             else:
                 try:
                     save_allocation_plan(person_scope, existing_plan_pct, datetime.now(UTC).isoformat())
                 except TypeError:
                     save_allocation_plan(person_scope, existing_plan_pct)
-                st.success(f"Saved MF two-tier exposure plan for {person_scope}!")
+                st.success(f"Saved MF two-tier exposure plan (ranges) for {person_scope}!")
                 st.rerun()
     with c_use:
         st.markdown("")
@@ -3418,10 +4106,12 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             "Use Existing Plan for Rebalancing",
             key="use_existing_plan_btn",
             use_container_width=True,
-            help="Maps your two-tier exposure targets into Tab 4 Tax-Aware Rebalancing.",
+            help="Maps your two-tier exposure targets into Tab 4 Tax-Aware Rebalancing (uses range midpoints).",
         ):
             if not is_valid_plan:
-                st.warning(f"Within-Equity splits sum to {within_eq_sum}%. Adjust them to 100.0% first.")
+                st.warning(
+                    f"Within-Equity min sum {within_eq_min_sum}% / max sum {within_eq_max_sum}% must bracket 100.0% first."
+                )
             else:
                 st.session_state["mf_target_allocation"] = _exposure_to_fund_buckets(
                     existing_plan_pct, cur_fund_bucket_mv
@@ -3438,31 +4128,56 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     for b in eq_buckets:
         actual_amt = actual_exp_mv[b]
         act_within_p = actual_within_eq[b]
-        plan_within_p = planned_within_eq.get(b, 0.0)
-        plan_amt = total_mf * existing_plan_pct.get(b, 0.0) / 100.0 if total_mf else 0.0
+        plan_r = _as_range(planned_within_eq_range.get(b, 0.0))
+        plan_mid = _range_midpoint(plan_r)
+        plan_amt_mid = total_mf * existing_plan_pct_mid.get(b, 0.0) / 100.0 if total_mf else 0.0
+        within_range = plan_r["min"] - 0.5 <= act_within_p <= plan_r["max"] + 0.5
         drift_rows.append({
             "Equity Bucket": b,
             "Actual Within-Eq %": round(act_within_p, 1),
-            "Plan Within-Eq %": round(plan_within_p, 1),
+            "Plan Within-Eq % (Min–Max)": f"{plan_r['min']:.1f}–{plan_r['max']:.1f}%",
+            "Plan Mid %": round(plan_mid, 1),
             "Actual ₹": round(actual_amt, 0),
-            "Plan Target ₹": round(plan_amt, 0),
-            "Drift % (Within-Eq)": round(plan_within_p - act_within_p, 1),
-            "Drift ₹": round(plan_amt - actual_amt, 0),
+            "Plan Target ₹ (Mid)": round(plan_amt_mid, 0),
+            "Within Plan Range?": "✅ Yes" if within_range else "❌ No",
+            "Drift ₹ (vs Mid)": round(plan_amt_mid - actual_amt, 0),
         })
     st.markdown(
         "###### Current Look-Through Actual (Matches Section 1 Pie) vs. Existing Plan Drift — Equity Sleeve (Within-Equity = 100%)"
     )
     ui.safe_dataframe(pd.DataFrame(drift_rows), empty_message="No exposure data.")
 
+    # ---- SIP/STP forward look: where systematic investing takes the portfolio ----
+    _has_sys = bool(sip_entries or stp_entries)
+    if _has_sys:
+        proj_vs_range = []
+        for b in EXPOSURE_BUCKETS:
+            r = _as_range(existing_plan_pct.get(b, 0.0))
+            p = projected_exp_pct.get(b, 0.0)
+            within = r["min"] - 0.5 <= p <= r["max"] + 0.5
+            proj_vs_range.append(f"{b} {p:.1f}%{' ✅ in target range' if within else ' ❌ outside target range'}")
+        st.info(
+            f"Person: **{person_scope}** — Active systematic flows — "
+            f"SIPs: ₹{_sip_monthly:,.0f}/mo across {len(sip_entries)} scheme(s); "
+            f"STPs: ₹{_stp_monthly:,.0f}/mo across {len(stp_entries)} pair(s). "
+            "Projected exposure in 12 months (current + SIP/STP flows, no market return assumed): "
+            + "; ".join(proj_vs_range)
+            + ". The rebalancing plan below is based on this projected position."
+        )
+    else:
+        st.caption("No active SIPs/STPs inferred — the plan uses your current position (12-month projection equals today's actuals).")
+
     if st.button(
         "Tax-Aware Rebalancing Plan (₹1.25L LTCG Cap · Buy-First)",
         key="sec2_tax_aware_rebalance_btn",
         type="primary",
         use_container_width=True,
-        help="Avoids selling overweight funds beyond the ₹1.25L LTCG exemption and rebalances primarily by buying underweight buckets.",
+        help="Avoids selling overweight funds beyond the ₹1.25L LTCG exemption and rebalances primarily by buying underweight buckets. Uses range midpoints as targets and accounts for your active SIPs/STPs over the next 12 months.",
     ):
         if not is_valid_plan:
-            st.warning(f"Within-Equity splits sum to {within_eq_sum}%. Adjust them to 100.0% first.")
+            st.warning(
+                f"Within-Equity min sum {within_eq_min_sum}% / max sum {within_eq_max_sum}% must bracket 100.0% first."
+            )
         else:
             st.session_state["mf_target_allocation"] = _exposure_to_fund_buckets(
                 existing_plan_pct, cur_fund_bucket_mv
@@ -3470,15 +4185,65 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             st.session_state["sec2_show_tax_rebalance"] = True
 
     if st.session_state.get("sec2_show_tax_rebalance") and is_valid_plan:
-        rebal_rows, rebal_sum = _build_tax_aware_rebalance_plan(
-            rows, actual_exp_mv, existing_plan_pct, total_mf, ltcg_exempt_limit=1_25_000.0
+        rebal_rows, rebal_sum, harvest_rows = _build_tax_aware_rebalance_plan(
+            rows,
+            actual_exp_mv,
+            existing_plan_pct,
+            total_mf,
+            ltcg_exempt_limit=1_25_000.0,
+            projected_exp_mv=projected_exp_mv,
+            sip_stp_flow=monthly_flow_by_bucket,
+            ctx=ctx,
+            mf_txs=mf_txs,
+            end_date=_target_date,
         )
         st.markdown("###### Tax-Aware Rebalancing Plan (Max ₹1.25L LTCG Harvest + Buy-First Top-Up)")
+        st.caption(
+            "Drift/actions measured against your 12-month projected position (current + SIP/STP flows); "
+            "LTCG sell caps use lots you actually hold today. "
+            f"Systematic run-rate: SIPs ₹{_sip_monthly:,.0f}/mo, STPs ₹{_stp_monthly:,.0f}/mo."
+        )
         r1, r2, r3 = st.columns(3)
         r1.metric("Tax-Free Sell (LTCG Harvest)", _fmt_inr_l_cr(rebal_sum["total_tax_free_sell"]))
         r2.metric("Est. Realized LTCG (Cap ₹1.25L)", f"₹{rebal_sum['total_est_ltcg']:,.0f}")
         r3.metric("Fresh Buy / SIP Required", _fmt_inr_l_cr(rebal_sum["total_fresh_buy"]))
         ui.safe_dataframe(pd.DataFrame(rebal_rows), empty_message="No rebalancing actions needed.")
+
+        # ---- Fund-level harvesting: specific schemes/lots to redeem ----
+        if harvest_rows:
+            st.markdown(
+                f"###### Fund-Level LTCG Harvesting (Specific Lots, Tax-Free Within ₹1.25L) — {person_scope}"
+            )
+            st.caption(
+                "Redeem these specific lots to raise the tax-free sell amount above. "
+                "Sorted by lowest gain-per-unit first so you redeem more units per ₹ of exemption. "
+                "The ₹1.25L LTCG exemption is per PAN per FY — this plan is scoped to your person. "
+                "Direct equity holdings (if any) are not included in this MF page's tax calculation; "
+                "consider them separately for your overall LTCG position."
+            )
+            ui.safe_dataframe(pd.DataFrame(harvest_rows), empty_message="No lots to harvest.")
+            st.success(
+                f"Total fund-level harvest: ₹{sum(r['Proceeds ₹'] for r in harvest_rows):,.0f} "
+                f"(realized LTCG ₹{sum(r['Gain ₹'] for r in harvest_rows):,.0f}, within ₹1.25L exemption)."
+            )
+        else:
+            st.caption("No LTCG-eligible lots available for tax-free harvesting in overweight buckets.")
+
+        # ---- STP adjustment recommendations ----
+        stp_adj = _compute_stp_adjustments(
+            rows, stp_entries, projected_exp_pct, existing_plan_pct, _proj_total
+        )
+        if stp_adj:
+            st.markdown(
+                f"###### STP Adjustment Recommendations (to land inside target range in 12 months) — {person_scope}"
+            )
+            st.caption(
+                "Adjust the STP amount into each destination fund so your projected 12-month "
+                "exposure stays within your target min–max range. One row per destination fund."
+            )
+            ui.safe_dataframe(pd.DataFrame(stp_adj), empty_message="No STP adjustments needed.")
+        elif _has_sys:
+            st.caption("Your projected 12-month exposure is already within target ranges — no STP changes needed.")
 
 
     # ===================================================================
@@ -3523,7 +4288,10 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             key="mf_goals_constraints",
         )
 
-    drift_pct = {b: round(existing_plan_pct.get(b, 0.0) - actual_exp_pct[b], 1) for b in EXPOSURE_BUCKETS}
+    drift_pct = {
+        b: round(existing_plan_pct_mid.get(b, 0.0) - actual_exp_pct[b], 1)
+        for b in EXPOSURE_BUCKETS
+    }
 
     # ===================================================================
     # STAGE 3: AI Review of Existing Plan vs. Actual Exposure
@@ -3545,6 +4313,14 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             goals_notes=goals_constraints,
             total_mf=total_mf,
             family_plan=family_weights,
+            target_ranges=existing_plan_pct_mid,
+            sip_entries=sip_entries,
+            stp_entries=stp_entries,
+            sip_stp_flow=monthly_flow_by_bucket,
+            projected_exp_mv=projected_exp_mv,
+            projected_exp_pct=projected_exp_pct,
+            harvest_rows=harvest_rows,
+            stp_adjustments=stp_adj,
         )
         mapped_fund_alloc = _exposure_to_fund_buckets(suggested_exp, cur_fund_bucket_mv)
         st.session_state["mf_target_allocation"] = mapped_fund_alloc
@@ -3575,25 +4351,33 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         f"Method: {'LLM (copilot backend)' if st.session_state.get('mf_target_used_llm') else 'Deterministic rule-based glide path'}"
     )
 
-    sug_eq, sug_within_eq = _overall_to_two_tier(suggested_exp)
-    plan_eq, plan_within_eq = _overall_to_two_tier(plan_pct)
-    act_eq, act_within_eq = _overall_to_two_tier(actual_pct)
+    _sug_eq, sug_within_eq = _overall_to_two_tier(suggested_exp)
+    _plan_eq, plan_within_eq = _overall_to_two_tier(plan_pct)
+    _act_eq, act_within_eq = _overall_to_two_tier(actual_pct)
 
     comparison_rows = []
     for b in EXPOSURE_BUCKETS:
-        actual_p = float(actual_pct.get(b, 0.0))
-        plan_p = float(plan_pct.get(b, 0.0))
-        suggested_p = float(suggested_exp.get(b, 0.0))
+        actual_p = _range_midpoint(actual_pct.get(b, 0.0))
+        plan_p = _range_midpoint(plan_pct.get(b, 0.0))
+        suggested_p = _range_midpoint(suggested_exp.get(b, 0.0))
         suggested_amt = total_mf * suggested_p / 100.0 if total_mf else 0.0
         if b in eq_buckets:
-            within_cmp = f"{act_within_eq[b]:.1f}% / {plan_within_eq[b]:.1f}% / {sug_within_eq[b]:.1f}%"
+            def _within_disp(v):
+                r = _as_range(v)
+                if r["min"] == r["max"]:
+                    return f"{r['min']:.1f}%"
+                return f"{r['min']:.0f}–{r['max']:.0f}%"
+            within_cmp = f"{_within_disp(act_within_eq[b])} / {_within_disp(plan_within_eq[b])} / {_within_disp(sug_within_eq[b])}"
         else:
             within_cmp = "— (Debt Sleeve)"
+        # Plan range display
+        plan_r = _as_range(plan_pct.get(b, 0.0))
+        plan_range_disp = f"{plan_r['min']:.0f}–{plan_r['max']:.0f}%" if plan_r["min"] != plan_r["max"] else f"{plan_r['min']:.1f}%"
         comparison_rows.append({
             "Exposure Bucket": b,
             "Within-Eq (Act/Plan/AI)": within_cmp,
             "Actual Overall %": round(actual_p, 1),
-            "Plan Overall %": round(plan_p, 1),
+            "Plan Overall %": plan_range_disp,
             "AI Overall %": round(suggested_p, 1),
             "AI Suggested ₹": round(suggested_amt, 0),
             "Change vs. Plan %": round(suggested_p - plan_p, 1),

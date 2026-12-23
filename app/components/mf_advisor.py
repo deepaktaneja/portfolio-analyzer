@@ -456,13 +456,15 @@ def build_mf_advisor_context(ctx: AppContext) -> str:
     drift_lines = []
     for b in hr.BUCKETS:
         cur_p = cur_bucket_pct.get(b, 0.0)
-        tgt_p = float(target_alloc.get(b, 0.0))
+        tgt_v = target_alloc.get(b, 0.0)
+        tgt_p = hr._range_midpoint(tgt_v)
         diff_p = round(cur_p - tgt_p, 2)
         diff_inr = round((diff_p / 100.0) * total_mv, 0)
         diff_l = diff_inr / 1e5
         cur_l = cur_bucket_mv[b] / 1e5
+        tgt_disp = hr._range_display(tgt_v)
         drift_lines.append(
-            f"  - {b}: Current {cur_p:.1f}% (Rs {cur_l:.2f} L) vs Target {tgt_p:.1f}% | Drift {diff_p:+.1f}% (Rs {diff_l:+.2f} L)"
+            f"  - {b}: Current {cur_p:.1f}% (Rs {cur_l:.2f} L) vs Target {tgt_disp} | Drift {diff_p:+.1f}% (Rs {diff_l:+.2f} L)"
         )
 
     # Tab 3: Backtester tweaked allocation
