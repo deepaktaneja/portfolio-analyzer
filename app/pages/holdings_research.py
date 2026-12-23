@@ -3559,17 +3559,19 @@ def _compute_stp_adjustments(
         if code and b:
             code_to_bucket[code] = b
 
-    # Group STPs by (source_code, dest_code, person_name) — same as Section 1
-    stps_by_pair: dict[tuple[str, str, str], list[dict]] = {}
+    # Group STPs by (source_code, dest_code, person_name, rounded_amount)
+    # so each STP pair+amount gets its own row, matching Section 1's granularity.
+    stps_by_pair: dict[tuple[str, str, str, float], list[dict]] = {}
     for e in (stp_entries or []):
         src_code = str(e.get("source_code") or "").strip().upper()
         dst_code = str(e.get("dest_code") or "").strip().upper()
         person = str(e.get("person_name") or "").strip()
+        amt = round(float(e.get("amount", 0) or 0), -2)
         if not src_code or not dst_code:
             continue
-        stps_by_pair.setdefault((src_code, dst_code, person), []).append(e)
+        stps_by_pair.setdefault((src_code, dst_code, person, amt), []).append(e)
 
-    for (src_code, dst_code, person), entries in stps_by_pair.items():
+    for (src_code, dst_code, person, amt), entries in stps_by_pair.items():
         # Look up bucket from rows by matching dest_code to scheme_code
         bucket = code_to_bucket.get(dst_code)
         if not bucket:
