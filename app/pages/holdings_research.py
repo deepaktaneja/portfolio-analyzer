@@ -2481,27 +2481,36 @@ def _render_active_stp_sip_section(
         amount_counts = {amt: len(info["amount_dates"][amt]) for amt in amounts}
         max_count = max(amount_counts.values())
         min_count = min(amount_counts.values())
+
+        # Split by amount so each STP pair+amount gets its own row
         if len(amounts) > 1 and max_count > min_count * 2:
-            # Different amounts appear with different frequencies → treat as
-            # separate STPs and sum their monthly amounts.
-            for amt in amounts:
+            # Different amounts with differe            # Different amounts with differe            #r amt in amounts:
                 amt_dates = sorted(info["amount_dates"][amt])
                 _, amt_monthly = _frequency_and_monthly(
                     amt_dates[0], amt_dates[-1], len(amt_dates), amt
                 )
-                monthly_total += amt_monthly
-                freq, _ = _frequency_and_monthly(
+                monthly_total = amt_monthly
+                all_freqs = {_frequency_and_monthly(
                     amt_dates[0], amt_dates[-1], len(amt_dates), amt
-                )
-                all_freqs.add(freq)
-        else:
-            # Same frequency for all amounts → use average amount.
-            avg_amount = sum(amounts) / len(amounts)
-            freq, monthly = _frequency_and_monthly(
-                dates[0], dates[-1], len(dates), avg_amount
-            )
-            monthly_total = monthly
-            all_freqs = {freq}
+                )[0]}
+                stp_rows.append({
+                    "Person": info.get("person_name", ""),
+                    "From (Source)": info["source"],
+                    "To (Destination)": info["dest"],
+                    "Tranche (₹)": f"₹{amt:,.0f}",
+                    "Frequency": ", ".join(sorted(all_freqs)) if all_freqs else "—",
+                    "Est. Monthly (₹)": round(monthly_total),
+                })
+                total_stp_monthly += monthly_total
+                continue
+
+        # Same frequency for all amounts → use average amount.
+        avg_amount = sum(amounts) / len(amounts)
+        freq, monthly = _frequency_and_monthly(
+            dates[0], dates[-1], len(dates), avg_amount
+        )
+        monthly_total = monthly
+        all_freqs = {freq}
         total_stp_monthly += monthly_total
         stp_rows.append({
             "Person": info.get("person_name", ""),
@@ -2509,7 +2518,7 @@ def _render_active_stp_sip_section(
             "To (Destination)": info["dest"],
             "Tranche (₹)": display_amount,
             "Frequency": ", ".join(sorted(all_freqs)) if all_freqs else "—",
-            "Est. Monthly (₹)": round(monthly),
+            "Est. Monthly (₹)": round(monthly_total),
         })
 
     total_sys = round(total_sip_monthly + total_stp_monthly, 2)
