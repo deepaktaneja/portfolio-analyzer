@@ -3424,6 +3424,59 @@ def _bucket_flow_from_sips_stps(
     return {b: round(v, 2) for b, v in flow.items()}
 
 
+def _stp_flow_by_bucket(
+    stp_entries: list[dict],
+    bucket_by_code: dict[str, str],
+) -> dict[str, float]:
+    """Monthly STP inflow amount per exposure bucket (destination side).
+
+    Groups STP entries by (source_code, dest_code, person_name, amount) — the
+    same granularity as Section 1's STP table — computes the frequency-aware
+    monthly run-rate for each group via ``_monthly_from_stp_matches``, and
+    attributes it to the destination scheme's bucket.  Outflows from a Debt /
+    Arbitrage source reduce that bucket; Hybrid destinations split 65% Large
+    Cap / 35% Debt & Arbitrage.
+
+    Returns {bucket: monthly_stp_amount} for Large Cap, Mid Cap, Small Cap,
+    International, Debt & Arbitrage.
+    """
+    flow = {b: 0.0 for b in EXPOSURE_BUCKETS}
+
+    def _add(bucket: str, amt: float) -> None:
+        if bucket in ("Large Cap", "Mid Cap", "Small Cap", "International"):
+            flow[bucket] += amt
+        elif bucket in ("Debt", "Arbitrage"):
+            flow["Debt & Arbitrage"] += amt
+        elif bucket == "Hybrid":
+            flow["Large Cap"] += amt * 0.65
+            flow["Debt & Arbitrage"] += amt * 0.35
+
+    # Group by (source_code, dest_code, person_name, amount) — matches
+    # Section 1's per-pair+amount granularity and _compute_stp_adjustments.
+    groups: dict[tuple[str, str, str, float], list[dict]] = {}
+    for e in (stp_entries or []):
+        src_code = str(e.get("source_code") or "").strip().upper()
+        dst_code = str(e.get("dest_code") or "").strip().upper()
+        person = str(e.get("person_name") or "").strip()
+        amt = round(float(e.get("amount", 0) or 0), -2)
+        if not src_code or not dst_code:
+            continue
+        groups.setdefault((src_code, dst_code, person, amt), []).append(e)
+
+    for (src_code, dst_code, person, amt), entries in groups.items():
+        monthly_total = _monthly_from_stp_matches(entries)
+        if monthly_total <= 0:
+            continue
+        sb = bucket_by_code.get(src_code, "")
+        db = bucket_by_code.get(dst_code, "")
+        if sb:
+            _add(sb, -monthly_total)   # source bucket depleted
+        if db:
+            _add(db, monthly_total)    # destination bucket topped up
+
+    return {b: round(v, 2) for b, v in flow.items()}
+
+
 def _project_position_1yr(
     actual_exp_mv: dict[str, float],
     monthly_flow_by_bucket: dict[str, float],
@@ -3655,6 +3708,7 @@ def _build_tax_aware_rebalance_plan(
     ltcg_exempt_limit: float = 1_25_000.0,
     projected_exp_mv: dict[str, float] | None = None,
     sip_stp_flow: dict[str, float] | None = None,
+    stp_flow_by_bucket: dict[str, float] | None = None,
     ctx: AppContext | None = None,
     mf_txs: list[dict] | None = None,
     end_date: date | None = None,
@@ -3812,6 +3866,8 @@ def _build_tax_aware_rebalance_plan(
             "Est. LTCG ₹": round(est_ltcg_by_bucket[b], 0),
             "Buy via Harvest ₹": round(buy_harvest, 0),
             "Fresh Buy / SIP ₹": round(fresh_buy, 0),
+            "Monthly STP ₹": round(float((stp_flow_by_bucket or {}).get(b, 0.0)), 0),
+            "Yearly STP ₹": round(float((stp_flow_by_bucket or {}).get(b, 0.0)) * 12, 0),
         })
 
     summary = {
@@ -3962,6 +4018,9 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     )
     _sip_monthly = sum(float(e.get("amount") or 0.0) for e in (sip_entries or []))
     _stp_monthly = sum(float(e.get("amount") or 0.0) for e in (stp_entries or []))
+    # Per-bucket monthly STP run-rate (destination-side bucket attribution)
+    # for display in the Tax-Aware Rebalancing table (monthly × 12 = yearly).
+    stp_flow_by_bucket = _stp_flow_by_bucket(stp_entries, bucket_by_code)
     # Initialized here so they're available for the AI Review button even if
     # the Tax-Aware button hasn't been clicked yet.
     harvest_rows: list[dict] = []
@@ -4231,6 +4290,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             ltcg_exempt_limit=1_25_000.0,
             projected_exp_mv=projected_exp_mv,
             sip_stp_flow=monthly_flow_by_bucket,
+            stp_flow_by_bucket=stp_flow_by_bucket,
             ctx=ctx,
             mf_txs=mf_txs,
             end_date=_target_date,
