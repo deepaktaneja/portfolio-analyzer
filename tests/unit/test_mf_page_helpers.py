@@ -920,8 +920,8 @@ def test_compute_stp_adjustments_reduce_when_above_max():
     proj_total = 100000.0
 
     adj = _compute_stp_adjustments(rows, stp_entries, projected_exp_pct, target_ranges, proj_total)
-    assert len(adj) == 2  # one row per destination fund (2 different funds)
-    dest_funds = {a["Destination Fund"] for a in adj}
+    assert len(adj) == 2  # one row per STP pair (2 different source funds)
+    dest_funds = {a["Dest Fund"] for a in adj}
     assert dest_funds == {"HDFC Large Cap", "ICICI Large Cap"}
     for a in adj:
         assert a["Bucket"] == "Large Cap"
@@ -948,7 +948,7 @@ def test_compute_stp_adjustments_increase_when_below_min():
     adj = _compute_stp_adjustments(rows, stp_entries, projected_exp_pct, target_ranges, proj_total)
     assert len(adj) == 1
     assert adj[0]["Bucket"] == "Mid Cap"
-    assert adj[0]["Destination Fund"] == "HDFC Mid Cap"
+    assert adj[0]["Dest Fund"] == "HDFC Mid Cap"
     assert adj[0]["Change STP ₹/mo"] > 0  # increase
     assert adj[0]["Recommended STP ₹/mo"] > adj[0]["Current STP ₹/mo"]
 

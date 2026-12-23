@@ -3544,7 +3544,7 @@ def _compute_stp_adjustments(
     - Projected above max → reduce inflow STPs into that bucket.
     - Projected below min → increase inflow STPs into that bucket.
     Uses Section 1's frequency-aware monthly STP calculation.
-    One row per destination fund (consolidated across all source funds).
+    One row per STP pair (source_code → dest_code), matching Section 1's table.
     Bucket is looked up from rows by matching scheme_code to dest_code.
     """
     adjustments: list[dict] = []
@@ -3559,19 +3559,19 @@ def _compute_stp_adjustments(
         if code and b:
             code_to_bucket[code] = b
 
-    # Group STPs by destination fund name
-    stps_by_dest_fund: dict[str, list[dict]] = {}
+    # Group STPs by (source_code, dest_code, person_name) — same as Section 1
+    stps_by_pair: dict[tuple[str, str, str], list[dict]] = {}
     for e in (stp_entries or []):
-        dest_name = str(e.get("dest") or "").strip()
-        dest_code = str(e.get("dest_code") or "").strip().upper()
-        if not dest_name or not dest_code:
+        src_code = str(e.get("source_code") or "").strip().upper()
+        dst_code = str(e.get("dest_code") or "").strip().upper()
+        person = str(e.get("person_name") or "").strip()
+        if not src_code or not dst_code:
             continue
-        stps_by_dest_fund.setdefault(dest_name, []).append(e)
+        stps_by_pair.setdefault((src_code, dst_code, person), []).append(e)
 
-    for dest_name, entries in stps_by_dest_fund.items():
+    for (src_code, dst_code, person), entries in stps_by_pair.items():
         # Look up bucket from rows by matching dest_code to scheme_code
-        dest_code = str(entries[0].get("dest_code") or "").strip().upper()
-        bucket = code_to_bucket.get(dest_code)
+        bucket = code_to_bucket.get(dst_code)
         if not bucket:
             continue
         b = _bucket_to_exposure(bucket)
@@ -3580,12 +3580,13 @@ def _compute_stp_adjustments(
         r = _as_range(target_ranges.get(b, 0.0))
         pp = float(projected_exp_pct.get(b, 0.0))
 
-        # Calculate total current monthly STP into this fund using frequency-aware logic
-        # (same logic as Section 1's STP table: group matches by date gaps)
+        # Monthly total for this STP pair using frequency-aware logic
         monthly_total = _monthly_from_stp_matches(entries)
-
         if monthly_total <= 0:
             continue
+
+        src_name = entries[0].get("source", src_code)
+        dst_name = entries[0].get("dest", dst_code)
 
         if pp > r["max"] + 0.5:
             # Above max: reduce inflow
@@ -3596,8 +3597,10 @@ def _compute_stp_adjustments(
                 continue
             recommended_total = max(0.0, monthly_total - monthly_reduction)
             adjustments.append({
-                "Destination Fund": dest_name,
+                "Source Fund": src_name,
+                "Dest Fund": dst_name,
                 "Bucket": b,
+                "Person": person or "—",
                 "Current STP ₹/mo": round(monthly_total, 0),
                 "Recommended STP ₹/mo": round(recommended_total, 0),
                 "Recommended STP ₹/yr": round(recommended_total * 12, 0),
@@ -3614,8 +3617,10 @@ def _compute_stp_adjustments(
                 continue
             recommended_total = monthly_total + monthly_increase
             adjustments.append({
-                "Destination Fund": dest_name,
+                "Source Fund": src_name,
+                "Dest Fund": dst_name,
                 "Bucket": b,
+                "Person": person or "—",
                 "Current STP ₹/mo": round(monthly_total, 0),
                 "Recommended STP ₹/mo": round(recommended_total, 0),
                 "Recommended STP ₹/yr": round(recommended_total * 12, 0),
@@ -4255,8 +4260,8 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 f"###### STP Adjustment Recommendations (to land inside target range in 12 months) — {person_scope}"
             )
             st.caption(
-                "Adjust the STP amount into each destination fund so your projected 12-month "
-                "exposure stays within your target min–max range. One row per destination fund."
+                "Adjust the STP amount into each source→destination pair so your projected 12-month "
+                "exposure stays within your target min–max range. One row per STP pair (same as Section 1)."
             )
             ui.safe_dataframe(pd.DataFrame(stp_adj), empty_message="No STP adjustments needed.")
         elif _has_sys:
