@@ -3599,6 +3599,22 @@ def _monthly_from_stp_matches(entries: list[dict]) -> float:
 
     return total_monthly
 
+def _rebalance_stp_rows_keep_active(
+    adjustments: list[dict],
+    min_keep_ratio: float = 1.0,
+) -> list[dict]:
+    """Apply keep-active floor to STP adjustment rows."""
+    for adj in adjustments:
+        current = float(adj.get("Current STP ₹/mo", 0) or 0)
+        recommended = float(adj.get("Recommended STP ₹/mo", 0) or 0)
+        floor = current * min_keep_ratio
+        if recommended < floor:
+            adj["Recommended STP ₹/mo"] = round(floor, 0)
+            adj["Recommended STP ₹/yr"] = round(floor * 12, 0)
+            adj["Change STP ₹/mo"] = round(floor - current, 0)
+            adj["Change STP ₹/yr"] = round((floor - current) * 12, 0)
+    return adjustments
+
 def _compute_stp_adjustments(
     rows: list[dict],
     stp_entries: list[dict],
@@ -3658,13 +3674,8 @@ def _compute_stp_adjustments(
         dst_name = entries[0].get("dest", dst_code)
 
         if pp > r["max"] + 0.5:
-            # Above max: reduce inflow
-            excess_pct = pp - r["max"]
-            excess_value = excess_pct / 100.0 * proj_total
-            monthly_reduction = excess_value / 12.0
-            if monthly_reduction <= 0:
-                continue
-            recommended_total = max(0.0, monthly_total - monthly_reduction)
+            # Above max: keep STP active (no forced stop)
+            recommended_total = monthly_total
             adjustments.append({
                 "Source Fund": src_name,
                 "Dest Fund": dst_name,
@@ -3675,7 +3686,7 @@ def _compute_stp_adjustments(
                 "Recommended STP ₹/yr": round(recommended_total * 12, 0),
                 "Change STP ₹/mo": round(recommended_total - monthly_total, 0),
                 "Change STP ₹/yr": round((recommended_total - monthly_total) * 12, 0),
-                "Reason": f"Projected {pp:.1f}% above max {r['max']:.1f}%",
+                "Reason": f"Projected {pp:.1f}% above max {r['max']:.1f}% - keep stp active, redirect future SIP/lumpsum/harvesting to underweight buckets",
             })
         elif pp < r["min"] - 0.5:
             # Below min: increase inflow
@@ -3712,6 +3723,7 @@ def _build_tax_aware_rebalance_plan(
     ctx: AppContext | None = None,
     mf_txs: list[dict] | None = None,
     end_date: date | None = None,
+    use_projected: bool = False,
 ) -> tuple[list[dict], dict[str, float], list[dict]]:
     """Compute a buy-biased, LTCG-capped (₹1.25L) rebalancing plan across EXPOSURE_BUCKETS.
 
@@ -3858,9 +3870,9 @@ def _build_tax_aware_rebalance_plan(
         table_rows.append({
             "Exposure Bucket": b,
             "Actual ₹ (Today)": round(float(actual_exp_mv.get(b, 0.0)), 0),
-            "Projected ₹ (12 mo)": round(act, 0),
+            "Planned / Target Basis ₹": round(act, 0),
             "Target ₹": round(tgt, 0),
-            "Drift ₹ (vs 12-mo projected)": round(drift, 0),
+            "Drift ₹ (vs Target)": round(drift, 0),
             "Action": action,
             "Tax-Free Sell ₹": round(sell_amt, 0),
             "Est. LTCG ₹": round(est_ltcg_by_bucket[b], 0),
@@ -3929,9 +3941,14 @@ def _build_tax_aware_rebalance_plan(
                 sell_target[b] -= proceeds
                 remaining_ltcg[b] -= gain
                 scheme = lot.get("scheme_name") or lot.get("scheme_code")
-                if scheme not in harvest_agg:
-                    harvest_agg[scheme] = {
+                lot_person_id = lot.get("person_id")
+                lot_person_name = lot.get("person_name") or ""
+                agg_key = (scheme, str(lot_person_id) if lot_person_id else "all")
+                if agg_key not in harvest_agg:
+                    harvest_agg[agg_key] = {
                         "Scheme": scheme,
+                        "Person ID": lot_person_id,
+                        "Person Name": lot_person_name,
                         "Bucket": b,
                         "Units to redeem": 0.0,
                         "NAV ₹": round(nav, 2),
@@ -3939,7 +3956,7 @@ def _build_tax_aware_rebalance_plan(
                         "Gain ₹": 0.0,
                         "Tax ₹ (within exemption)": 0.0,
                     }
-                h = harvest_agg[scheme]
+                h = harvest_agg[agg_key]
                 h["Units to redeem"] = round(h["Units to redeem"] + redeem_units, 4)
                 h["Proceeds ₹"] = round(h["Proceeds ₹"] + proceeds, 0)
                 h["Gain ₹"] = round(h["Gain ₹"] + gain, 0)
@@ -4926,6 +4943,8 @@ def _lot_tax_rows(ctx: AppContext, rows: list[dict], mf_txs: list[dict],
                   end_date: date) -> list[dict]:
     """One row per FIFO lot with its tax category, for tax-aware planning."""
     out: list[dict] = []
+    person_id = getattr(getattr(ctx, "filters", None), "person_id", None)
+    person_name = getattr(getattr(ctx, "filters", None), "person_name", None) or "All people"
     for r in rows:
         code = str(r.get("scheme_code") or "")
         if not code:
@@ -4956,6 +4975,8 @@ def _lot_tax_rows(ctx: AppContext, rows: list[dict], mf_txs: list[dict],
                 "tax_category": desc,
                 "rate": rate,
                 "est_tax_if_redeemed": est_tax,
+                "person_id": person_id,
+                "person_name": person_name,
                 "warning": warning,
             })
     return out
