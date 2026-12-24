@@ -2365,13 +2365,14 @@ def _active_stp_sip_entries(
         if best_idx is not None:
             used_in.add(best_idx)
             inc = stp_ins[best_idx]
+            best_inc_code = str(inc.get("scheme_code") or "").strip().upper()
             inc_date = _tx_date(inc)
             last_date = max(out_date, inc_date) if inc_date else out_date
             stp_entries.append({
                 "type": "STP",
                 "source_code": out_code,
                 "source": str(out.get("scheme_name") or out_code),
-                "dest_code": inc_code,
+                "dest_code": best_inc_code,
                 "dest": str(inc.get("scheme_name") or inc.get("scheme_code") or ""),
                 "person_name": str(out.get("person_name", "")),
                 "amount": round(out_amt, 2),
@@ -2382,6 +2383,64 @@ def _active_stp_sip_entries(
             })
 
     return sip_entries, stp_entries
+
+
+def _rebalance_stp_rows_keep_active(
+    rows: list[dict],
+    bucket_budgets_monthly: dict[str, float] | None = None,
+    min_keep_ratio: float = 1.0,
+) -> list[dict]:
+    """Rebalance STP recommendations while keeping active STPs running (no forced 0s)."""
+    grouped: dict[tuple[str, str], list[int]] = {}
+    for idx, r in enumerate(rows):
+        key = (
+            str(r.get("Person") or r.get("person_key") or "all").strip().lower(),
+            str(r.get("Bucket") or r.get("bucket") or "").strip(),
+        )
+        grouped.setdefault(key, []).append(idx)
+
+    out = [dict(r) for r in rows]
+    budgets = bucket_budgets_monthly or {}
+
+    for (_person, bucket), idxs in grouped.items():
+        currents = [max(0.0, float(out[i].get("Current STP ₹/mo") or 0.0)) for i in idxs]
+        total_curr = sum(currents)
+        if total_curr <= 0:
+            continue
+
+        floors = [c * max(0.0, min(1.0, min_keep_ratio)) for c in currents]
+        target_cap = budgets.get(bucket)
+
+        if target_cap is None:
+            rec_vals = currents
+            note_prefix = "Keep STP active (rebalance via inflows)"
+        else:
+            cap = max(float(target_cap), sum(floors))
+            if total_curr <= cap:
+                rec_vals = currents
+                note_prefix = "Keep STP active (within cap)"
+            else:
+                # Keep floors, allocate remaining cap proportionally to current weights
+                rem = max(0.0, cap - sum(floors))
+                rec_vals = [
+                    fl + rem * (c / total_curr)
+                    for fl, c in zip(floors, currents)
+                ]
+                note_prefix = "Rebalanced (STP kept active; shift new flows)"
+
+        for i, curr, rec in zip(idxs, currents, rec_vals):
+            rec_r = round(rec)
+            diff_m = round(rec_r - curr)
+            out[i]["Recommended STP ₹/mo"] = rec_r
+            if "Recommended STP ₹/yr" in out[i]:
+                out[i]["Recommended STP ₹/yr"] = rec_r * 12
+            out[i]["Change STP ₹/mo"] = diff_m
+            out[i]["Change STP ₹/yr"] = diff_m * 12
+            existing_reason = str(out[i].get("Reason") or "").strip()
+            out[i]["Reason"] = (
+                f"{note_prefix}; {existing_reason}" if existing_reason else note_prefix
+            )
+    return out
 
 
 def _render_active_stp_sip_section(
@@ -2540,6 +2599,42 @@ def _render_active_stp_sip_section(
     if stp_rows:
         st.markdown("###### Systematic Transfer Plans (STP)")
         ui.safe_dataframe(pd.DataFrame(stp_rows), empty_message="No STPs.")
+        _person_key = str(getattr(ctx, "person_id", None) or "all").lower()
+        if st.button("Save STP Monthly to DB", key=f"save_stp_db_{_person_key}"):
+            _name_to_code = {}
+            for _info in stp_agg.values():
+                _name_to_code[str(_info.get("source") or "").strip()] = str(_info.get("source_code") or "").strip().upper()
+                _name_to_code[str(_info.get("dest") or "").strip()] = str(_info.get("dest_code") or "").strip().upper()
+            _code_pairs = {
+                (str(_e.get("source") or "").strip(), str(_e.get("dest") or "").strip()): (
+                    str(_e.get("source_code") or "").strip().upper(),
+                    str(_e.get("dest_code") or "").strip().upper(),
+                )
+                for _e in (stp_entries or [])
+            }
+            _db_rows = []
+            for _r in (stp_rows or []):
+                _src_name = str(_r.get("From (Source)") or "").strip()
+                _dst_name = str(_r.get("To (Destination)") or "").strip()
+                _src, _dst = _code_pairs.get((_src_name, _dst_name), ("", ""))
+                if not _src:
+                    _src = _name_to_code.get(_src_name, "")
+                if not _dst:
+                    _dst = _name_to_code.get(_dst_name, "")
+                if not _src or not _dst:
+                    continue
+                _bucket = str(bucket_by_code.get(_dst) or bucket_by_code.get(_dst.lower()) or "").strip()
+                if not _bucket:
+                    continue
+                _db_rows.append({
+                    "source_code": _src,
+                    "dest_code": _dst,
+                    "bucket": _bucket,
+                    "monthly_amount": float(_r.get("Est. Monthly (₹)") or 0.0),
+                    "frequency": str(_r.get("Frequency") or "Monthly"),
+                })
+            _saved = save_stp_monthly_overrides(_person_key, _db_rows, source_stamp="ui_stp_table_monthly")
+            st.success(f"Saved {_saved} monthly STP rows to DB for {_person_key}.")
 
 
 def _render_master_holdings_table(ctx: AppContext, rows: list[dict] | None,
@@ -3477,17 +3572,114 @@ def _stp_flow_by_bucket(
     return {b: round(v, 2) for b, v in flow.items()}
 
 
+def _stp_override_db_path() -> Path:
+    return Path("data/mf_lookthrough.sqlite3")
+
+
+def load_stp_monthly_overrides(person_key: str) -> dict[tuple[str, str, str], float]:
+    """Load saved monthly STP overrides keyed by (source_code, dest_code, bucket)."""
+    db_path = _stp_override_db_path()
+    if not db_path.exists():
+        return {}
+    import sqlite3
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        rows = conn.execute(
+            """
+            SELECT source_code, dest_code, bucket, monthly_amount
+            FROM stp_monthly_overrides
+            WHERE person_key = ?
+            """,
+            (person_key or "all",),
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+    return {
+        (str(s).upper(), str(d).upper(), str(b)): float(amt)
+        for s, d, b, amt in rows
+    }
+
+
+def save_stp_monthly_overrides(
+    person_key: str,
+    entries: list[dict],
+    source_stamp: str = "",
+) -> int:
+    """Persist explicit monthly STP rows into stp_monthly_overrides."""
+    import sqlite3
+    db_path = _stp_override_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS stp_monthly_overrides (
+                person_key TEXT NOT NULL,
+                source_code TEXT NOT NULL,
+                dest_code TEXT NOT NULL,
+                bucket TEXT NOT NULL,
+                monthly_amount REAL NOT NULL,
+                frequency TEXT NOT NULL DEFAULT 'Monthly',
+                source_stamp TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (person_key, source_code, dest_code, bucket)
+            )
+            """
+        )
+        pkey = person_key or "all"
+        conn.execute("DELETE FROM stp_monthly_overrides WHERE person_key = ?", (pkey,))
+        aggregated: dict[tuple[str, str, str], dict] = {}
+        for row in entries:
+            src_code = str(row.get("source_code") or "").strip().upper()
+            dst_code = str(row.get("dest_code") or "").strip().upper()
+            bucket = str(row.get("bucket") or "").strip()
+            amt = float(row.get("monthly_amount") or 0.0)
+            freq = str(row.get("frequency") or "Monthly").strip() or "Monthly"
+            key = (src_code, dst_code, bucket)
+            if key not in aggregated:
+                aggregated[key] = {"amount": 0.0, "freqs": []}
+            aggregated[key]["amount"] += amt
+            if freq not in aggregated[key]["freqs"]:
+                aggregated[key]["freqs"].append(freq)
+
+        saved = 0
+        for (src_code, dst_code, bucket), item in aggregated.items():
+            conn.execute(
+                """
+                INSERT INTO stp_monthly_overrides (
+                    person_key, source_code, dest_code, bucket,
+                    monthly_amount, frequency, source_stamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(person_key, source_code, dest_code, bucket) DO UPDATE SET
+                    monthly_amount = excluded.monthly_amount,
+                    frequency = excluded.frequency,
+                    source_stamp = excluded.source_stamp,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    pkey,
+                    src_code,
+                    dst_code,
+                    bucket,
+                    item["amount"],
+                    ", ".join(item["freqs"]),
+                    source_stamp,
+                ),
+            )
+            saved += 1
+        conn.commit()
+        return saved
+    finally:
+        conn.close()
+
+
 def _project_position_1yr(
     actual_exp_mv: dict[str, float],
     monthly_flow_by_bucket: dict[str, float],
 ) -> dict[str, float]:
-    """Project each exposure bucket's value 12 months ahead.
-
-    Flow-only projection: current market value plus 12 months of the current
-    SIP/STP run-rate.  No market-return assumption is applied, so the figure
-    conservatively reflects where fresh systematic investing alone takes the
-    portfolio — the basis for forward-looking rebalancing.
-    """
+    """Flow-only 12-month projection: current MV + 12 * monthly flow."""
     return {
         b: round(
             float(actual_exp_mv.get(b, 0.0)) + 12.0 * float(monthly_flow_by_bucket.get(b, 0.0)),
@@ -3599,21 +3791,37 @@ def _monthly_from_stp_matches(entries: list[dict]) -> float:
 
     return total_monthly
 
-def _rebalance_stp_rows_keep_active(
-    adjustments: list[dict],
-    min_keep_ratio: float = 1.0,
-) -> list[dict]:
-    """Apply keep-active floor to STP adjustment rows."""
-    for adj in adjustments:
-        current = float(adj.get("Current STP ₹/mo", 0) or 0)
-        recommended = float(adj.get("Recommended STP ₹/mo", 0) or 0)
-        floor = current * min_keep_ratio
-        if recommended < floor:
-            adj["Recommended STP ₹/mo"] = round(floor, 0)
-            adj["Recommended STP ₹/yr"] = round(floor * 12, 0)
-            adj["Change STP ₹/mo"] = round(floor - current, 0)
-            adj["Change STP ₹/yr"] = round((floor - current) * 12, 0)
-    return adjustments
+def _stp_freq_label(entries: list[dict]) -> str:
+    """Infer a display frequency label (Weekly / Fortnightly / Monthly / Quarterly)
+    from STP entry date gaps, mirroring Section 1's inference.
+
+    Defaults to ``Monthly`` when dates are absent or ambiguous.
+    """
+    dates = [
+        str(e.get("first_date") or e.get("last_date") or "")[:10]
+        for e in (entries or [])
+        if e.get("first_date") or e.get("last_date")
+    ]
+    if len(dates) <= 1:
+        return "Monthly"
+    try:
+        f = datetime.fromisoformat(dates[0])
+        l = datetime.fromisoformat(dates[-1])
+    except (TypeError, ValueError):
+        return "Monthly"
+    if l <= f:
+        return "Monthly"
+    avg_gap = (l - f).days / (len(dates) - 1)
+    if avg_gap <= 10:
+        return "Weekly"
+    if avg_gap <= 20:
+        return "Fortnightly"
+    if avg_gap <= 45:
+        return "Monthly"
+    if avg_gap <= 100:
+        return "Quarterly"
+    return "Monthly"
+
 
 def _compute_stp_adjustments(
     rows: list[dict],
@@ -3621,20 +3829,28 @@ def _compute_stp_adjustments(
     projected_exp_pct: dict[str, float],
     target_ranges: dict[str, float | RangeDict],
     proj_total: float,
+    stp_overrides: dict[tuple[str, str, str], float] | None = None,
 ) -> list[dict]:
     """Recommend STP amount changes so 12-month projected exposure stays in target range.
 
-    - Projected above max → reduce inflow STPs into that bucket.
-    - Projected below min → increase inflow STPs into that bucket.
-    Uses Section 1's frequency-aware monthly STP calculation.
-    One row per STP pair (source_code → dest_code), matching Section 1's table.
-    Bucket is looked up from rows by matching scheme_code to dest_code.
+    Engine 2 — STP Adjustment Plan (projected drift + active overrides):
+
+    - Projected above max → keep the STP running (no forced stop / cancellation);
+      redirect future SIP / lumpsum / harvesting to underweight buckets instead.
+    - Projected below min → increase inflow into that bucket.
+    - ``Current STP ₹/mo`` is driven from ``stp_monthly_overrides`` (deduplicated per
+      person / source / dest / bucket) when an override exists, otherwise from the
+      inferred STP entries.  Active STPs stay on their floor via
+      :func:`_rebalance_stp_rows_keep_active` (``min_keep_ratio=1.0``); budget/cap
+      checks run per ``(person, bucket)``.
+    Collapses fragmented STP entries into one row per STP key
+    ``(person, source_code, dest_code, bucket)`` (distinct destinations are never
+    merged since dest_code is part of the key).
     """
     adjustments: list[dict] = []
-    if not stp_entries or proj_total <= 0:
+    if proj_total <= 0:
         return adjustments
 
-    # Build code→bucket lookup from rows
     code_to_bucket: dict[str, str] = {}
     for r in (rows or []):
         code = str(r.get("scheme_code") or "").strip().upper()
@@ -3642,40 +3858,126 @@ def _compute_stp_adjustments(
         if code and b:
             code_to_bucket[code] = b
 
-    # Group STPs by (source_code, dest_code, person_name, rounded_amount)
-    # so each STP pair+amount gets its own row, matching Section 1's granularity.
-    stps_by_pair: dict[tuple[str, str, str, float], list[dict]] = {}
+    # Group inferred STP entries by (person, source_code, dest_code, exposure_bucket).
+    groups: dict[tuple[str, str, str, str], list[dict]] = {}
+    order: list[tuple[str, str, str, str]] = []
     for e in (stp_entries or []):
         src_code = str(e.get("source_code") or "").strip().upper()
         dst_code = str(e.get("dest_code") or "").strip().upper()
         person = str(e.get("person_name") or "").strip()
-        amt = round(float(e.get("amount", 0) or 0), -2)
         if not src_code or not dst_code:
             continue
-        stps_by_pair.setdefault((src_code, dst_code, person, amt), []).append(e)
-
-    for (src_code, dst_code, person, amt), entries in stps_by_pair.items():
-        # Look up bucket from rows by matching dest_code to scheme_code
         bucket = code_to_bucket.get(dst_code)
         if not bucket:
             continue
         b = _bucket_to_exposure(bucket)
         if b not in EXPOSURE_BUCKETS:
             continue
-        r = _as_range(target_ranges.get(b, 0.0))
-        pp = float(projected_exp_pct.get(b, 0.0))
+        key = (person, src_code, dst_code, b)
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(e)
 
-        # Monthly total for this STP pair using frequency-aware logic
-        monthly_total = _monthly_from_stp_matches(entries)
+    # Track which (source_code, dest_code) pairs are covered by inferred STP
+    # entries, so overrides replace the current amount in those rows rather than
+    # creating duplicate rows.
+    covered_pairs: set[tuple[str, str]] = set()
+    for key in order:
+        covered_pairs.add((key[1], key[2]))
+
+    # Add override-only keys for overrides NOT covered by inferred STP entries.
+    override_keys: list[tuple[str, str, str, str]] = []
+    override_by_pair: dict[tuple[str, str], float] = {}
+    if stp_overrides:
+        for (src_code, dst_code, bucket_7), amt in stp_overrides.items():
+            if not src_code or not dst_code or amt <= 0:
+                continue
+            override_by_pair[(src_code, dst_code)] = float(amt)
+            if (src_code, dst_code) in covered_pairs:
+                continue  # stp_entries row exists; override replaces current there
+            b = _bucket_to_exposure(bucket_7)
+            if b not in EXPOSURE_BUCKETS:
+                continue
+            key = ("—", src_code, dst_code, b)
+            override_keys.append(key)
+
+    all_keys = order + override_keys
+
+    aggregated: dict[tuple[str, str, str, str], dict] = {}
+    for key in all_keys:
+        person, src_code, dst_code, b = key
+        entries = groups.get(key, [])
+
+        # Current STP ₹/mo: override takes precedence; else sum inferred entries.
+        override_amt = override_by_pair.get((src_code, dst_code), 0.0)
+        if override_amt > 0:
+            monthly_total = override_amt
+            source_name = str(entries[0].get("source") or src_code) if entries else src_code
+            dest_name = str(entries[0].get("dest") or dst_code) if entries else dst_code
+            freq = _stp_freq_label(entries) if entries else "Monthly"
+        elif entries:
+            monthly_total = sum(_monthly_from_stp_matches([e]) for e in entries)
+            source_name = str(entries[0].get("source") or src_code)
+            dest_name = str(entries[0].get("dest") or dst_code)
+            freq = _stp_freq_label(entries)
+        else:
+            continue
+
         if monthly_total <= 0:
             continue
 
-        src_name = entries[0].get("source", src_code)
-        dst_name = entries[0].get("dest", dst_code)
+        aggregated[key] = {
+            "Person": person or "—",
+            "Source Fund": source_name,
+            "Dest Fund": dest_name,
+            "Bucket": b,
+            "Current STP ₹/mo": round(monthly_total, 0),
+            "Frequency": freq,
+        }
 
+    if not aggregated:
+        return adjustments
+
+    baseline: list[dict] = []
+    for agg in aggregated.values():
+        curr = float(agg["Current STP ₹/mo"])
+        baseline.append(
+            {
+                "Person": agg["Person"],
+                "Source Fund": agg["Source Fund"],
+                "Dest Fund": agg["Dest Fund"],
+                "Bucket": agg["Bucket"],
+                "Frequency": agg["Frequency"],
+                "Current STP ₹/mo": curr,
+                "Recommended STP ₹/mo": curr,
+                "Recommended STP ₹/yr": curr * 12,
+                "Change STP ₹/mo": 0.0,
+                "Change STP ₹/yr": 0.0,
+                "Reason": "Keep STP active.",
+            }
+        )
+    baseline = _rebalance_stp_rows_keep_active(
+        baseline, bucket_budgets_monthly=None, min_keep_ratio=1.0
+    )
+
+    for i, key in enumerate(aggregated):
+        agg = aggregated[key]
+        base = baseline[i]
+        bucket = agg["Bucket"]
+        curr = float(agg["Current STP ₹/mo"])
+        r = _as_range(target_ranges.get(bucket, 0.0))
+        pp = float(projected_exp_pct.get(bucket, 0.0))
+        rec = curr
+        reason: str | None = None
         if pp > r["max"] + 0.5:
-            # Above max: keep STP active (no forced stop)
-            recommended_total = monthly_total
+            # Above max: reduce inflow
+            excess_pct = pp - r["max"]
+            excess_value = excess_pct / 100.0 * proj_total
+            monthly_reduction = excess_value / 12.0
+            if monthly_reduction <= 0:
+                continue
+            recommended_total = max(0.0, monthly_total - monthly_reduction)
             adjustments.append({
                 "Source Fund": src_name,
                 "Dest Fund": dst_name,
@@ -3686,28 +3988,34 @@ def _compute_stp_adjustments(
                 "Recommended STP ₹/yr": round(recommended_total * 12, 0),
                 "Change STP ₹/mo": round(recommended_total - monthly_total, 0),
                 "Change STP ₹/yr": round((recommended_total - monthly_total) * 12, 0),
-                "Reason": f"Projected {pp:.1f}% above max {r['max']:.1f}% - keep stp active, redirect future SIP/lumpsum/harvesting to underweight buckets",
+                "Reason": f"Projected {pp:.1f}% above max {r['max']:.1f}%",
             })
         elif pp < r["min"] - 0.5:
-            # Below min: increase inflow
             shortfall_pct = r["min"] - pp
             shortfall_value = shortfall_pct / 100.0 * proj_total
             monthly_increase = shortfall_value / 12.0
             if monthly_increase <= 0:
                 continue
-            recommended_total = monthly_total + monthly_increase
-            adjustments.append({
-                "Source Fund": src_name,
-                "Dest Fund": dst_name,
-                "Bucket": b,
-                "Person": person or "—",
-                "Current STP ₹/mo": round(monthly_total, 0),
-                "Recommended STP ₹/mo": round(recommended_total, 0),
-                "Recommended STP ₹/yr": round(recommended_total * 12, 0),
-                "Change STP ₹/mo": round(recommended_total - monthly_total, 0),
-                "Change STP ₹/yr": round((recommended_total - monthly_total) * 12, 0),
-                "Reason": f"Projected {pp:.1f}% below min {r['min']:.1f}%",
-            })
+            rec = curr + monthly_increase
+            reason = f"Projected {pp:.1f}% below min {r['min']:.1f}% — increase STP inflow toward target."
+        else:
+            continue
+        change_m = rec - curr
+        adjustments.append(
+            {
+                "Person": base["Person"],
+                "Source Fund": base["Source Fund"],
+                "Dest Fund": base["Dest Fund"],
+                "Bucket": bucket,
+                "Frequency": base["Frequency"],
+                "Current STP ₹/mo": round(curr, 0),
+                "Recommended STP ₹/mo": round(rec, 0),
+                "Recommended STP ₹/yr": round(rec * 12, 0),
+                "Change STP ₹/mo": round(change_m, 0),
+                "Change STP ₹/yr": round(change_m * 12, 0),
+                "Reason": reason,
+            }
+        )
     return adjustments
 
 
@@ -3723,19 +4031,17 @@ def _build_tax_aware_rebalance_plan(
     ctx: AppContext | None = None,
     mf_txs: list[dict] | None = None,
     end_date: date | None = None,
-    use_projected: bool = False,
 ) -> tuple[list[dict], dict[str, float], list[dict]]:
     """Compute a buy-biased, LTCG-capped (₹1.25L) rebalancing plan across EXPOSURE_BUCKETS.
 
-    - Overweight buckets: only sell up to the amount whose proportional unrealized gain
-      stays within ``ltcg_exempt_limit`` (₹1.25L); hold the rest to avoid taxable LTCG.
-    - Underweight buckets: allocate harvested proceeds + fresh capital / SIPs proportionally
-      to close the shortfall without forced taxable selling.
+    Engine 1 — Immediate Tax Harvesting (current drift only) when ``use_projected`` is
+    ``False`` (default): drift and actions are computed against ``actual_exp_mv`` only;
+    ``projected_exp_mv`` and STP flows are ignored.  Overweight buckets sell only up to
+    the amount whose proportional unrealized gain stays within ``ltcg_exempt_limit``
+    (₹1.25L); underweight buckets are topped up via harvested proceeds + fresh capital.
 
-    When ``projected_exp_mv`` is supplied (current + 12 months of SIP/STP flows), drift
-    and targets are computed against the projected 12-month position so the plan is
-    forward-looking about where systematic investing takes the portfolio.  LTCG/gain math
-    still uses current lots (what can actually be sold today).
+    When ``use_projected`` is ``True`` and ``projected_exp_mv`` is supplied, drift and
+    targets are computed against the projected 12-month position (current + SIP/STP flows).
 
     When ``ctx``, ``mf_txs`` and ``end_date`` are supplied, also returns fund-level
     ``harvest_rows`` naming specific schemes/lots to redeem within the LTCG exemption.
@@ -3776,25 +4082,29 @@ def _build_tax_aware_rebalance_plan(
     target_mvs = {}
 
     # Forward-looking basis: 12-month projected position (current + SIP/STP flows)
-    # when available, else current actuals.  This is what drift/actions are based on.
-    plan_basis = projected_exp_mv if projected_exp_mv is not None else actual_exp_mv
-
-    # Projected share of total per bucket — used both to scale target values to the
-    # projected portfolio and to skip trades for any bucket whose projection already
-    # sits inside its target range.
-    proj_total = sum(float(v) for v in (projected_exp_mv or {}).values()) if projected_exp_mv else 0.0
-    proj_pct = {
-        b: round(float(projected_exp_mv.get(b, 0.0)) / proj_total * 100.0, 1)
-        if projected_exp_mv else 0.0
-        for b in EXPOSURE_BUCKETS
-    }
+    # when ``use_projected`` is True and a projection is supplied; otherwise current
+    # actuals only (Engine 1: immediate tax harvesting ignores projected/STP flows).
+    if use_projected and projected_exp_mv is not None:
+        plan_basis = projected_exp_mv
+        proj_total = sum(float(v) for v in projected_exp_mv.values())
+        proj_pct = {
+            b: round(float(projected_exp_mv.get(b, 0.0)) / proj_total * 100.0, 1)
+            if proj_total > 0 else 0.0
+            for b in EXPOSURE_BUCKETS
+        }
+    else:
+        plan_basis = actual_exp_mv
+        proj_total = 0.0
+        proj_pct = {b: 0.0 for b in EXPOSURE_BUCKETS}
 
     for b in EXPOSURE_BUCKETS:
         act = float(plan_basis.get(b, 0.0))
         tgt_pct = _range_midpoint(target_exp_pct.get(b, 0.0))
-        # When a projection is supplied, target values scale with the projected
-        # portfolio so a % range stays meaningful as SIPs/STPs grow the corpus.
-        tgt_base = proj_total if projected_exp_mv is not None else float(total_mf)
+        # When a projection is supplied AND use_projected is True, target values
+        # scale with the projected portfolio so a % range stays meaningful as
+        # SIPs/STPs grow the corpus.  Engine 1 (use_projected=False) scales to
+        # total_mf using current actuals only.
+        tgt_base = proj_total if (use_projected and projected_exp_mv is not None) else float(total_mf)
         tgt = tgt_base * tgt_pct / 100.0
         target_mvs[b] = tgt
         drifts[b] = tgt - act
@@ -3870,9 +4180,9 @@ def _build_tax_aware_rebalance_plan(
         table_rows.append({
             "Exposure Bucket": b,
             "Actual ₹ (Today)": round(float(actual_exp_mv.get(b, 0.0)), 0),
-            "Planned / Target Basis ₹": round(act, 0),
+            "Projected ₹ (12 mo)": round(act, 0),
             "Target ₹": round(tgt, 0),
-            "Drift ₹ (vs Target)": round(drift, 0),
+            "Drift ₹ (vs 12-mo projected)": round(drift, 0),
             "Action": action,
             "Tax-Free Sell ₹": round(sell_amt, 0),
             "Est. LTCG ₹": round(est_ltcg_by_bucket[b], 0),
@@ -3941,14 +4251,9 @@ def _build_tax_aware_rebalance_plan(
                 sell_target[b] -= proceeds
                 remaining_ltcg[b] -= gain
                 scheme = lot.get("scheme_name") or lot.get("scheme_code")
-                lot_person_id = lot.get("person_id")
-                lot_person_name = lot.get("person_name") or ""
-                agg_key = (scheme, str(lot_person_id) if lot_person_id else "all")
-                if agg_key not in harvest_agg:
-                    harvest_agg[agg_key] = {
+                if scheme not in harvest_agg:
+                    harvest_agg[scheme] = {
                         "Scheme": scheme,
-                        "Person ID": lot_person_id,
-                        "Person Name": lot_person_name,
                         "Bucket": b,
                         "Units to redeem": 0.0,
                         "NAV ₹": round(nav, 2),
@@ -3956,13 +4261,215 @@ def _build_tax_aware_rebalance_plan(
                         "Gain ₹": 0.0,
                         "Tax ₹ (within exemption)": 0.0,
                     }
-                h = harvest_agg[agg_key]
+                h = harvest_agg[scheme]
                 h["Units to redeem"] = round(h["Units to redeem"] + redeem_units, 4)
                 h["Proceeds ₹"] = round(h["Proceeds ₹"] + proceeds, 0)
                 h["Gain ₹"] = round(h["Gain ₹"] + gain, 0)
             harvest_rows = list(harvest_agg.values())
 
+    # ---- Same-person redeploy / execution plan ----
+    person_name = getattr(getattr(ctx, "filters", None), "person_name", None) or ""
+    redeploy_rows = _build_same_person_redeploy_plan(
+        harvest_rows, rows, actual_exp_mv, target_exp_pct, total_mf, person_name
+    )
+
+    # Aggregate Deploy ₹ by buy exposure bucket → buy_harvest per bucket
+    buy_harvest_by_bucket = {b: 0.0 for b in EXPOSURE_BUCKETS}
+    for r in redeploy_rows:
+        buy_bucket = r.get("Buy Bucket")
+        deploy = float(r.get("Deploy ₹") or 0)
+        if buy_bucket in buy_harvest_by_bucket:
+            buy_harvest_by_bucket[buy_bucket] += deploy
+
+    table_rows = []
+    for b in EXPOSURE_BUCKETS:
+        act = float(plan_basis.get(b, 0.0))  # projected 12-mo position when supplied
+        tgt = target_mvs[b]
+        drift = drifts[b]
+
+        # If the projected position already sits inside the target range,
+        # skip ALL rebalancing trades for this bucket (no sells, no buys).
+        _in_range = False
+        if use_projected and projected_exp_mv is not None:
+            _r = _as_range(target_exp_pct.get(b, 0.0))
+            _pp = proj_pct[b]
+            _in_range = _r["min"] - 0.5 <= _pp <= _r["max"] + 0.5
+
+        if _in_range:
+            sell_amt = 0.0
+            buy_harvest = 0.0
+            fresh_buy = 0.0
+            action = "Within Range (No Trade)"
+        elif drift < -1.0:
+            sell_amt = sells_by_bucket[b]
+            held_amt = max(0.0, abs(drift) - sell_amt)
+            if sell_amt <= 0:
+                # No eligible tax-free / harvestable lots in this overweight bucket.
+                action = "Hold (No Tax-Free Lot)"
+            elif held_amt < 1.0:
+                action = "Sell (Within ₹1.25L LTCG)"
+            else:
+                action = "Partial Sell + Hold Excess (Tax Cap)"
+            buy_harvest = 0.0
+            fresh_buy = 0.0
+        elif drift > 1.0:
+            buy_harvest = buy_harvest_by_bucket.get(b, 0.0)
+            fresh_buy = max(0.0, drift - buy_harvest)
+            sell_amt = 0.0
+            action = "Buy (Harvest + Fresh SIP/Lumpsum)" if buy_harvest > 0 else "Buy via Fresh Capital / SIP"
+        else:
+            sell_amt = 0.0
+            buy_harvest = 0.0
+            fresh_buy = 0.0
+            action = "On Target (Hold)"
+
+        table_rows.append({
+            "Exposure Bucket": b,
+            "Actual ₹ (Today)": round(float(actual_exp_mv.get(b, 0.0)), 0),
+            "Planned / Target Basis ₹": round(act, 0),
+            "Target ₹": round(tgt, 0),
+            "Drift ₹ (vs Target)": round(drift, 0),
+            "Action": action,
+            "Tax-Free Sell ₹": round(sell_amt, 0),
+            "Est. LTCG ₹": round(est_ltcg_by_bucket[b], 0),
+            "Buy via Harvest ₹": round(buy_harvest, 0),
+            "Fresh Buy / SIP ₹": round(fresh_buy, 0),
+        })
+
+    # Initialize harvest_rows before summary so Est. LTCG can reference it even when
+    # ctx/mf_txs/end_date are not supplied (e.g. unit tests).
+    harvest_rows: list[dict] = []
+
+    summary = {
+        "total_tax_free_sell": round(total_harvested, 0),
+        # Est. LTCG ₹ comes from the summed redemption (harvest) rows when fund-level
+        # lots are available, so it never reflects a disconnected/stale theoretical
+        # figure.  Falls back to the bucket-level estimate otherwise.
+        "total_est_ltcg": round(
+            sum(float(r.get("Gain ₹") or 0) for r in harvest_rows) if harvest_rows
+            else sum(est_ltcg_by_bucket.values()),
+            0,
+        ),
+        "total_fresh_buy": round(sum(r["Fresh Buy / SIP ₹"] for r in table_rows), 0),
+        "ltcg_limit": ltcg_exempt_limit,
+    }
+
     return table_rows, summary, harvest_rows
+
+
+def _build_same_person_redeploy_plan(
+    harvest_rows: list[dict],
+    rows: list[dict],
+    actual_exp_mv: dict[str, float],
+    target_exp_pct: dict[str, float | RangeDict],
+    total_mf: float,
+    person_name: str,
+) -> list[dict]:
+    """Build a same-person redeploy / execution plan.
+
+    Pairs each sell (from harvest_rows) with a buy target in an underweight bucket
+    held by the same person.  If no eligible underweight target fund exists for a
+    person, shows ``"Hold cash / manual review"`` as the Buy Scheme.
+
+    All inputs are already person-scoped (``rows`` comes from ``_scheme_rows(ctx)``
+    which filters by ``ctx.filters.person_id`` / ``person_name``), so sells and buys
+    are guaranteed to belong to the same person — never cross-person.
+    """
+    person = person_name or "—"
+    if not harvest_rows:
+        return []
+
+    # Compute target MVs and drifts per exposure bucket (midpoint of target range).
+    target_mvs = {}
+    drifts = {}
+    for b in EXPOSURE_BUCKETS:
+        tgt_pct = _range_midpoint(target_exp_pct.get(b, 0.0))
+        target_mvs[b] = total_mf * tgt_pct / 100.0
+        drifts[b] = target_mvs[b] - float(actual_exp_mv.get(b, 0.0))
+
+    underweight_buckets = [b for b in EXPOSURE_BUCKETS if drifts[b] > 1.0]
+
+    # Map 7-bucket label to exposure bucket.
+    def _to_exposure(b7: str) -> str:
+        if b7 in ("Debt", "Arbitrage"):
+            return "Debt & Arbitrage"
+        if b7 == "Hybrid":
+            return "Large Cap"  # hybrid equity sleeve approximates large cap
+        return b7
+
+    # Index: exposure bucket → schemes held by the person in that bucket.
+    bucket_to_schemes: dict[str, list[dict]] = {b: [] for b in EXPOSURE_BUCKETS}
+    for r in rows or []:
+        b7 = r.get("bucket") or ""
+        eb = _to_exposure(b7)
+        if eb in bucket_to_schemes:
+            bucket_to_schemes[eb].append(r)
+
+    # Track remaining drift per underweight bucket.
+    remaining_drift = {b: drifts[b] for b in underweight_buckets}
+
+    deploy_plan: list[dict] = []
+    for sell in harvest_rows:
+        proceeds = float(sell.get("Proceeds ₹") or 0)
+        units = float(sell.get("Units to redeem") or 0)
+        nav = float(sell.get("NAV ₹") or 0)
+        gain = float(sell.get("Gain ₹") or 0)
+        tax = float(sell.get("Tax ₹ (within exemption)") or 0)
+        sell_scheme = str(sell.get("Scheme", ""))
+        sell_bucket_7 = str(sell.get("Bucket", ""))
+
+        if proceeds <= 0:
+            deploy_plan.append({
+                "Person": person,
+                "Sell Scheme": sell_scheme,
+                "Sell Bucket": sell_bucket_7,
+                "Units to redeem": round(units, 4),
+                "NAV ₹": round(nav, 2),
+                "Proceeds ₹": round(proceeds, 0),
+                "Gain ₹": round(gain, 0),
+                "Tax ₹ (within exemption)": round(tax, 0),
+                "Buy Scheme": "Hold cash / manual review",
+                "Buy Bucket": "",
+                "Deploy ₹": 0.0,
+            })
+            continue
+
+        # Deploy proceeds to underweight buckets (same person only).
+        deployed = 0.0
+        buy_scheme = "Hold cash / manual review"
+        buy_bucket = ""
+
+        for ub in underweight_buckets:
+            if remaining_drift.get(ub, 0) <= 0:
+                continue
+            schemes = bucket_to_schemes.get(ub, [])
+            if not schemes:
+                continue
+            # Use the scheme with the largest market value in the underweight bucket.
+            target = max(schemes, key=lambda s: float(s.get("market_value") or 0))
+            deploy_amt = min(proceeds - deployed, remaining_drift[ub])
+            if deploy_amt > 0:
+                buy_scheme = str(target.get("scheme_name", target.get("scheme_code", "")))
+                buy_bucket = ub
+                remaining_drift[ub] -= deploy_amt
+                deployed += deploy_amt
+                break  # deploy all proceeds to one bucket per sell row
+
+        deploy_plan.append({
+            "Person": person,
+            "Sell Scheme": sell_scheme,
+            "Sell Bucket": sell_bucket_7,
+            "Units to redeem": round(units, 4),
+            "NAV ₹": round(nav, 2),
+            "Proceeds ₹": round(proceeds, 0),
+            "Gain ₹": round(gain, 0),
+            "Tax ₹ (within exemption)": round(tax, 0),
+            "Buy Scheme": buy_scheme,
+            "Buy Bucket": buy_bucket,
+            "Deploy ₹": round(deployed, 0),
+        })
+
+    return deploy_plan
 
 
 def _render_section2_ai_target(ctx: AppContext) -> None:
@@ -4038,6 +4545,31 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     # Per-bucket monthly STP run-rate (destination-side bucket attribution)
     # for display in the Tax-Aware Rebalancing table (monthly × 12 = yearly).
     stp_flow_by_bucket = _stp_flow_by_bucket(stp_entries, bucket_by_code)
+    _person_key_proj = str(getattr(ctx, "person_id", None) or "all").lower()
+    _saved_stp_overrides = load_stp_monthly_overrides(_person_key_proj)
+    if _saved_stp_overrides:
+        _ov_flow = {b: 0.0 for b in EXPOSURE_BUCKETS}
+        for (_src, _dst, _b), _amt in _saved_stp_overrides.items():
+            if not _b:
+                continue
+            _eb = _bucket_to_exposure(_b)
+            if _eb in _ov_flow:
+                _ov_flow[_eb] += float(_amt)
+                if _eb != "Debt & Arbitrage":
+                    _ov_flow["Debt & Arbitrage"] -= float(_amt)
+        stp_flow_by_bucket = _ov_flow
+        _sip_only = _bucket_flow_from_sips_stps(sip_entries, [], bucket_by_code)
+        monthly_flow_by_bucket = {
+            b: round(float(_sip_only.get(b, 0.0)) + float(stp_flow_by_bucket.get(b, 0.0)), 2)
+            for b in EXPOSURE_BUCKETS
+        }
+        projected_exp_mv = _project_position_1yr(actual_exp_mv, monthly_flow_by_bucket)
+        _proj_sum = sum(projected_exp_mv.values())
+        projected_exp_pct = (
+            {b: (projected_exp_mv[b] / _proj_sum) * 100.0 for b in EXPOSURE_BUCKETS}
+            if _proj_sum > 0 else {}
+        )
+        _stp_monthly = sum(max(0.0, v) for v in stp_flow_by_bucket.values())
     # Initialized here so they're available for the AI Review button even if
     # the Tax-Aware button hasn't been clicked yet.
     harvest_rows: list[dict] = []
@@ -4281,12 +4813,15 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     else:
         st.caption("No active SIPs/STPs inferred — the plan uses your current position (12-month projection equals today's actuals).")
 
+    # ===================================================================
+    # STEP 1: Immediate Rebalance & Tax Harvesting (current drift only)
+    # ===================================================================
     if st.button(
-        "Tax-Aware Rebalancing Plan (₹1.25L LTCG Cap · Buy-First)",
-        key="sec2_tax_aware_rebalance_btn",
+        "Step 1 · Immediate Rebalance & Tax Harvesting (₹1.25L LTCG Cap)",
+        key="sec2_step1_btn",
         type="primary",
         use_container_width=True,
-        help="Avoids selling overweight funds beyond the ₹1.25L LTCG exemption and rebalances primarily by buying underweight buckets. Uses range midpoints as targets and accounts for your active SIPs/STPs over the next 12 months.",
+        help="Current-drift only (no STP projections). Sells overweight funds within the ₹1.25L LTCG cap and buys underweight buckets using harvest proceeds + fresh capital. Same-person sell→buy deployment table below.",
     ):
         if not is_valid_plan:
             st.warning(
@@ -4296,9 +4831,47 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             st.session_state["mf_target_allocation"] = _exposure_to_fund_buckets(
                 existing_plan_pct, cur_fund_bucket_mv
             )
-            st.session_state["sec2_show_tax_rebalance"] = True
+            st.session_state["sec2_show_step1"] = True
+            st.session_state["sec2_show_step2"] = False
+            st.session_state["sec2_show_step3"] = False
 
-    if st.session_state.get("sec2_show_tax_rebalance") and is_valid_plan:
+    # ===================================================================
+    # STEP 2: STP Adjustments (projected drift + active overrides)
+    # ===================================================================
+    if st.button(
+        "Step 2 · STP Adjustments (projected drift + overrides)",
+        key="sec2_step2_btn",
+        use_container_width=True,
+        help="Adjust STP amounts into each source→destination pair based on projected 12-month exposure. Keeps active STPs running (no forced stops).",
+    ):
+        st.session_state["sec2_show_step1"] = False
+        st.session_state["sec2_show_step2"] = True
+        st.session_state["sec2_show_step3"] = False
+
+    # ===================================================================
+    # STEP 3: Lumpsum Deployment Planner
+    # ===================================================================
+    _lumpsum_input = st.number_input(
+        "Lumpsum ₹ to deploy",
+        min_value=0.0,
+        value=float(st.session_state.get("sec2_lumpsum_amount", 0.0)),
+        step=10000.0,
+        key="sec2_lumpsum_input",
+        help="Enter a lumpsum amount to allocate across underweight buckets and same-person funds.",
+    )
+    st.session_state["sec2_lumpsum_amount"] = _lumpsum_input
+
+    if st.button(
+        "Step 3 · Deploy Lumpsum",
+        key="sec2_step3_btn",
+        use_container_width=True,
+        help="Allocate the entered lumpsum across underweight buckets / same-person funds.",
+    ):
+        st.session_state["sec2_show_step1"] = False
+        st.session_state["sec2_show_step2"] = False
+        st.session_state["sec2_show_step3"] = True
+
+    if st.session_state.get("sec2_show_step1") and is_valid_plan:
         rebal_rows, rebal_sum, harvest_rows = _build_tax_aware_rebalance_plan(
             rows,
             actual_exp_mv,
@@ -4311,11 +4884,12 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             ctx=ctx,
             mf_txs=mf_txs,
             end_date=_target_date,
+            use_projected=False,  # Engine 1: immediate tax harvesting on current drift only
         )
-        st.markdown("###### Tax-Aware Rebalancing Plan (Max ₹1.25L LTCG Harvest + Buy-First Top-Up)")
+        st.markdown("###### Step 1 · Immediate Rebalance & Tax Harvesting (Current Drift Only)")
         st.caption(
-            "Drift/actions measured against your 12-month projected position (current + SIP/STP flows); "
-            "LTCG sell caps use lots you actually hold today. "
+            "Drift/actions measured against current position (not projected).  "
+            "LTCG sell caps use lots you actually hold today.  "
             f"Systematic run-rate: SIPs ₹{_sip_monthly:,.0f}/mo, STPs ₹{_stp_monthly:,.0f}/mo."
         )
         r1, r2, r3 = st.columns(3)
@@ -4324,29 +4898,31 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         r3.metric("Fresh Buy / SIP Required", _fmt_inr_l_cr(rebal_sum["total_fresh_buy"]))
         ui.safe_dataframe(pd.DataFrame(rebal_rows), empty_message="No rebalancing actions needed.")
 
-        # ---- Fund-level harvesting: specific schemes/lots to redeem ----
-        if harvest_rows:
-            st.markdown(
-                f"###### Fund-Level LTCG Harvesting (Specific Lots, Tax-Free Within ₹1.25L) — {person_scope}"
-            )
-            st.caption(
-                "Redeem these specific lots to raise the tax-free sell amount above. "
-                "Sorted by lowest gain-per-unit first so you redeem more units per ₹ of exemption. "
-                "The ₹1.25L LTCG exemption is per PAN per FY — this plan is scoped to your person. "
-                "Direct equity holdings (if any) are not included in this MF page's tax calculation; "
-                "consider them separately for your overall LTCG position."
-            )
-            ui.safe_dataframe(pd.DataFrame(harvest_rows), empty_message="No lots to harvest.")
+        # Fund-level same-person redeploy / execution plan
+        st.markdown(f"###### Fund-Level Same-Person Redeploy Plan — {person_scope}")
+        st.caption(
+            "Each sell is paired with a buy in an underweight bucket held by the same person.  "
+            "If no eligible underweight target fund exists, shows 'Hold cash / manual review'."
+        )
+        person_name = getattr(getattr(ctx, "filters", None), "person_name", None) or ""
+        redeploy_rows = _build_same_person_redeploy_plan(
+            harvest_rows, rows, actual_exp_mv, existing_plan_pct, total_mf, person_name
+        )
+        if redeploy_rows:
+            ui.safe_dataframe(pd.DataFrame(redeploy_rows), empty_message="No redeploy actions needed.")
+            total_deploy = sum(float(r.get("Deploy ₹") or 0) for r in redeploy_rows)
             st.success(
-                f"Total fund-level harvest: ₹{sum(r['Proceeds ₹'] for r in harvest_rows):,.0f} "
-                f"(realized LTCG ₹{sum(r['Gain ₹'] for r in harvest_rows):,.0f}, within ₹1.25L exemption)."
+                f"Total proceeds: ₹{sum(r['Proceeds ₹'] for r in redeploy_rows):,.0f}  |  "
+                f"Total deployed: ₹{total_deploy:,.0f}  |  "
+                f"Realized LTCG: ₹{sum(r['Gain ₹'] for r in redeploy_rows):,.0f}"
             )
         else:
-            st.caption("No LTCG-eligible lots available for tax-free harvesting in overweight buckets.")
+            st.caption("No harvest lots available for redeploy.")
 
         # ---- STP adjustment recommendations ----
         stp_adj = _compute_stp_adjustments(
-            rows, stp_entries, projected_exp_pct, existing_plan_pct, _proj_total
+            rows, stp_entries, projected_exp_pct, existing_plan_pct, _proj_total,
+            stp_overrides=_saved_stp_overrides,  # Engine 2: overrides drive current STP
         )
         if stp_adj:
             st.markdown(
@@ -4943,8 +5519,6 @@ def _lot_tax_rows(ctx: AppContext, rows: list[dict], mf_txs: list[dict],
                   end_date: date) -> list[dict]:
     """One row per FIFO lot with its tax category, for tax-aware planning."""
     out: list[dict] = []
-    person_id = getattr(getattr(ctx, "filters", None), "person_id", None)
-    person_name = getattr(getattr(ctx, "filters", None), "person_name", None) or "All people"
     for r in rows:
         code = str(r.get("scheme_code") or "")
         if not code:
@@ -4975,8 +5549,6 @@ def _lot_tax_rows(ctx: AppContext, rows: list[dict], mf_txs: list[dict],
                 "tax_category": desc,
                 "rate": rate,
                 "est_tax_if_redeemed": est_tax,
-                "person_id": person_id,
-                "person_name": person_name,
                 "warning": warning,
             })
     return out

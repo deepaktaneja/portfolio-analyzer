@@ -842,15 +842,14 @@ def test_build_tax_aware_rebalance_plan_uses_projected_position():
         rows, actual_exp_mv, target_exp_pct, total_mf)
     rows_proj, _sum_proj, _harvest_proj = _build_tax_aware_rebalance_plan(
         rows, actual_exp_mv, target_exp_pct, total_mf,
-        projected_exp_mv=projected_exp_mv,
-        use_projected=True)
+        projected_exp_mv=projected_exp_mv)
 
     cur_large = next(r for r in rows_current if r["Exposure Bucket"] == "Large Cap")
     proj_large = next(r for r in rows_proj if r["Exposure Bucket"] == "Large Cap")
     # Drift is measured against the projected (12-mo) position when supplied.
-    assert proj_large["Planned / Target Basis ₹"] == 2200.0
+    assert proj_large["Projected ₹ (12 mo)"] == 2200.0
     assert proj_large["Actual ₹ (Today)"] == 1000.0
-    assert proj_large["Drift ₹ (vs Target)"] < cur_large["Drift ₹ (vs Target)"]
+    assert proj_large["Drift ₹ (vs 12-mo projected)"] < cur_large["Drift ₹ (vs 12-mo projected)"]
     # More overweight projected -> more tax-free sell.
     assert proj_large["Tax-Free Sell ₹"] > cur_large["Tax-Free Sell ₹"]
 
@@ -884,7 +883,6 @@ def test_build_tax_aware_rebalance_plan_skips_trades_when_projected_in_range():
     rows_plan, _sum_plan, _harvest_plan = _build_tax_aware_rebalance_plan(
         rows, actual_exp_mv, target_exp_pct, total_mf,
         projected_exp_mv=projected_exp_mv,
-        use_projected=True,
     )
     for row in rows_plan:
         assert row["Action"] == "Within Range (No Trade)"
@@ -927,13 +925,8 @@ def test_compute_stp_adjustments_reduce_when_above_max():
     assert dest_funds == {"HDFC Large Cap", "ICICI Large Cap"}
     for a in adj:
         assert a["Bucket"] == "Large Cap"
-        # No forced stop: active STPs stay running.  Overweight buckets are
-        # rebalanced by redirecting future SIP / lumpsum / harvesting to
-        # underweight buckets, not by zeroing out the STP.
-        assert a["Change STP ₹/mo"] == 0
-        assert a["Recommended STP ₹/mo"] == a["Current STP ₹/mo"]
-        assert a["Recommended STP ₹/yr"] == a["Recommended STP ₹/mo"] * 12
-        assert "keep stp active" in a["Reason"].lower()
+        assert a["Change STP ₹/mo"] < 0  # reduction
+        assert a["Recommended STP ₹/mo"] < a["Current STP ₹/mo"]
 
 
 def test_compute_stp_adjustments_increase_when_below_min():
@@ -1179,7 +1172,6 @@ def test_build_tax_aware_rebalance_plan_trades_only_out_of_range_buckets():
     rows_plan, _sum_plan, _harvest_plan = _build_tax_aware_rebalance_plan(
         rows, actual_exp_mv, target_exp_pct, total_mf,
         projected_exp_mv=projected_exp_mv,
-        use_projected=True,
     )
     actions = {r["Exposure Bucket"]: r["Action"] for r in rows_plan}
     assert actions["Large Cap"] == "Within Range (No Trade)"
