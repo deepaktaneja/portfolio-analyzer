@@ -4031,6 +4031,7 @@ def _build_tax_aware_rebalance_plan(
     ctx: AppContext | None = None,
     mf_txs: list[dict] | None = None,
     end_date: date | None = None,
+    use_projected: bool = True,
 ) -> tuple[list[dict], dict[str, float], list[dict]]:
     """Compute a buy-biased, LTCG-capped (₹1.25L) rebalancing plan across EXPOSURE_BUCKETS.
 
@@ -4145,7 +4146,7 @@ def _build_tax_aware_rebalance_plan(
         # If the projected position already sits inside the target range,
         # skip ALL rebalancing trades for this bucket (no sells, no buys).
         _in_range = False
-        if projected_exp_mv is not None:
+        if use_projected and projected_exp_mv is not None:
             _r = _as_range(target_exp_pct.get(b, 0.0))
             _pp = proj_pct[b]
             _in_range = _r["min"] - 0.5 <= _pp <= _r["max"] + 0.5
