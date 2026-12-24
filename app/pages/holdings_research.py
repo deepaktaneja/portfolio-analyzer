@@ -3977,19 +3977,8 @@ def _compute_stp_adjustments(
             monthly_reduction = excess_value / 12.0
             if monthly_reduction <= 0:
                 continue
-            recommended_total = max(0.0, monthly_total - monthly_reduction)
-            adjustments.append({
-                "Source Fund": src_name,
-                "Dest Fund": dst_name,
-                "Bucket": b,
-                "Person": person or "—",
-                "Current STP ₹/mo": round(monthly_total, 0),
-                "Recommended STP ₹/mo": round(recommended_total, 0),
-                "Recommended STP ₹/yr": round(recommended_total * 12, 0),
-                "Change STP ₹/mo": round(recommended_total - monthly_total, 0),
-                "Change STP ₹/yr": round((recommended_total - monthly_total) * 12, 0),
-                "Reason": f"Projected {pp:.1f}% above max {r['max']:.1f}%",
-            })
+            rec = max(0.0, monthly_total - monthly_reduction)
+            reason = f"Projected {pp:.1f}% above max {r['max']:.1f}%"
         elif pp < r["min"] - 0.5:
             shortfall_pct = r["min"] - pp
             shortfall_value = shortfall_pct / 100.0 * proj_total
@@ -4214,12 +4203,28 @@ def _build_tax_aware_rebalance_plan(
             and drifts.get(b, 0.0) < -1.0
         }
         if equity_overweight:
-            candidates = [
-                l for l in all_lots
-                if l.get("bucket") in equity_overweight
-                and str(l.get("tax_category") or "").startswith("Equity LTCG")
-                and float(l.get("gain_if_redeemed") or 0) > 0
-            ]
+            def _norm_lot_bucket(val: str | None) -> str:
+                s = (val or "").strip()
+                if s in EXPOSURE_BUCKETS:
+                    return s
+                if s in ("Debt", "Arbitrage"):
+                    return "Debt & Arbitrage"
+                return s
+
+            candidates = []
+            for l in all_lots:
+                b_lot = _norm_lot_bucket(l.get("bucket"))
+                if b_lot not in equity_overweight:
+                    continue
+                tc = str(l.get("tax_category") or "")
+                is_ltcg = tc.startswith("Equity LTCG") or ("LTCG" in tc and "STCG" not in tc)
+                if not is_ltcg:
+                    continue
+                if float(l.get("gain_if_redeemed") or 0) <= 0:
+                    continue
+                lot_copy = dict(l)
+                lot_copy["bucket"] = b_lot
+                candidates.append(lot_copy)
             # Harvest lowest gain-per-unit lots first → more units per ₹ of exemption
             candidates.sort(key=lambda l: float(l.get("gain_per_unit") or 0))
             remaining_ltcg = {b: float(est_ltcg_by_bucket.get(b, 0.0)) for b in equity_overweight}
@@ -4267,11 +4272,48 @@ def _build_tax_aware_rebalance_plan(
                 h["Proceeds ₹"] = round(h["Proceeds ₹"] + proceeds, 0)
                 h["Gain ₹"] = round(h["Gain ₹"] + gain, 0)
             harvest_rows = list(harvest_agg.values())
+            if not harvest_rows and any(v > 0 for v in sells_by_bucket.values()):
+                print(
+                    f"[rebal-debug] all_lots={len(all_lots)} candidates={len(candidates)} "
+                    f"sells_by_bucket={sells_by_bucket} est_ltcg={est_ltcg_by_bucket}"
+                )
+
+    # Fallback: if lot-level harvesting returned empty (e.g., exception or unmapped lots)
+    # but bucket-level sells are non-zero, build bucket-level harvest rows so the
+    # Same-Person Redeploy Plan still pairs sells with underweight buy funds.
+    if not harvest_rows and any(float(v or 0) > 0 for v in sells_by_bucket.values()):
+        for b_sell, amt_sell in sells_by_bucket.items():
+            amt_val = float(amt_sell or 0.0)
+            if amt_val <= 0:
+                continue
+            src_row = next(
+                (
+                    r for r in rows
+                    if (r.get("bucket") or r.get("Bucket") or "") == b_sell
+                    and float(r.get("market_value") or r.get("Market Value") or 0) > 0
+                ),
+                None,
+            )
+            scheme_name = (
+                (src_row or {}).get("scheme_name")
+                or (src_row or {}).get("Scheme")
+                or f"{b_sell} (bucket harvest)"
+            )
+            harvest_rows.append({
+                "Scheme": scheme_name,
+                "Bucket": b_sell,
+                "Units to redeem": 0.0,
+                "NAV ₹": 0.0,
+                "Proceeds ₹": round(amt_val, 0),
+                "Gain ₹": round(float(est_ltcg_by_bucket.get(b_sell, 0.0)), 0),
+                "Tax ₹ (within exemption)": 0.0,
+                "Note": "Bucket-level harvest (lot-level match empty)",
+            })
 
     # ---- Same-person redeploy / execution plan ----
     person_name = getattr(getattr(ctx, "filters", None), "person_name", None) or ""
     redeploy_rows = _build_same_person_redeploy_plan(
-        harvest_rows, rows, actual_exp_mv, target_exp_pct, total_mf, person_name
+        harvest_rows, rows, actual_exp_mv, target_exp_pct, total_mf, person_name, mf_txs=mf_txs
     )
 
     # Aggregate Deploy ₹ by buy exposure bucket → buy_harvest per bucket
@@ -4337,10 +4379,6 @@ def _build_tax_aware_rebalance_plan(
             "Fresh Buy / SIP ₹": round(fresh_buy, 0),
         })
 
-    # Initialize harvest_rows before summary so Est. LTCG can reference it even when
-    # ctx/mf_txs/end_date are not supplied (e.g. unit tests).
-    harvest_rows: list[dict] = []
-
     summary = {
         "total_tax_free_sell": round(total_harvested, 0),
         # Est. LTCG ₹ comes from the summed redemption (harvest) rows when fund-level
@@ -4365,22 +4403,18 @@ def _build_same_person_redeploy_plan(
     target_exp_pct: dict[str, float | RangeDict],
     total_mf: float,
     person_name: str,
+    mf_txs: list[dict] | None = None,
 ) -> list[dict]:
     """Build a same-person redeploy / execution plan.
 
     Pairs each sell (from harvest_rows) with a buy target in an underweight bucket
     held by the same person.  If no eligible underweight target fund exists for a
     person, shows ``"Hold cash / manual review"`` as the Buy Scheme.
-
-    All inputs are already person-scoped (``rows`` comes from ``_scheme_rows(ctx)``
-    which filters by ``ctx.filters.person_id`` / ``person_name``), so sells and buys
-    are guaranteed to belong to the same person — never cross-person.
     """
     person = person_name or "—"
     if not harvest_rows:
         return []
 
-    # Compute target MVs and drifts per exposure bucket (midpoint of target range).
     target_mvs = {}
     drifts = {}
     for b in EXPOSURE_BUCKETS:
@@ -4390,23 +4424,53 @@ def _build_same_person_redeploy_plan(
 
     underweight_buckets = [b for b in EXPOSURE_BUCKETS if drifts[b] > 1.0]
 
-    # Map 7-bucket label to exposure bucket.
     def _to_exposure(b7: str) -> str:
         if b7 in ("Debt", "Arbitrage"):
             return "Debt & Arbitrage"
         if b7 == "Hybrid":
-            return "Large Cap"  # hybrid equity sleeve approximates large cap
+            return "Large Cap"
         return b7
 
-    # Index: exposure bucket → schemes held by the person in that bucket.
-    bucket_to_schemes: dict[str, list[dict]] = {b: [] for b in EXPOSURE_BUCKETS}
+    def _row_person(rec: dict) -> str:
+        for k in ("person_name", "person", "Person", "owner", "holder"):
+            val = str(rec.get(k) or "").strip()
+            if val and val != "—":
+                return val
+        return person
+
+    scheme_to_person: dict[str, str] = {}
+    for tx in mf_txs or []:
+        tp = str(tx.get("person_name") or tx.get("person") or "").strip()
+        if not tp or tp == "—":
+            continue
+        for k in ("scheme_code", "scheme_name", "amfi_code"):
+            val = str(tx.get(k) or "").strip()
+            if val:
+                scheme_to_person.setdefault(val, tp)
+
+    # Index: (person, exposure bucket) -> active schemes held by that person.
+    bucket_to_schemes: dict[tuple[str, str], list[dict]] = {}
     for r in rows or []:
+        s_name = str(r.get("scheme_name") or r.get("Scheme") or "").strip()
+        s_code = str(r.get("scheme_code") or "").strip()
+        p = _row_person(r)
+        if p == "—":
+            p = scheme_to_person.get(s_code) or scheme_to_person.get(s_name) or "—"
+        if p != "—":
+            if s_name:
+                scheme_to_person[s_name] = p
+            if s_code:
+                scheme_to_person[s_code] = p
+
+        mv = float(r.get("market_value") or 0.0)
+        units = float(r.get("units") or 0.0) if "units" in r else None
+        if mv <= 0.0 or (units is not None and units <= 0.0):
+            continue
         b7 = r.get("bucket") or ""
         eb = _to_exposure(b7)
-        if eb in bucket_to_schemes:
-            bucket_to_schemes[eb].append(r)
+        if eb in EXPOSURE_BUCKETS:
+            bucket_to_schemes.setdefault((p, eb), []).append(r)
 
-    # Track remaining drift per underweight bucket.
     remaining_drift = {b: drifts[b] for b in underweight_buckets}
 
     deploy_plan: list[dict] = []
@@ -4418,10 +4482,13 @@ def _build_same_person_redeploy_plan(
         tax = float(sell.get("Tax ₹ (within exemption)") or 0)
         sell_scheme = str(sell.get("Scheme", ""))
         sell_bucket_7 = str(sell.get("Bucket", ""))
+        sell_person = _row_person(sell)
+        if sell_person == "—" and sell_scheme in scheme_to_person:
+            sell_person = scheme_to_person[sell_scheme]
 
         if proceeds <= 0:
             deploy_plan.append({
-                "Person": person,
+                "Person": sell_person,
                 "Sell Scheme": sell_scheme,
                 "Sell Bucket": sell_bucket_7,
                 "Units to redeem": round(units, 4),
@@ -4435,7 +4502,6 @@ def _build_same_person_redeploy_plan(
             })
             continue
 
-        # Deploy proceeds to underweight buckets (same person only).
         deployed = 0.0
         buy_scheme = "Hold cash / manual review"
         buy_bucket = ""
@@ -4443,21 +4509,28 @@ def _build_same_person_redeploy_plan(
         for ub in underweight_buckets:
             if remaining_drift.get(ub, 0) <= 0:
                 continue
-            schemes = bucket_to_schemes.get(ub, [])
+            schemes = bucket_to_schemes.get((sell_person, ub), [])
             if not schemes:
                 continue
-            # Use the scheme with the largest market value in the underweight bucket.
-            target = max(schemes, key=lambda s: float(s.get("market_value") or 0))
+
+            def _concentration_key(s: dict) -> tuple[int, float, str]:
+                name = str(s.get("scheme_name") or s.get("scheme_code") or "")
+                low = name.lower()
+                is_hybrid = 1 if ("hybrid" in low or "balanced" in low) else 0
+                mv = float(s.get("market_value") or 0)
+                return (is_hybrid, mv, name)
+
+            target = min(schemes, key=_concentration_key)
             deploy_amt = min(proceeds - deployed, remaining_drift[ub])
             if deploy_amt > 0:
                 buy_scheme = str(target.get("scheme_name", target.get("scheme_code", "")))
                 buy_bucket = ub
                 remaining_drift[ub] -= deploy_amt
                 deployed += deploy_amt
-                break  # deploy all proceeds to one bucket per sell row
+                break
 
         deploy_plan.append({
-            "Person": person,
+            "Person": sell_person,
             "Sell Scheme": sell_scheme,
             "Sell Bucket": sell_bucket_7,
             "Units to redeem": round(units, 4),
@@ -4907,7 +4980,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         )
         person_name = getattr(getattr(ctx, "filters", None), "person_name", None) or ""
         redeploy_rows = _build_same_person_redeploy_plan(
-            harvest_rows, rows, actual_exp_mv, existing_plan_pct, total_mf, person_name
+            harvest_rows, rows, actual_exp_mv, existing_plan_pct, total_mf, person_name, mf_txs=mf_txs
         )
         if redeploy_rows:
             ui.safe_dataframe(pd.DataFrame(redeploy_rows), empty_message="No redeploy actions needed.")
