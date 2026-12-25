@@ -5066,16 +5066,29 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         # ---- 12-month projected vs target exposure summary (always shown) ----
         proj_summary_rows = []
         out_of_range = []
+        _code_to_exp_bucket: dict[str, str] = {}
+        for _r in rows or []:
+            _c = str(_r.get("scheme_code") or "").strip().upper()
+            _b7 = str(_r.get("bucket") or "").strip()
+            if _c and _b7:
+                _eb = _bucket_to_exposure(_b7)
+                if _eb in EXPOSURE_BUCKETS:
+                    _code_to_exp_bucket[_c] = _eb
         _db_bucket_mo: dict[str, float] = {}
         for _ov_k, _ov_v in (_saved_stp_overrides or {}).items():
             if not isinstance(_ov_k, tuple) or len(_ov_k) < 3:
                 continue
+            _src_c = str(_ov_k[0] or "").strip().upper()
             _ov_b = str(_ov_k[2] or "").strip()
+            _amt_mo = float(_ov_v or 0.0)
             _mapped_b = _bucket_to_exposure(_ov_b) if _ov_b else ""
             if _mapped_b not in EXPOSURE_BUCKETS and _ov_b.lower() == "hybrid":
                 _mapped_b = "Large Cap"
             if _mapped_b in EXPOSURE_BUCKETS:
-                _db_bucket_mo[_mapped_b] = _db_bucket_mo.get(_mapped_b, 0.0) + float(_ov_v or 0.0)
+                _db_bucket_mo[_mapped_b] = _db_bucket_mo.get(_mapped_b, 0.0) + _amt_mo
+            _src_b = _code_to_exp_bucket.get(_src_c, "Debt & Arbitrage")
+            if _src_b in EXPOSURE_BUCKETS:
+                _db_bucket_mo[_src_b] = _db_bucket_mo.get(_src_b, 0.0) - _amt_mo
         _db_total_12m_flow = sum(_db_bucket_mo.values()) * 12.0
         _proj_base_total = float(_proj_total or total_mf or 0.0)
         _db_denom = max(1.0, float(total_mf or 0.0) + _db_total_12m_flow) if _saved_stp_overrides else _proj_base_total
@@ -5140,6 +5153,75 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 f"(out_of_range={out_of_range}, entries={_n_stp}, overrides={_n_ov}, proj_total={_proj_total:,.0f}). "
                 "Check scheme_code / person_scope mapping."
             )
+
+        # ---- Budget-neutral check & Net Projected 12m Allocation AFTER STP Changes ----
+        _adj_delta_by_bucket_mo: dict[str, float] = {}
+        for _row in (stp_adj or []):
+            _b_adj = str(_row.get("Bucket") or "").strip()
+            _chg_mo = float(_row.get("Change STP ₹/mo") or 0.0)
+            if _b_adj in EXPOSURE_BUCKETS:
+                _adj_delta_by_bucket_mo[_b_adj] = _adj_delta_by_bucket_mo.get(_b_adj, 0.0) + _chg_mo
+
+        # If recommendations add net monthly STP (e.g. Mid Cap increase), offset by trimming
+        # buckets with the most headroom above their min target (Large Cap first).
+        _net_extra_mo = sum(_adj_delta_by_bucket_mo.values())
+        if _net_extra_mo > 0 and _saved_stp_overrides:
+            _donor_order = [
+                _b for _b in ("Large Cap", "Small Cap", "International")
+                if _b in EXPOSURE_BUCKETS and _b != "Debt & Arbitrage"
+            ]
+            _rem_trim = _net_extra_mo
+            for _d in _donor_order:
+                if _rem_trim <= 0:
+                    break
+                _rng_d = _as_range(existing_plan_pct.get(_d, 0.0))
+                _base_mv_d = max(0.0, float(actual_exp_mv.get(_d, 0.0)) + _db_bucket_mo.get(_d, 0.0) * 12.0)
+                _cur_pct_d = _db_projected_exp_pct.get(_d, 0.0) if "_db_projected_exp_pct" in locals() else 0.0
+                _headroom_pct = max(0.0, _cur_pct_d - float(_rng_d["min"]))
+                _max_trim_mo = min(
+                    max(0.0, _db_bucket_mo.get(_d, 0.0)),
+                    (_headroom_pct / 100.0) * max(1.0, float(_db_denom)) / 12.0,
+                )
+                _trim_here = min(_rem_trim, _max_trim_mo)
+                if _trim_here > 0:
+                    _adj_delta_by_bucket_mo[_d] = _adj_delta_by_bucket_mo.get(_d, 0.0) - _trim_here
+                    _rem_trim -= _trim_here
+
+        if _saved_stp_overrides and (stp_adj or any(_db_bucket_mo.values())):
+            _after_mv_map: dict[str, float] = {}
+            for _b in EXPOSURE_BUCKETS:
+                _base_mv = max(0.0, float(actual_exp_mv.get(_b, 0.0)) + _db_bucket_mo.get(_b, 0.0) * 12.0)
+                _delta_mo = _adj_delta_by_bucket_mo.get(_b, 0.0)
+                _src_offset_mo = -_delta_mo if (_b == "Debt & Arbitrage" and _delta_mo == 0.0) else 0.0
+                _after_mv_map[_b] = max(0.0, _base_mv + (_delta_mo + _src_offset_mo) * 12.0)
+            _after_denom = max(1.0, sum(_after_mv_map.values()))
+            _after_rows = []
+            for _b in EXPOSURE_BUCKETS:
+                _rng = _as_range(existing_plan_pct.get(_b, 0.0))
+                _cur_mv = float(actual_exp_mv.get(_b, 0.0))
+                _cur_pct = (_cur_mv / total_mf * 100.0) if total_mf > 0 else 0.0
+                _net_stp_12m = (_db_bucket_mo.get(_b, 0.0) + _adj_delta_by_bucket_mo.get(_b, 0.0)) * 12.0
+                _after_mv = _after_mv_map[_b]
+                _after_pct = (_after_mv / _after_denom) * 100.0
+                if _after_pct < float(_rng["min"]):
+                    _st_after = f"Below min ({_after_pct - float(_rng['min']):+.1f}%)"
+                elif _after_pct > float(_rng["max"]):
+                    _st_after = f"Above max ({_after_pct - float(_rng['max']):+.1f}%)"
+                else:
+                    _st_after = "Within range"
+                _after_rows.append({
+                    "Bucket": _b,
+                    "Current ₹": round(_cur_mv, 0),
+                    "Current %": round(_cur_pct, 1),
+                    "Adjusted 12m STP ₹": round(_net_stp_12m, 0),
+                    "After 12m ₹": round(_after_mv, 0),
+                    "After 12m %": round(_after_pct, 1),
+                    "Target Min %": round(float(_rng["min"]), 1),
+                    "Target Max %": round(float(_rng["max"]), 1),
+                    "Status": _st_after,
+                })
+            st.markdown(f"###### Projected 12-Month Allocation AFTER Recommended STP Changes — {person_scope}")
+            ui.safe_dataframe(pd.DataFrame(_after_rows), empty_message="No post-adjustment projection.")
 
 
     # ===================================================================
