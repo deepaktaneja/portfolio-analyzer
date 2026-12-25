@@ -5078,6 +5078,8 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 _db_bucket_mo[_mapped_b] = _db_bucket_mo.get(_mapped_b, 0.0) + float(_ov_v or 0.0)
         _db_total_12m_flow = sum(_db_bucket_mo.values()) * 12.0
         _proj_base_total = float(_proj_total or total_mf or 0.0)
+        _db_denom = max(1.0, float(total_mf or 0.0) + _db_total_12m_flow) if _saved_stp_overrides else _proj_base_total
+        _db_projected_exp_pct: dict[str, float] = {}
         for _b in EXPOSURE_BUCKETS:
             _rng = _as_range(existing_plan_pct.get(_b, 0.0))
             _cur_mv = float(actual_exp_mv.get(_b, 0.0))
@@ -5085,11 +5087,11 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             _db_flow_12m = _db_bucket_mo.get(_b, 0.0) * 12.0
             if _saved_stp_overrides and _proj_base_total > 0:
                 _proj_mv = max(0.0, _cur_mv + _db_flow_12m)
-                _denom = max(1.0, float(total_mf or 0.0) + _db_total_12m_flow)
-                _proj_pct = (_proj_mv / _denom) * 100.0
+                _proj_pct = (_proj_mv / _db_denom) * 100.0
             else:
                 _proj_pct = float(projected_exp_pct.get(_b, 0.0))
                 _proj_mv = (_proj_pct / 100.0) * _proj_base_total
+            _db_projected_exp_pct[_b] = _proj_pct
             if _proj_pct > _rng["max"] + 0.5:
                 _status = f"Above max (+{_proj_pct - _rng['max']:.1f}%)"
                 out_of_range.append(_b)
@@ -5100,9 +5102,11 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 _status = "Within range"
             proj_summary_rows.append({
                 "Bucket": _b,
+                "Current ₹": round(_cur_mv, 0),
                 "Current %": round(_cur_pct, 1),
-                "Projected 12m %": round(_proj_pct, 1),
+                "12m STP ₹": round(_db_flow_12m, 0),
                 "Projected 12m ₹": round(_proj_mv, 0),
+                "Projected 12m %": round(_proj_pct, 1),
                 "Target Min %": round(float(_rng["min"]), 1),
                 "Target Max %": round(float(_rng["max"]), 1),
                 "Status": _status,
@@ -5112,7 +5116,11 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
 
         # ---- STP adjustment recommendations ----
         stp_adj = _compute_stp_adjustments(
-            rows, stp_entries, projected_exp_pct, existing_plan_pct, _proj_total,
+            rows,
+            stp_entries,
+            _db_projected_exp_pct if _saved_stp_overrides else projected_exp_pct,
+            existing_plan_pct,
+            _db_denom if _saved_stp_overrides else _proj_total,
             stp_overrides=_saved_stp_overrides,  # Engine 2: overrides drive current STP
         )
         st.markdown(
@@ -5206,7 +5214,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             stp_entries=stp_entries,
             sip_stp_flow=monthly_flow_by_bucket,
             projected_exp_mv=projected_exp_mv,
-            projected_exp_pct=projected_exp_pct,
+            projected_exp_pct=_db_projected_exp_pct if _saved_stp_overrides else projected_exp_pct,
             harvest_rows=harvest_rows,
             stp_adjustments=stp_adj,
         )
