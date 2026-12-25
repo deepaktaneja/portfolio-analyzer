@@ -3629,7 +3629,8 @@ def save_stp_monthly_overrides(
             """
         )
         pkey = person_key or "all"
-        conn.execute("DELETE FROM stp_monthly_overrides WHERE person_key = ?", (pkey,))
+        if entries:
+            conn.execute("DELETE FROM stp_monthly_overrides WHERE person_key = ?", (pkey,))
         aggregated: dict[tuple[str, str, str], dict] = {}
         for row in entries:
             src_code = str(row.get("source_code") or "").strip().upper()
@@ -3852,141 +3853,165 @@ def _compute_stp_adjustments(
         return adjustments
 
     code_to_bucket: dict[str, str] = {}
-    for r in (rows or []):
+    code_to_name: dict[str, str] = {}
+    active_by_bucket: dict[str, list[dict]] = {}
+    for r in rows or []:
         code = str(r.get("scheme_code") or "").strip().upper()
-        b = r.get("bucket")
-        if code and b:
-            code_to_bucket[code] = b
+        name = str(r.get("scheme_name") or "").strip()
+        if code and name:
+            code_to_name[code] = name
+        b7 = str(r.get("bucket") or "").strip()
+        eb = _bucket_to_exposure(b7) if b7 else ""
+        if code and eb:
+            code_to_bucket[code] = eb
+        mv = float(r.get("market_value") or 0.0)
+        units = float(r.get("units") or 0.0) if "units" in r else None
+        if mv > 0.0 and (units is None or units > 0.0) and eb in EXPOSURE_BUCKETS:
+            active_by_bucket.setdefault(eb, []).append(r)
 
-    # Group inferred STP entries by (person, source_code, dest_code, exposure_bucket).
-    groups: dict[tuple[str, str, str, str], list[dict]] = {}
-    order: list[tuple[str, str, str, str]] = []
+    # Index readable names/buckets from stp_entries without summing raw amounts.
+    entry_meta: dict[tuple[str, str, str], dict] = {}
     for e in (stp_entries or []):
+        person = str(e.get("person_name") or e.get("person") or "—").strip() or "—"
         src_code = str(e.get("source_code") or "").strip().upper()
         dst_code = str(e.get("dest_code") or "").strip().upper()
-        person = str(e.get("person_name") or "").strip()
-        if not src_code or not dst_code:
-            continue
-        bucket = code_to_bucket.get(dst_code)
-        if not bucket:
-            continue
-        b = _bucket_to_exposure(bucket)
-        if b not in EXPOSURE_BUCKETS:
-            continue
-        key = (person, src_code, dst_code, b)
-        if key not in groups:
-            groups[key] = []
-            order.append(key)
-        groups[key].append(e)
-
-    # Track which (source_code, dest_code) pairs are covered by inferred STP
-    # entries, so overrides replace the current amount in those rows rather than
-    # creating duplicate rows.
-    covered_pairs: set[tuple[str, str]] = set()
-    for key in order:
-        covered_pairs.add((key[1], key[2]))
-
-    # Add override-only keys for overrides NOT covered by inferred STP entries.
-    override_keys: list[tuple[str, str, str, str]] = []
-    override_by_pair: dict[tuple[str, str], float] = {}
-    if stp_overrides:
-        for (src_code, dst_code, bucket_7), amt in stp_overrides.items():
-            if not src_code or not dst_code or amt <= 0:
-                continue
-            override_by_pair[(src_code, dst_code)] = float(amt)
-            if (src_code, dst_code) in covered_pairs:
-                continue  # stp_entries row exists; override replaces current there
-            b = _bucket_to_exposure(bucket_7)
-            if b not in EXPOSURE_BUCKETS:
-                continue
-            key = ("—", src_code, dst_code, b)
-            override_keys.append(key)
-
-    all_keys = order + override_keys
-
-    aggregated: dict[tuple[str, str, str, str], dict] = {}
-    for key in all_keys:
-        person, src_code, dst_code, b = key
-        entries = groups.get(key, [])
-
-        # Current STP ₹/mo: override takes precedence; else sum inferred entries.
-        override_amt = override_by_pair.get((src_code, dst_code), 0.0)
-        if override_amt > 0:
-            monthly_total = override_amt
-            source_name = str(entries[0].get("source") or src_code) if entries else src_code
-            dest_name = str(entries[0].get("dest") or dst_code) if entries else dst_code
-            freq = _stp_freq_label(entries) if entries else "Monthly"
-        elif entries:
-            monthly_total = sum(_monthly_from_stp_matches([e]) for e in entries)
-            source_name = str(entries[0].get("source") or src_code)
-            dest_name = str(entries[0].get("dest") or dst_code)
-            freq = _stp_freq_label(entries)
-        else:
-            continue
-
-        if monthly_total <= 0:
-            continue
-
-        aggregated[key] = {
-            "Person": person or "—",
-            "Source Fund": source_name,
-            "Dest Fund": dest_name,
-            "Bucket": b,
-            "Current STP ₹/mo": round(monthly_total, 0),
+        src_name = str(e.get("source_name") or e.get("source_fund") or code_to_name.get(src_code) or src_code or "Source").strip()
+        dst_name = str(e.get("dest_name") or e.get("dest_fund") or code_to_name.get(dst_code) or dst_code or "Dest").strip()
+        freq = str(e.get("frequency") or "Monthly").strip() or "Monthly"
+        bucket = code_to_bucket.get(dst_code) or _bucket_to_exposure(str(e.get("bucket") or ""))
+        meta = {
+            "Person": person,
+            "Source Fund": src_name,
+            "Dest Fund": dst_name,
+            "Bucket": bucket,
             "Frequency": freq,
         }
+        entry_meta[(person.lower(), src_code, dst_code)] = meta
+        entry_meta.setdefault(("", src_code, dst_code), meta)
+
+    aggregated: dict[tuple, dict] = {}
+
+    # Primary source of truth: stp_monthly_overrides (already monthly ₹ in DB).
+    # Primary source of truth: stp_monthly_overrides keyed by (source_code, dest_code, bucket).
+    for ov_key, ov_val in (stp_overrides or {}).items():
+        try:
+            monthly_amt = float(ov_val)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(ov_key, tuple) or len(ov_key) < 3:
+            continue
+        src_code = str(ov_key[0] or "").strip().upper()
+        dst_code = str(ov_key[1] or "").strip().upper()
+        ov_bucket = str(ov_key[2] or "").strip()
+        meta = entry_meta.get(("", src_code, dst_code)) or {}
+        _mapped = _bucket_to_exposure(ov_bucket) if ov_bucket else ""
+        if _mapped not in EXPOSURE_BUCKETS and ov_bucket.lower() == "hybrid":
+            _mapped = code_to_bucket.get(dst_code) or "Large Cap"
+        bucket = (
+            _mapped
+            if _mapped in EXPOSURE_BUCKETS
+            else (ov_bucket if ov_bucket in EXPOSURE_BUCKETS else (meta.get("Bucket") or code_to_bucket.get(dst_code) or ""))
+        )
+        if bucket not in EXPOSURE_BUCKETS:
+            continue
+        person = meta.get("Person") or "—"
+        src_name = meta.get("Source Fund") or code_to_name.get(src_code) or src_code or "Source"
+        dst_name = meta.get("Dest Fund") or code_to_name.get(dst_code) or dst_code or "Dest"
+        freq = meta.get("Frequency") or "Monthly"
+        key = (person.lower(), src_code or src_name, dst_code or dst_name, bucket)
+        aggregated[key] = {
+            "Person": person,
+            "Source Fund": src_name,
+            "Dest Fund": dst_name,
+            "Bucket": bucket,
+            "Frequency": freq,
+            "Current STP ₹/mo": monthly_amt,
+        }
+    # Fallback only when DB overrides are empty.
+    if not aggregated:
+        seen_entries: set[tuple] = set()
+        for e in (stp_entries or []):
+            person = str(e.get("person_name") or e.get("person") or "—").strip() or "—"
+            src_code = str(e.get("source_code") or "").strip().upper()
+            dst_code = str(e.get("dest_code") or "").strip().upper()
+            freq = str(e.get("frequency") or "Monthly").strip() or "Monthly"
+            raw_amt = e.get("monthly_amount") if e.get("monthly_amount") is not None else e.get("amount")
+            amt = float(raw_amt or 0.0)
+            sig = (person.lower(), src_code, dst_code, freq.lower(), round(amt, 2))
+            if sig in seen_entries:
+                continue
+            seen_entries.add(sig)
+            bucket = code_to_bucket.get(dst_code) or _bucket_to_exposure(str(e.get("bucket") or ""))
+            if bucket not in EXPOSURE_BUCKETS:
+                continue
+            src_name = str(e.get("source_name") or e.get("source_fund") or code_to_name.get(src_code) or src_code or "Source").strip()
+            dst_name = str(e.get("dest_name") or e.get("dest_fund") or code_to_name.get(dst_code) or dst_code or "Dest").strip()
+            key = (person.lower(), src_code or src_name, dst_code or dst_name, bucket)
+            if key not in aggregated:
+                aggregated[key] = {
+                    "Person": person,
+                    "Source Fund": src_name,
+                    "Dest Fund": dst_name,
+                    "Bucket": bucket,
+                    "Frequency": freq,
+                    "Current STP ₹/mo": 0.0,
+                }
+            aggregated[key]["Current STP ₹/mo"] += amt
 
     if not aggregated:
         return adjustments
 
-    baseline: list[dict] = []
-    for agg in aggregated.values():
-        curr = float(agg["Current STP ₹/mo"])
-        baseline.append(
-            {
-                "Person": agg["Person"],
-                "Source Fund": agg["Source Fund"],
-                "Dest Fund": agg["Dest Fund"],
-                "Bucket": agg["Bucket"],
-                "Frequency": agg["Frequency"],
-                "Current STP ₹/mo": curr,
-                "Recommended STP ₹/mo": curr,
-                "Recommended STP ₹/yr": curr * 12,
-                "Change STP ₹/mo": 0.0,
-                "Change STP ₹/yr": 0.0,
-                "Reason": "Keep STP active.",
-            }
-        )
+    baseline = [
+        {
+            "Person": agg["Person"],
+            "Source Fund": agg["Source Fund"],
+            "Dest Fund": agg["Dest Fund"],
+            "Bucket": agg["Bucket"],
+            "Frequency": agg["Frequency"],
+            "Current STP ₹/mo": float(agg["Current STP ₹/mo"]),
+            "Recommended STP ₹/mo": float(agg["Current STP ₹/mo"]),
+            "Recommended STP ₹/yr": float(agg["Current STP ₹/mo"]) * 12.0,
+            "Change STP ₹/mo": 0.0,
+            "Change STP ₹/yr": 0.0,
+            "Reason": "Keep STP active.",
+        }
+        for agg in aggregated.values()
+    ]
     baseline = _rebalance_stp_rows_keep_active(
         baseline, bucket_budgets_monthly=None, min_keep_ratio=1.0
     )
 
+    bucket_counts: dict[str, int] = {}
+    for agg in aggregated.values():
+        b = agg["Bucket"]
+        bucket_counts[b] = bucket_counts.get(b, 0) + 1
+
     for i, key in enumerate(aggregated):
         agg = aggregated[key]
-        base = baseline[i]
+        base = baseline[i] if i < len(baseline) else agg
         bucket = agg["Bucket"]
         curr = float(agg["Current STP ₹/mo"])
         r = _as_range(target_ranges.get(bucket, 0.0))
         pp = float(projected_exp_pct.get(bucket, 0.0))
+        n_rows = max(1, bucket_counts.get(bucket, 1))
         rec = curr
         reason: str | None = None
         if pp > r["max"] + 0.5:
-            # Above max: reduce inflow
-            excess_pct = pp - r["max"]
-            excess_value = excess_pct / 100.0 * proj_total
-            monthly_reduction = excess_value / 12.0
-            if monthly_reduction <= 0:
-                continue
-            rec = max(0.0, monthly_total - monthly_reduction)
-            reason = f"Projected {pp:.1f}% above max {r['max']:.1f}%"
+            excess_value = ((pp - r["max"]) / 100.0) * proj_total
+            monthly_reduction = (excess_value / 12.0) / n_rows
+            rec = max(0.0, curr - monthly_reduction)
+            reason = (
+                f"Projected {pp:.1f}% above max {r['max']:.1f}% — "
+                f"trim STP by ₹{curr - rec:,.0f}/mo (split across {n_rows} row(s))."
+            )
         elif pp < r["min"] - 0.5:
-            shortfall_pct = r["min"] - pp
-            shortfall_value = shortfall_pct / 100.0 * proj_total
-            monthly_increase = shortfall_value / 12.0
-            if monthly_increase <= 0:
-                continue
+            shortfall_value = ((r["min"] - pp) / 100.0) * proj_total
+            monthly_increase = (shortfall_value / 12.0) / n_rows
             rec = curr + monthly_increase
-            reason = f"Projected {pp:.1f}% below min {r['min']:.1f}% — increase STP inflow toward target."
+            reason = (
+                f"Projected {pp:.1f}% below min {r['min']:.1f}% — "
+                f"increase STP by ₹{rec - curr:,.0f}/mo (split across {n_rows} row(s))."
+            )
         else:
             continue
         change_m = rec - curr
@@ -4005,8 +4030,55 @@ def _compute_stp_adjustments(
                 "Reason": reason,
             }
         )
-    return adjustments
 
+    # Surface new STP recommendations only for underweight Equity / Hybrid buckets
+    # (Debt & Arbitrage stays in lumpsum / Step 3).
+    covered_buckets = {row["Bucket"] for row in adjustments}
+    stp_eligible_buckets = [
+        b for b in EXPOSURE_BUCKETS
+        if "debt" not in b.lower() and "arbitrage" not in b.lower()
+    ]
+    for b in stp_eligible_buckets:
+        if b in covered_buckets:
+            continue
+        rng = _as_range(target_ranges.get(b, 0.0))
+        pp = float(projected_exp_pct.get(b, 0.0))
+        if pp >= rng["min"] - 0.5:
+            continue
+        shortfall_value = ((rng["min"] - pp) / 100.0) * proj_total
+        add_mo = shortfall_value / 12.0
+        if add_mo <= 0:
+            continue
+        candidates = active_by_bucket.get(b, [])
+        if candidates:
+            target = min(
+                candidates,
+                key=lambda s: (
+                    0 if ("hybrid" in str(s.get("scheme_name") or "").lower() or "balanced" in str(s.get("scheme_name") or "").lower()) else 1,
+                    float(s.get("market_value") or 0.0),
+                    str(s.get("scheme_name") or s.get("scheme_code") or ""),
+                ),
+            )
+            dest_name = str(target.get("scheme_name") or target.get("scheme_code") or b)
+        else:
+            dest_name = "Manual review — select equity/hybrid fund"
+        adjustments.append(
+            {
+                "Person": "—",
+                "Source Fund": "New STP / cash surplus",
+                "Dest Fund": dest_name,
+                "Bucket": b,
+                "Frequency": "Monthly",
+                "Current STP ₹/mo": 0.0,
+                "Recommended STP ₹/mo": round(add_mo, 0),
+                "Recommended STP ₹/yr": round(add_mo * 12, 0),
+                "Change STP ₹/mo": round(add_mo, 0),
+                "Change STP ₹/yr": round(add_mo * 12, 0),
+                "Reason": f"Projected {pp:.1f}% below min {rng['min']:.1f}% — start STP into equity/hybrid.",
+            }
+        )
+
+    return adjustments
 
 def _build_tax_aware_rebalance_plan(
     rows: list[dict],
@@ -4918,9 +4990,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         use_container_width=True,
         help="Adjust STP amounts into each source→destination pair based on projected 12-month exposure. Keeps active STPs running (no forced stops).",
     ):
-        st.session_state["sec2_show_step1"] = False
         st.session_state["sec2_show_step2"] = True
-        st.session_state["sec2_show_step3"] = False
 
     # ===================================================================
     # STEP 3: Lumpsum Deployment Planner
@@ -4993,22 +5063,75 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         else:
             st.caption("No harvest lots available for redeploy.")
 
+        # ---- 12-month projected vs target exposure summary (always shown) ----
+        proj_summary_rows = []
+        out_of_range = []
+        _db_bucket_mo: dict[str, float] = {}
+        for _ov_k, _ov_v in (_saved_stp_overrides or {}).items():
+            if not isinstance(_ov_k, tuple) or len(_ov_k) < 3:
+                continue
+            _ov_b = str(_ov_k[2] or "").strip()
+            _mapped_b = _bucket_to_exposure(_ov_b) if _ov_b else ""
+            if _mapped_b not in EXPOSURE_BUCKETS and _ov_b.lower() == "hybrid":
+                _mapped_b = "Large Cap"
+            if _mapped_b in EXPOSURE_BUCKETS:
+                _db_bucket_mo[_mapped_b] = _db_bucket_mo.get(_mapped_b, 0.0) + float(_ov_v or 0.0)
+        _db_total_12m_flow = sum(_db_bucket_mo.values()) * 12.0
+        _proj_base_total = float(_proj_total or total_mf or 0.0)
+        for _b in EXPOSURE_BUCKETS:
+            _rng = _as_range(existing_plan_pct.get(_b, 0.0))
+            _cur_mv = float(actual_exp_mv.get(_b, 0.0))
+            _cur_pct = (_cur_mv / total_mf * 100.0) if total_mf > 0 else 0.0
+            _db_flow_12m = _db_bucket_mo.get(_b, 0.0) * 12.0
+            if _saved_stp_overrides and _proj_base_total > 0:
+                _proj_mv = max(0.0, _cur_mv + _db_flow_12m)
+                _denom = max(1.0, float(total_mf or 0.0) + _db_total_12m_flow)
+                _proj_pct = (_proj_mv / _denom) * 100.0
+            else:
+                _proj_pct = float(projected_exp_pct.get(_b, 0.0))
+                _proj_mv = (_proj_pct / 100.0) * _proj_base_total
+            if _proj_pct > _rng["max"] + 0.5:
+                _status = f"Above max (+{_proj_pct - _rng['max']:.1f}%)"
+                out_of_range.append(_b)
+            elif _proj_pct < _rng["min"] - 0.5:
+                _status = f"Below min ({_proj_pct - _rng['min']:.1f}%)"
+                out_of_range.append(_b)
+            else:
+                _status = "Within range"
+            proj_summary_rows.append({
+                "Bucket": _b,
+                "Current %": round(_cur_pct, 1),
+                "Projected 12m %": round(_proj_pct, 1),
+                "Projected 12m ₹": round(_proj_mv, 0),
+                "Target Min %": round(float(_rng["min"]), 1),
+                "Target Max %": round(float(_rng["max"]), 1),
+                "Status": _status,
+            })
+        st.markdown(f"###### Projected 12-Month Allocation vs Target — {person_scope}")
+        ui.safe_dataframe(pd.DataFrame(proj_summary_rows), empty_message="No projected exposure data.")
+
         # ---- STP adjustment recommendations ----
         stp_adj = _compute_stp_adjustments(
             rows, stp_entries, projected_exp_pct, existing_plan_pct, _proj_total,
             stp_overrides=_saved_stp_overrides,  # Engine 2: overrides drive current STP
         )
+        st.markdown(
+            f"###### STP Adjustment Recommendations (to land inside target range in 12 months) — {person_scope}"
+        )
         if stp_adj:
-            st.markdown(
-                f"###### STP Adjustment Recommendations (to land inside target range in 12 months) — {person_scope}"
-            )
             st.caption(
                 "Adjust the STP amount into each source→destination pair so your projected 12-month "
-                "exposure stays within your target min–max range. One row per STP pair (same as Section 1)."
+                "exposure stays within your target min–max range. Debt & Arbitrage stays in lumpsum / Step 3."
             )
             ui.safe_dataframe(pd.DataFrame(stp_adj), empty_message="No STP adjustments needed.")
-        elif _has_sys:
-            st.caption("Your projected 12-month exposure is already within target ranges — no STP changes needed.")
+        else:
+            _n_stp = len(stp_entries or [])
+            _n_ov = len(_saved_stp_overrides or {})
+            st.warning(
+                f"No STP rows were emitted for {person_scope} "
+                f"(out_of_range={out_of_range}, entries={_n_stp}, overrides={_n_ov}, proj_total={_proj_total:,.0f}). "
+                "Check scheme_code / person_scope mapping."
+            )
 
 
     # ===================================================================
