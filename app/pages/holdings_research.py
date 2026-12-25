@@ -3981,53 +3981,130 @@ def _compute_stp_adjustments(
         baseline, bucket_budgets_monthly=None, min_keep_ratio=1.0
     )
 
-    bucket_counts: dict[str, int] = {}
-    for agg in aggregated.values():
-        b = agg["Bucket"]
-        bucket_counts[b] = bucket_counts.get(b, 0) + 1
+    code_to_mv: dict[str, float] = {}
+    name_to_mv: dict[str, float] = {}
+    total_portfolio_mv = 0.0
+    for r_row in rows or []:
+        mv_val = max(
+            0.0,
+            float(
+                r_row.get("market_value")
+                or r_row.get("current_value")
+                or r_row.get("value")
+                or 0.0
+            ),
+        )
+        total_portfolio_mv += mv_val
+        code_k = str(r_row.get("scheme_code") or "").strip().upper()
+        name_k = str(r_row.get("scheme_name") or "").strip().lower()
+        if code_k:
+            code_to_mv[code_k] = code_to_mv.get(code_k, 0.0) + mv_val
+        if name_k:
+            name_to_mv[name_k] = name_to_mv.get(name_k, 0.0) + mv_val
 
-    for i, key in enumerate(aggregated):
-        agg = aggregated[key]
-        base = baseline[i] if i < len(baseline) else agg
-        bucket = agg["Bucket"]
-        curr = float(agg["Current STP ₹/mo"])
+    def _fund_conc_share(agg_row: dict) -> float:
+        denom = max(1.0, total_portfolio_mv)
+        dst_code = str(agg_row.get("_dest_code") or "").strip().upper()
+        if dst_code and dst_code in code_to_mv:
+            return code_to_mv[dst_code] / denom
+        dst_name = str(agg_row.get("Dest Fund") or "").strip().lower()
+        return name_to_mv.get(dst_name, 0.0) / denom
+
+    agg_items = list(aggregated.items())
+    bucket_indices: dict[str, list[int]] = {}
+    for idx, (_key, agg_row) in enumerate(agg_items):
+        bucket_indices.setdefault(agg_row["Bucket"], []).append(idx)
+
+    planned_rec: dict[int, float] = {
+        idx: float(agg_row["Current STP ₹/mo"]) for idx, (_key, agg_row) in enumerate(agg_items)
+    }
+    planned_reason: dict[int, str] = {}
+    alpha_conc = 1.5
+
+    for bucket, idxs in bucket_indices.items():
         r = _as_range(target_ranges.get(bucket, 0.0))
         pp = float(projected_exp_pct.get(bucket, 0.0))
-        n_rows = max(1, bucket_counts.get(bucket, 1))
-        rec = curr
-        reason: str | None = None
+        n_rows = max(1, len(idxs))
         if pp > r["max"] + 0.5:
             excess_value = ((pp - r["max"]) / 100.0) * proj_total
-            monthly_reduction = (excess_value / 12.0) / n_rows
-            rec = max(0.0, curr - monthly_reduction)
-            reason = (
-                f"Projected {pp:.1f}% above max {r['max']:.1f}% — "
-                f"trim STP by ₹{curr - rec:,.0f}/mo (split across {n_rows} row(s))."
-            )
+            remaining_trim = excess_value / 12.0
+            active = list(idxs)
+            while remaining_trim > 1e-6 and active:
+                weights = []
+                for idx in active:
+                    curr_i = planned_rec[idx]
+                    if curr_i <= 0:
+                        weights.append(0.0)
+                        continue
+                    conc_i = _fund_conc_share(agg_items[idx][1])
+                    weights.append(curr_i * (1.0 + alpha_conc * conc_i))
+                w_sum = sum(weights)
+                if w_sum <= 0:
+                    break
+                progressed = False
+                next_active = []
+                for idx, w in zip(active, weights):
+                    curr_i = planned_rec[idx]
+                    if curr_i <= 0 or w <= 0:
+                        continue
+                    trim_i = min(curr_i, remaining_trim * (w / w_sum))
+                    if trim_i > 0:
+                        planned_rec[idx] = curr_i - trim_i
+                        remaining_trim -= trim_i
+                        progressed = True
+                    if planned_rec[idx] > 1e-6:
+                        next_active.append(idx)
+                if not progressed:
+                    break
+                active = next_active
+            for idx in idxs:
+                curr_i = float(agg_items[idx][1]["Current STP ₹/mo"])
+                trim_done = max(0.0, curr_i - planned_rec[idx])
+                conc_pct = _fund_conc_share(agg_items[idx][1]) * 100.0
+                planned_reason[idx] = (
+                    f"Projected {pp:.1f}% above max {r['max']:.1f}% — "
+                    f"trim ₹{trim_done:,.0f}/mo (weighted by STP & {conc_pct:.1f}% portfolio share)."
+                )
         elif pp < r["min"] - 0.5:
             shortfall_value = ((r["min"] - pp) / 100.0) * proj_total
-            monthly_increase = (shortfall_value / 12.0) / n_rows
-            rec = curr + monthly_increase
-            reason = (
-                f"Projected {pp:.1f}% below min {r['min']:.1f}% — "
-                f"increase STP by ₹{rec - curr:,.0f}/mo (split across {n_rows} row(s))."
-            )
-        else:
+            add_pool = shortfall_value / 12.0
+            conc_shares = {idx: _fund_conc_share(agg_items[idx][1]) for idx in idxs}
+            # Favor lower-concentration funds slightly while scaling with existing STP capacity.
+            inv_weights = {
+                idx: max(1.0, float(agg_items[idx][1]["Current STP ₹/mo"]))
+                / (1.0 + 0.5 * conc_shares[idx])
+                for idx in idxs
+            }
+            w_sum = sum(inv_weights.values()) or float(n_rows)
+            for idx in idxs:
+                add_i = add_pool * (inv_weights[idx] / w_sum)
+                planned_rec[idx] = float(agg_items[idx][1]["Current STP ₹/mo"]) + add_i
+                conc_pct = conc_shares[idx] * 100.0
+                planned_reason[idx] = (
+                    f"Projected {pp:.1f}% below min {r['min']:.1f}% — "
+                    f"add ₹{add_i:,.0f}/mo (weighted by STP & {conc_pct:.1f}% portfolio share)."
+                )
+
+    for idx, (_key, agg) in enumerate(agg_items):
+        if idx not in planned_reason:
             continue
+        base = baseline[idx] if idx < len(baseline) else agg
+        curr = float(agg["Current STP ₹/mo"])
+        rec = planned_rec[idx]
         change_m = rec - curr
         adjustments.append(
             {
                 "Person": base["Person"],
                 "Source Fund": base["Source Fund"],
                 "Dest Fund": base["Dest Fund"],
-                "Bucket": bucket,
+                "Bucket": agg["Bucket"],
                 "Frequency": base["Frequency"],
                 "Current STP ₹/mo": round(curr, 0),
                 "Recommended STP ₹/mo": round(rec, 0),
                 "Recommended STP ₹/yr": round(rec * 12, 0),
                 "Change STP ₹/mo": round(change_m, 0),
                 "Change STP ₹/yr": round(change_m * 12, 0),
-                "Reason": reason,
+                "Reason": planned_reason[idx],
             }
         )
 
