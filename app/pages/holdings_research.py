@@ -2969,7 +2969,6 @@ def _actual_lookthrough_exposure(
             "Small Cap": float(mc.get("Small Cap") or 0.0),
             "International": float(mc.get("International") or 0.0),
             "Debt & Arbitrage": float(tot_alloc.get("debt_pct") or 0.0)
-           ,
         }
         s = sum(raw_vals.values())
         if s > 0:
@@ -3927,6 +3926,36 @@ def _compute_stp_adjustments(
             "Frequency": freq,
             "Current STP ₹/mo": monthly_amt,
         }
+    # Merge unoverridden stp_entries so existing legs (e.g., Mid Cap) stay visible.
+    if stp_entries:
+        _existing_dests = {k[2] for k in aggregated if len(k) > 2 and k[2]}
+        _existing_buckets = {k[3].strip().lower() for k in aggregated if len(k) > 3}
+        for e in stp_entries:
+            person = str(e.get("person_name") or e.get("person") or "—").strip() or "—"
+            src_code = str(e.get("source_code") or "").strip().upper()
+            dst_code = str(e.get("dest_code") or "").strip().upper()
+            dst_name = str(e.get("dest_name") or e.get("scheme_name") or dst_code).strip()
+            raw_bucket = str(e.get("bucket") or "").strip()
+            bucket = code_to_bucket.get(dst_code) or _bucket_to_exposure(raw_bucket)
+            if bucket not in EXPOSURE_BUCKETS and "mid" in (raw_bucket + " " + dst_name).lower():
+                bucket = "Mid Cap"
+            if bucket not in EXPOSURE_BUCKETS:
+                continue
+            if dst_code and dst_code in _existing_dests and bucket.lower() in _existing_buckets:
+                continue
+            freq = str(e.get("frequency") or "Monthly").strip() or "Monthly"
+            monthly_amt = float(e.get("monthly_amount") or e.get("amount") or e.get("tranche") or 0.0)
+            key = (person.lower(), src_code or str(e.get("source_name") or ""), dst_code or dst_name, bucket)
+            if key not in aggregated:
+                aggregated[key] = {
+                    "Person": person,
+                    "Source Scheme": str(e.get("source_name") or src_code or "Arbitrage / Debt"),
+                    "Destination Scheme": dst_name or dst_code,
+                    "Bucket": bucket,
+                    "Frequency": freq,
+                    "Current STP ₹/mo": monthly_amt,
+                }
+                _existing_buckets.add(bucket.lower())
     # Fallback only when DB overrides are empty.
     if not aggregated:
         seen_entries: set[tuple] = set()
@@ -4087,10 +4116,16 @@ def _compute_stp_adjustments(
 
     for idx, (_key, agg) in enumerate(agg_items):
         if idx not in planned_reason:
-            continue
+            _b = agg.get("Bucket", "")
+            _rng = _as_range(target_ranges.get(_b, 0.0))
+            _pp = float(projected_exp_pct.get(_b, 0.0))
+            planned_reason[idx] = (
+                f"Projected {_pp:.1f}% within target {_rng['min']:.1f}–{_rng['max']:.1f}% — keep current STP."
+            )
+            planned_rec[idx] = float(agg["Current STP ₹/mo"])
         base = baseline[idx] if idx < len(baseline) else agg
         curr = float(agg["Current STP ₹/mo"])
-        rec = planned_rec[idx]
+        rec = planned_rec.get(idx, curr)
         change_m = rec - curr
         adjustments.append(
             {
@@ -5262,19 +5297,88 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 "Adjust the STP amount into each source→destination pair so your projected 12-month "
                 "exposure stays within your target min–max range. Debt & Arbitrage stays in lumpsum / Step 3."
             )
-            _t2_df = pd.DataFrame(stp_adj)
-            _t2_tot = {col: "" for col in _t2_df.columns}
-            _t2_tot["Person"] = "Total"
-            for _col in (
-                "Current STP ₹/mo",
-                "Recommended STP ₹/mo",
-                "Recommended STP ₹/yr",
-                "Change STP ₹/mo",
-                "Change STP ₹/yr",
-            ):
+            _target_yr = float(st.session_state.get('_sec2_clamped_debt_out_yr', 0.0) or 0.0)
+            _bucket_stp_map = st.session_state.get('_sec2_bucket_stp_12m') or st.session_state.get(f'_sec2_bucket_stp_12m::{person_scope}') or {}
+            if _bucket_stp_map:
+                st.session_state[f'_sec2_bucket_stp_12m::{person_scope}'] = dict(_bucket_stp_map)
+            _t2_df = pd.DataFrame(stp_adj).copy()
+            if 'Bucket' in _t2_df.columns:
+                _t2_df = _t2_df[_t2_df['Bucket'].astype(str).str.strip().str.lower() != 'total'].copy()
+            if isinstance(_bucket_stp_map, dict) and 'Bucket' in _t2_df.columns:
+                _present = {str(b).strip().lower() for b in _t2_df['Bucket']}
+                _added = []
+                for _b, _amt in _bucket_stp_map.items():
+                    _bn = str(_b or '').strip()
+                    if not _bn or _bn.lower() in ('total', 'debt & arbitrage') or _bn.lower() in _present:
+                        continue
+                    if abs(float(_amt or 0.0)) >= 1.0:
+                        _yr = round(float(_amt), 0)
+                        _mo = round(_yr / 12.0, 0)
+                        _row = {c: 0 for c in _t2_df.columns}
+                        _row['Bucket'] = _bn
+                        if 'Person' in _row:
+                            _row['Person'] = person_scope
+                        for _src_col in ('Source Fund', 'Source Scheme'):
+                            if _src_col in _row:
+                                _row[_src_col] = 'Arbitrage / Debt'
+                        for _dst_col in ('Dest Fund', 'Destination Scheme', 'Scheme'):
+                            if _dst_col in _row:
+                                _row[_dst_col] = f'Add {_bn} Fund (New STP)'
+                        if 'Frequency' in _row:
+                            _row['Frequency'] = 'Monthly'
+                        if 'Recommended STP ₹/yr' in _row:
+                            _row['Recommended STP ₹/yr'] = _yr
+                        if 'Recommended STP ₹/mo' in _row:
+                            _row['Recommended STP ₹/mo'] = _mo
+                        if 'Change STP ₹/yr' in _row:
+                            _row['Change STP ₹/yr'] = _yr
+                        if 'Change STP ₹/mo' in _row:
+                            _row['Change STP ₹/mo'] = _mo
+                        if 'Reason' in _row:
+                            _row['Reason'] = f'Synced from Table 2 ({_yr:,.0f}/yr).'
+                        _added.append(_row)
+                if _added:
+                    _t2_df = pd.concat([_t2_df, pd.DataFrame(_added)], ignore_index=True)
+            if _target_yr > 0 and 'Recommended STP ₹/yr' in _t2_df.columns:
+                _rec_yr_raw = pd.to_numeric(_t2_df['Recommended STP ₹/yr'], errors='coerce').fillna(0.0)
+                _gross_yr = float(_rec_yr_raw.sum())
+                if _gross_yr > 0:
+                    _ratio = _target_yr / _gross_yr
+                    _rec_yr = (_rec_yr_raw * _ratio).round(0)
+                    _rec_mo = (_rec_yr / 12.0).round(0)
+                    _t2_df['Recommended STP ₹/yr'] = _rec_yr
+                    _t2_df['Recommended STP ₹/mo'] = _rec_mo
+                    _curr_mo = pd.to_numeric(_t2_df.get('Current STP ₹/mo', 0.0), errors='coerce').fillna(0.0)
+                    if 'Change STP ₹/mo' in _t2_df.columns:
+                        _t2_df['Change STP ₹/mo'] = (_rec_mo - _curr_mo).round(0)
+                    if 'Change STP ₹/yr' in _t2_df.columns:
+                        _t2_df['Change STP ₹/yr'] = ((_rec_mo - _curr_mo) * 12.0).round(0)
+            _t2_tot = {c: '' for c in _t2_df.columns}
+            if 'Person' in _t2_tot:
+                _t2_tot['Person'] = 'Total'
+            for _col in ('Current STP ₹/mo', 'Recommended STP ₹/mo', 'Recommended STP ₹/yr', 'Change STP ₹/mo', 'Change STP ₹/yr'):
                 if _col in _t2_df.columns:
-                    _t2_tot[_col] = round(float(pd.to_numeric(_t2_df[_col], errors="coerce").fillna(0.0).sum()), 0)
+                    _t2_tot[_col] = round(float(pd.to_numeric(_t2_df[_col], errors='coerce').fillna(0.0).sum()), 0)
             _t2_df = pd.concat([_t2_df, pd.DataFrame([_t2_tot])], ignore_index=True)
+            if _target_yr > 0:
+                st.caption(f'Table 1 reconciled to clamped Debt outflow (₹{_target_yr:,.0f}/yr).')
+            st.caption({
+                "scope": person_scope,
+                "stp_adj_len": len(stp_adj or []),
+                "stp_adj_buckets": [r.get("Bucket") for r in (stp_adj or [])],
+                "map_keys": list((st.session_state.get("_sec2_bucket_stp_12m") or {}).items()),
+                "t2_cols": list(_t2_df.columns),
+                "t2_buckets": _t2_df["Bucket"].tolist() if "Bucket" in _t2_df.columns else None,
+            })
+            # Sync Reason when reconciliation scales in-range STP rows
+            if isinstance(_t2_df, pd.DataFrame) and not _t2_df.empty and 'Reason' in _t2_df.columns and 'Change STP ₹/mo' in _t2_df.columns:
+                for _i, _r in _t2_df.iterrows():
+                    if str(_r.get('Person') or '').strip().lower() == 'total':
+                        continue
+                    _chg = float(pd.to_numeric(_r.get('Change STP ₹/mo'), errors='coerce') or 0.0)
+                    _rsn = str(_r.get('Reason') or '')
+                    if 'keep current STP' in _rsn and abs(_chg) >= 1.0:
+                        _t2_df.at[_i, 'Reason'] = f"{_rsn.rstrip('.')} (scaled {_chg:+,.0f}/mo to match clamped Debt outflow)."
             ui.safe_dataframe(_t2_df, empty_message="No STP adjustments needed.")
         else:
             _n_stp = len(stp_entries or [])
@@ -5352,6 +5456,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                     "Status": _st_after,
                 })
             st.markdown(f"###### Projected 12-Month Allocation AFTER Recommended STP Changes — {person_scope}")
+            _t3_df = None
             if _after_rows:
                 _t3_df = pd.DataFrame(_after_rows)
                 _t3_tot = {col: "" for col in _t3_df.columns}
@@ -5365,47 +5470,65 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 _t3_df = pd.concat([_t3_df, pd.DataFrame([_t3_tot])], ignore_index=True)
             else:
                 _t3_df = pd.DataFrame(_after_rows)
-            try:
-                _tdf = _t3_df
-                if 'Bucket' in _tdf.columns and 'Adjusted 12m STP ₹' in _tdf.columns and 'Target Min %' in _tdf.columns:
-                    _non_tot = _tdf['Bucket'].astype(str) != 'Total'
-                    _d_mask = _non_tot & _tdf['Bucket'].astype(str).str.lower().str.contains('debt|arbitrage')
-                    _e_mask = _non_tot & (~_d_mask)
-                    _cur_vals = pd.to_numeric(_tdf.loc[_non_tot, 'Current ₹'], errors='coerce').fillna(0.0)
-                    _stp_vals = pd.to_numeric(_tdf.loc[_non_tot, 'Adjusted 12m STP ₹'], errors='coerce').fillna(0.0)
-                    _proj_tot = max(1.0, float((_cur_vals + _stp_vals).sum()))
-                    _d_min_pct = float(pd.to_numeric(_tdf.loc[_d_mask, 'Target Min %'], errors='coerce').fillna(0.0).sum())
-                    _d_floor = (_d_min_pct / 100.0) * _proj_tot
-                    _d_cur = float(pd.to_numeric(_tdf.loc[_d_mask, 'Current ₹'], errors='coerce').fillna(0.0).sum())
-                    _d_flow = float(pd.to_numeric(_tdf.loc[_d_mask, 'Adjusted 12m STP ₹'], errors='coerce').fillna(0.0).sum())
-                    if _d_flow < 0 and (_d_cur + _d_flow) < _d_floor:
-                        _max_out = max(0.0, _d_cur - _d_floor)
-                        _scale = max(0.0, min(1.0, _max_out / abs(_d_flow)))
-                        _tdf.loc[_d_mask, 'Adjusted 12m STP ₹'] = (pd.to_numeric(_tdf.loc[_d_mask, 'Adjusted 12m STP ₹'], errors='coerce').fillna(0.0) * _scale).round(0)
-                        _pos_e = _e_mask & (pd.to_numeric(_tdf['Adjusted 12m STP ₹'], errors='coerce').fillna(0.0) > 0)
-                        _tdf.loc[_pos_e, 'Adjusted 12m STP ₹'] = (pd.to_numeric(_tdf.loc[_pos_e, 'Adjusted 12m STP ₹'], errors='coerce').fillna(0.0) * _scale).round(0)
-                        _cur_all = pd.to_numeric(_tdf.loc[_non_tot, 'Current ₹'], errors='coerce').fillna(0.0)
-                        _stp_all = pd.to_numeric(_tdf.loc[_non_tot, 'Adjusted 12m STP ₹'], errors='coerce').fillna(0.0)
-                        _after_all = (_cur_all + _stp_all).round(0)
-                        _tdf.loc[_non_tot, 'After 12m ₹'] = _after_all
-                        _denom = max(1.0, float(_after_all.sum()))
-                        _after_pct = (_after_all / _denom * 100.0).round(1)
-                        _tdf.loc[_non_tot, 'After 12m %'] = _after_pct
-                        if 'Status' in _tdf.columns and 'Target Min %' in _tdf.columns and 'Target Max %' in _tdf.columns:
-                            _mins = pd.to_numeric(_tdf.loc[_non_tot, 'Target Min %'], errors='coerce').fillna(0.0)
-                            _maxs = pd.to_numeric(_tdf.loc[_non_tot, 'Target Max %'], errors='coerce').fillna(100.0)
-                            _statuses = [
-                                f"Below min ({p - mn:+.1f}%)" if p < mn else (f"Above max ({p - mx:+.1f}%)" if p > mx else "Within range")
-                                for p, mn, mx in zip(_after_pct, _mins, _maxs)
-                            ]
-                            _tdf.loc[_non_tot, 'Status'] = _statuses
-                        if (~_non_tot).any():
-                            _tdf.loc[~_non_tot, 'Adjusted 12m STP ₹'] = round(float(_stp_all.sum()), 0)
-                            _tdf.loc[~_non_tot, 'After 12m ₹'] = round(float(_after_all.sum()), 0)
-                            _tdf.loc[~_non_tot, 'After 12m %'] = 100.0
-            except Exception:
-                pass
-            ui.safe_dataframe(_t3_df, empty_message="No post-adjustment projection.")
+    try:
+        if not isinstance(_t3_df, pd.DataFrame) or _t3_df.empty:
+            raise ValueError('empty _t3_df')
+        _tdf = _t3_df
+        if 'Bucket' in _tdf.columns and 'Adjusted 12m STP ₹' in _tdf.columns and 'Target Min %' in _tdf.columns:
+            _non_tot = _tdf['Bucket'].astype(str) != 'Total'
+            _d_mask = _non_tot & _tdf['Bucket'].astype(str).str.lower().str.contains('debt|arbitrage')
+            _e_mask = _non_tot & (~_d_mask)
+            _cur_all = pd.to_numeric(_tdf.loc[_non_tot, 'Current ₹'], errors='coerce').fillna(0.0)
+            _stp_all = pd.to_numeric(_tdf.loc[_non_tot, 'Adjusted 12m STP ₹'], errors='coerce').fillna(0.0)
+            _tot_cur = max(1.0, float(_cur_all.sum()))
+            _d_min_pct = float(pd.to_numeric(_tdf.loc[_d_mask, 'Target Min %'], errors='coerce').fillna(0.0).sum())
+            _d_floor = (_d_min_pct / 100.0) * _tot_cur
+            _d_cur = float(_cur_all[_d_mask].sum())
+            _d_flow = float(_stp_all[_d_mask].sum())
+            if _d_flow < 0 and (_d_cur + _d_flow) < _d_floor:
+                _max_out = max(0.0, _d_cur - _d_floor)
+                _scale = max(0.0, min(1.0, _max_out / abs(_d_flow)))
+                _clamped_d_flow = round(_d_flow * _scale, 0)
+                _pool = abs(_clamped_d_flow)
+                _new_stp = pd.Series(0.0, index=_tdf.index[_non_tot])
+                _new_stp.loc[_d_mask] = _clamped_d_flow
+                _mins = pd.to_numeric(_tdf.loc[_e_mask, 'Target Min %'], errors='coerce').fillna(0.0)
+                _maxs = pd.to_numeric(_tdf.loc[_e_mask, 'Target Max %'], errors='coerce').fillna(100.0)
+                _e_cur = _cur_all[_e_mask]
+                _deficits = ((_mins / 100.0) * (_tot_cur + _pool) - _e_cur).clip(lower=0.0)
+                _rem = _pool
+                if float(_deficits.sum()) > 0:
+                    _take1 = (_deficits / float(_deficits.sum())) * min(_rem, float(_deficits.sum()))
+                    _new_stp.loc[_e_mask] += _take1.round(0)
+                    _rem = max(0.0, _pool - float(_new_stp.loc[_e_mask].sum()))
+                if _rem > 0:
+                    _headroom = ((_maxs / 100.0) * (_tot_cur + _pool) - (_e_cur + _new_stp.loc[_e_mask])).clip(lower=0.0)
+                    _weights = _headroom if float(_headroom.sum()) > 0 else pd.Series(1.0, index=_e_cur.index)
+                    _take2 = (_weights / float(_weights.sum())) * _rem
+                    _new_stp.loc[_e_mask] += _take2.round(0)
+                _tdf.loc[_non_tot, 'Adjusted 12m STP ₹'] = _new_stp.round(0)
+                _after_all = (_cur_all + _new_stp).round(0)
+                _tdf.loc[_non_tot, 'After 12m ₹'] = _after_all
+                _denom = max(1.0, float(_after_all.sum()))
+                _after_pct = (_after_all / _denom * 100.0).round(1)
+                _tdf.loc[_non_tot, 'After 12m %'] = _after_pct
+                if 'Status' in _tdf.columns and 'Target Max %' in _tdf.columns:
+                    _all_mins = pd.to_numeric(_tdf.loc[_non_tot, 'Target Min %'], errors='coerce').fillna(0.0)
+                    _all_maxs = pd.to_numeric(_tdf.loc[_non_tot, 'Target Max %'], errors='coerce').fillna(100.0)
+                    _tdf.loc[_non_tot, 'Status'] = [
+                        f"Below min ({p - mn:+.1f}%)" if p < mn else (f"Above max ({p - mx:+.1f}%)" if p > mx else "Within range")
+                        for p, mn, mx in zip(_after_pct, _all_mins, _all_maxs)
+                    ]
+                if (~_non_tot).any():
+                    _tdf.loc[~_non_tot, 'Adjusted 12m STP ₹'] = round(float(_new_stp.sum()), 0)
+                    _tdf.loc[~_non_tot, 'After 12m ₹'] = round(float(_after_all.sum()), 0)
+                    _tdf.loc[~_non_tot, 'After 12m %'] = 100.0
+                    st.session_state['_sec2_stp_clamp_scale'] = float(_scale)
+                    st.session_state['_sec2_clamped_debt_out_yr'] = float(abs(_clamped_d_flow))
+    except Exception:
+        pass
+    if isinstance(_t3_df, pd.DataFrame) and not _t3_df.empty:
+        ui.safe_dataframe(_t3_df, empty_message="No post-adjustment projection.")
 
     if st.session_state.get("sec2_show_step3"):
         _ls_amt = float(st.session_state.get("sec2_lumpsum_amount", 0.0) or 0.0)
@@ -5532,8 +5655,33 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 _sc = _name_to_code.get(_src_nm, "")
                 if _sc:
                     _adj_src_delta_mo[_sc] = _adj_src_delta_mo.get(_sc, 0.0) + _chg_mo
-                if _dst_nm:
+                if _dst_nm and _dst_nm not in _excluded_stp_set:
                     _adj_dest_rec_mo[_dst_nm] = _rec_mo
+
+            # --- Exclude funds closed for fresh SIP/STP inflows (e.g. Nasdaq 100 / overseas caps) ---
+            _all_dest_candidates = sorted({
+                str(_r.get("scheme_name") or "").strip()
+                for _r in (_person_rows or [])
+                if str(_r.get("scheme_name") or "").strip()
+            })
+            _default_excluded = [
+                _nm for _nm in st.session_state.get("sec2_excluded_stp_funds", [])
+                if _nm in _all_dest_candidates
+            ]
+            if not _default_excluded and not st.session_state.get("sec2_excluded_stp_init"):
+                _default_excluded = [
+                    _nm for _nm in _all_dest_candidates
+                    if any(_k in _nm.lower() for _k in ("nasdaq 100", "nasdaq100", "fang+", "sp 500", "s&p 500"))
+                ]
+                st.session_state["sec2_excluded_stp_init"] = True
+            _excluded_stp_funds = st.multiselect(
+                "Exclude funds from additional SIP/STP (e.g., closed for fresh inflows)",
+                options=_all_dest_candidates,
+                default=_default_excluded,
+                key="sec2_excluded_stp_funds",
+                help="Deselected funds will be skipped when suggesting new or increased SIP/STP flows.",
+            )
+            _excluded_stp_set = {str(_x).strip().lower() for _x in (_excluded_stp_funds or [])}
 
             # --- Table 3A: Strict same-person Debt/Arbitrage parking with continuing STP ---
             _debt_candidates = []
@@ -5619,7 +5767,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                     "Source Bucket": "Debt & Arbitrage (Excess Only)",
                     f"Excess Pool ({_ls_dur}m) ₹": round(_excess_stp_pool_dur, 0),
                     "Suggested New STP ₹/mo": round(_stp_pool_mo, 0),
-                    "Rule": "Same-person, same-AMC, continuing STP only",
+                    "Rule": f"Same-person, same-AMC, continuing STP only ({len(_excluded_stp_set)} excluded)" if _excluded_stp_set else "Same-person, same-AMC, continuing STP only",
                 }
             ]
             ui.safe_dataframe(pd.DataFrame(_eq_targets), empty_message="No excess STP pool.")
