@@ -5072,15 +5072,45 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     # ===================================================================
     # STEP 3: Lumpsum Deployment Planner
     # ===================================================================
-    _lumpsum_input = st.number_input(
-        "Lumpsum ₹ to deploy",
-        min_value=0.0,
-        value=float(st.session_state.get("sec2_lumpsum_amount", 0.0)),
-        step=10000.0,
-        key="sec2_lumpsum_input",
-        help="Enter a lumpsum amount to allocate across underweight buckets and same-person funds.",
-    )
+    _available_persons = sorted({
+        str(se.get("person_name") or "").strip().lower()
+        for se in (stp_entries or [])
+        if str(se.get("person_name") or "").strip()
+    })
+    if not _available_persons:
+        _available_persons = ["deepak", "reema"]
+    _ls_c1, _ls_c2, _ls_c3 = st.columns([0.45, 0.30, 0.25])
+    with _ls_c1:
+        _lumpsum_input = st.number_input(
+            "Lumpsum ₹ to deploy",
+            min_value=0.0,
+            value=float(st.session_state.get("sec2_lumpsum_amount", 0.0)),
+            step=10000.0,
+            key="sec2_lumpsum_input",
+            help="Parks in Debt/Arbitrage first, then STPs into Hybrid & Equity over the chosen duration.",
+        )
+    with _ls_c2:
+        _prev_person = str(st.session_state.get("sec2_lumpsum_person", _available_persons[0])).lower()
+        _p_idx = _available_persons.index(_prev_person) if _prev_person in _available_persons else 0
+        _lumpsum_person = st.selectbox(
+            "Person",
+            options=_available_persons,
+            index=_p_idx,
+            key="sec2_lumpsum_person_sel",
+        )
+    with _ls_c3:
+        _dur_opts = [3, 6, 9, 12, 18, 24]
+        _prev_dur = int(st.session_state.get("sec2_lumpsum_duration_mo", 12))
+        _d_idx = _dur_opts.index(_prev_dur) if _prev_dur in _dur_opts else 3
+        _lumpsum_duration = st.selectbox(
+            "STP Duration (months)",
+            options=_dur_opts,
+            index=_d_idx,
+            key="sec2_lumpsum_duration_sel",
+        )
     st.session_state["sec2_lumpsum_amount"] = _lumpsum_input
+    st.session_state["sec2_lumpsum_person"] = _lumpsum_person
+    st.session_state["sec2_lumpsum_duration_mo"] = _lumpsum_duration
 
     if st.button(
         "Step 3 · Deploy Lumpsum",
@@ -5088,8 +5118,6 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         use_container_width=True,
         help="Allocate the entered lumpsum across underweight buckets / same-person funds.",
     ):
-        st.session_state["sec2_show_step1"] = False
-        st.session_state["sec2_show_step2"] = False
         st.session_state["sec2_show_step3"] = True
 
     if st.session_state.get("sec2_show_step1") and is_valid_plan:
@@ -5337,8 +5365,301 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 _t3_df = pd.concat([_t3_df, pd.DataFrame([_t3_tot])], ignore_index=True)
             else:
                 _t3_df = pd.DataFrame(_after_rows)
+            try:
+                _tdf = _t3_df
+                if 'Bucket' in _tdf.columns and 'Adjusted 12m STP ₹' in _tdf.columns and 'Target Min %' in _tdf.columns:
+                    _non_tot = _tdf['Bucket'].astype(str) != 'Total'
+                    _d_mask = _non_tot & _tdf['Bucket'].astype(str).str.lower().str.contains('debt|arbitrage')
+                    _e_mask = _non_tot & (~_d_mask)
+                    _cur_vals = pd.to_numeric(_tdf.loc[_non_tot, 'Current ₹'], errors='coerce').fillna(0.0)
+                    _stp_vals = pd.to_numeric(_tdf.loc[_non_tot, 'Adjusted 12m STP ₹'], errors='coerce').fillna(0.0)
+                    _proj_tot = max(1.0, float((_cur_vals + _stp_vals).sum()))
+                    _d_min_pct = float(pd.to_numeric(_tdf.loc[_d_mask, 'Target Min %'], errors='coerce').fillna(0.0).sum())
+                    _d_floor = (_d_min_pct / 100.0) * _proj_tot
+                    _d_cur = float(pd.to_numeric(_tdf.loc[_d_mask, 'Current ₹'], errors='coerce').fillna(0.0).sum())
+                    _d_flow = float(pd.to_numeric(_tdf.loc[_d_mask, 'Adjusted 12m STP ₹'], errors='coerce').fillna(0.0).sum())
+                    if _d_flow < 0 and (_d_cur + _d_flow) < _d_floor:
+                        _max_out = max(0.0, _d_cur - _d_floor)
+                        _scale = max(0.0, min(1.0, _max_out / abs(_d_flow)))
+                        _tdf.loc[_d_mask, 'Adjusted 12m STP ₹'] = (pd.to_numeric(_tdf.loc[_d_mask, 'Adjusted 12m STP ₹'], errors='coerce').fillna(0.0) * _scale).round(0)
+                        _pos_e = _e_mask & (pd.to_numeric(_tdf['Adjusted 12m STP ₹'], errors='coerce').fillna(0.0) > 0)
+                        _tdf.loc[_pos_e, 'Adjusted 12m STP ₹'] = (pd.to_numeric(_tdf.loc[_pos_e, 'Adjusted 12m STP ₹'], errors='coerce').fillna(0.0) * _scale).round(0)
+                        _cur_all = pd.to_numeric(_tdf.loc[_non_tot, 'Current ₹'], errors='coerce').fillna(0.0)
+                        _stp_all = pd.to_numeric(_tdf.loc[_non_tot, 'Adjusted 12m STP ₹'], errors='coerce').fillna(0.0)
+                        _after_all = (_cur_all + _stp_all).round(0)
+                        _tdf.loc[_non_tot, 'After 12m ₹'] = _after_all
+                        _denom = max(1.0, float(_after_all.sum()))
+                        _after_pct = (_after_all / _denom * 100.0).round(1)
+                        _tdf.loc[_non_tot, 'After 12m %'] = _after_pct
+                        if 'Status' in _tdf.columns and 'Target Min %' in _tdf.columns and 'Target Max %' in _tdf.columns:
+                            _mins = pd.to_numeric(_tdf.loc[_non_tot, 'Target Min %'], errors='coerce').fillna(0.0)
+                            _maxs = pd.to_numeric(_tdf.loc[_non_tot, 'Target Max %'], errors='coerce').fillna(100.0)
+                            _statuses = [
+                                f"Below min ({p - mn:+.1f}%)" if p < mn else (f"Above max ({p - mx:+.1f}%)" if p > mx else "Within range")
+                                for p, mn, mx in zip(_after_pct, _mins, _maxs)
+                            ]
+                            _tdf.loc[_non_tot, 'Status'] = _statuses
+                        if (~_non_tot).any():
+                            _tdf.loc[~_non_tot, 'Adjusted 12m STP ₹'] = round(float(_stp_all.sum()), 0)
+                            _tdf.loc[~_non_tot, 'After 12m ₹'] = round(float(_after_all.sum()), 0)
+                            _tdf.loc[~_non_tot, 'After 12m %'] = 100.0
+            except Exception:
+                pass
             ui.safe_dataframe(_t3_df, empty_message="No post-adjustment projection.")
 
+    if st.session_state.get("sec2_show_step3"):
+        _ls_amt = float(st.session_state.get("sec2_lumpsum_amount", 0.0) or 0.0)
+        _ls_person = str(st.session_state.get("sec2_lumpsum_person", "") or "").strip().lower()
+        _ls_dur = max(1, int(st.session_state.get("sec2_lumpsum_duration_mo", 12) or 12))
+        st.markdown(
+            f"###### Step 3 · Lumpsum Deployment Planner — {_ls_person or person_scope} ({_ls_dur}m STP)"
+        )
+        if _ls_amt <= 0:
+            st.info("Enter a Lumpsum ₹ amount above 0 to compute the Debt/Arbitrage parking and STP plan.")
+        else:
+            import re as _re
+
+            _code_to_person: dict[str, str] = {}
+            for _tx in (mf_txs or []):
+                _tp = str(_tx.get("person_name") or _tx.get("person") or "").strip().lower()
+                _tc = str(_tx.get("scheme_code") or "").strip().upper()
+                if _tp and _tc and _tc not in _code_to_person:
+                    _code_to_person[_tc] = _tp
+            for _se in (stp_entries or []):
+                _sp = str(_se.get("person_name") or "").strip().lower()
+                if not _sp:
+                    continue
+                for _ck in ("source_code", "dest_code"):
+                    _sc_val = str(_se.get(_ck) or "").strip().upper()
+                    if _sc_val and _sc_val not in _code_to_person:
+                        _code_to_person[_sc_val] = _sp
+
+            def _row_person(row: dict) -> str:
+                p = str(row.get("person_name") or row.get("person") or row.get("owner") or "").strip().lower()
+                if p:
+                    return p
+                sc = str(row.get("scheme_code") or "").strip().upper()
+                return _code_to_person.get(sc, "")
+            def _extract_amc(name: str) -> str:
+                s = str(name or "").strip().lower()
+                if not s:
+                    return ""
+                for key, canon in (
+                    (("ppfas", "parag parikh"), "ppfas"),
+                    (("icici",), "icici"),
+                    (("hdfc",), "hdfc"),
+                    (("kotak",), "kotak"),
+                    (("axis",), "axis"),
+                    (("sbi",), "sbi"),
+                    (("mirae",), "mirae"),
+                    (("nippon",), "nippon"),
+                    (("uti",), "uti"),
+                    (("dsp",), "dsp"),
+                    (("motilal",), "motilal"),
+                ):
+                    if any(k in s for k in key):
+                        return canon
+                tok = _re.split(r"[-–—|]", s)[0].strip()
+                return " ".join(tok.split()[:2])
+
+            def _is_debt_arb(row: dict) -> bool:
+                exp_b = str(_bucket_to_exposure(str(row.get("bucket") or "")) or "").lower()
+                raw_b = str(row.get("bucket") or "").lower()
+                name = str(row.get("scheme_name") or "").lower()
+                return (
+                    "debt" in exp_b
+                    or "arbitrage" in exp_b
+                    or "arbitrage" in raw_b
+                    or "debt" in raw_b
+                    or "arbitrage" in name
+                )
+
+            # Strict per-person rows only (never fall back to another person's holdings).
+            _person_rows = [
+                r for r in (rows or [])
+                if not _ls_person or _row_person(r) == _ls_person
+            ]
+
+            _name_to_code: dict[str, str] = {}
+            for r in (rows or []):
+                sc = str(r.get("scheme_code") or "").strip().upper()
+                nm = str(r.get("scheme_name") or "").strip().lower()
+                if sc and nm:
+                    _name_to_code[nm] = sc
+
+            _person_codes = {
+                str(r.get("scheme_code") or "").strip().upper()
+                for r in _person_rows
+                if str(r.get("scheme_code") or "").strip()
+            }
+            _src_stp_mo: dict[str, float] = {}
+            _active_dest_names: set[str] = set()
+
+            # Seed continuing STP outgo from stp_entries (exact keys: person_name, source_code, dest, amount).
+            for _se in (stp_entries or []):
+                _sp = str(_se.get("person_name") or "").strip().lower()
+                if _ls_person and _sp and _sp != _ls_person:
+                    continue
+                _sc = str(_se.get("source_code") or "").strip().upper()
+                _amt = max(0.0, float(_se.get("amount") or 0.0))
+                if _sc and (not _person_codes or _sc in _person_codes):
+                    _src_stp_mo[_sc] = _src_stp_mo.get(_sc, 0.0) + _amt
+                _dn = str(_se.get("dest") or "").strip().lower()
+                if _dn and _amt > 0:
+                    _active_dest_names.add(_dn)
+
+            # Layer saved overrides (matching code against selected person's holdings).
+            for _ov_k, _ov_v in (_saved_stp_overrides or {}).items():
+                if not isinstance(_ov_k, tuple) or not _ov_k:
+                    continue
+                _sc = str(_ov_k[0] or "").strip().upper()
+                _amt = max(0.0, float(_ov_v or 0.0))
+                if _sc and _sc in _person_codes:
+                    _src_stp_mo[_sc] = _amt
+                if len(_ov_k) >= 2 and _amt > 0:
+                    _active_dest_names.add(str(_ov_k[1] or "").strip().lower())
+
+            _adj_src_delta_mo: dict[str, float] = {}
+            _adj_dest_rec_mo: dict[str, float] = {}
+            for _ar in (locals().get('stp_adj') or []):
+                _ap = str(_ar.get("Person") or "").strip().lower()
+                if _ls_person and _ap != _ls_person:
+                    continue
+                _src_nm = str(_ar.get("Source Fund") or "").strip().lower()
+                _dst_nm = str(_ar.get("Dest Fund") or "").strip().lower()
+                _chg_mo = float(_ar.get("Change STP ₹/mo") or 0.0)
+                _rec_mo = max(0.0, float(_ar.get("Recommended STP ₹/mo") or 0.0))
+                _sc = _name_to_code.get(_src_nm, "")
+                if _sc:
+                    _adj_src_delta_mo[_sc] = _adj_src_delta_mo.get(_sc, 0.0) + _chg_mo
+                if _dst_nm:
+                    _adj_dest_rec_mo[_dst_nm] = _rec_mo
+
+            # --- Table 3A: Strict same-person Debt/Arbitrage parking with continuing STP ---
+            _debt_candidates = []
+            for _df in _person_rows:
+                if not _is_debt_arb(_df):
+                    continue
+                _cur_mv = max(0.0, float(_df.get("market_value") or 0.0))
+                if _cur_mv <= 0:
+                    continue
+                _sc = str(_df.get("scheme_code") or "").strip().upper()
+                _base_out = _src_stp_mo.get(_sc, 0.0)
+                _eff_out = max(0.0, _base_out + _adj_src_delta_mo.get(_sc, 0.0))
+                if _eff_out <= 0:
+                    continue
+                _debt_candidates.append((_df, _sc, _cur_mv, _eff_out))
+
+            _debt_buckets = [b for b in EXPOSURE_BUCKETS if "debt" in b.lower() or "arbitrage" in b.lower()]
+            _debt_cur_mv = sum(float(actual_exp_mv.get(b, 0.0)) for b in _debt_buckets)
+            _adj_flow_by_bucket: dict[str, float] = {}
+            if "_t3_df" in locals() and _t3_df is not None and "Bucket" in _t3_df.columns and "Adjusted 12m STP ₹" in _t3_df.columns:
+                for _, _r in _t3_df.iterrows():
+                    _bn = str(_r.get("Bucket") or "")
+                    if _bn and _bn != "Total":
+                        _adj_flow_by_bucket[_bn] = float(_r.get("Adjusted 12m STP ₹") or 0.0) * (float(_ls_dur) / 12.0)
+            _debt_existing_flow = sum(
+                _adj_flow_by_bucket.get(b, float(_db_bucket_mo.get(b, 0.0) if "_db_bucket_mo" in locals() else 0.0) * _ls_dur)
+                for b in _debt_buckets
+            )
+            _other_existing_flow = sum(
+                _adj_flow_by_bucket.get(b, float(_db_bucket_mo.get(b, 0.0) if "_db_bucket_mo" in locals() else 0.0) * _ls_dur)
+                for b in EXPOSURE_BUCKETS if b not in _debt_buckets
+            )
+            _debt_min_pct = sum(float(_as_range(existing_plan_pct.get(b, 0.0))["min"]) for b in _debt_buckets)
+            _debt_max_pct = sum(
+                float(_as_range(existing_plan_pct.get(b, 0.0)).get("max", _as_range(existing_plan_pct.get(b, 0.0))["min"]))
+                for b in _debt_buckets
+            )
+            _debt_post_existing = _debt_cur_mv + _debt_existing_flow
+            _proj_corpus_no_ls = max(1.0, float(total_mf or 0.0) + _debt_existing_flow + _other_existing_flow)
+            _prior_min_deficit = max(0.0, (_debt_min_pct / 100.0) * _proj_corpus_no_ls - _debt_post_existing)
+            _proj_corpus_with_ls = max(1.0, _proj_corpus_no_ls + _ls_amt)
+            _debt_cap_mv = (_debt_max_pct / 100.0) * _proj_corpus_with_ls
+            _debt_deficit_after_existing = max(0.0, _debt_cap_mv - _debt_post_existing)
+            _debt_deficit_after_existing = _debt_deficit_after_existing
+            _retained_debt_lumpsum = min(_ls_amt, _debt_deficit_after_existing)
+            _excess_stp_pool_dur = max(0.0, _ls_amt - _retained_debt_lumpsum)
+            _stp_pool_mo = _excess_stp_pool_dur / float(_ls_dur)
+
+            # --- 3A: Debt / Arbitrage parking & remaining balance ---
+            _park_rows = []
+            _total_eff_out = sum(x[3] for x in _debt_candidates) or 1.0
+            for _df, _sc, _cur_mv, _eff_out in _debt_candidates:
+                _share = _eff_out / _total_eff_out
+                _alloc = _ls_amt * _share
+                _stp_from_park = min(_alloc, _alloc * (_excess_stp_pool_dur / _ls_amt)) if _ls_amt > 0 else 0.0
+                _rem_parked = max(0.0, _alloc - _stp_from_park)
+                _park_rows.append({
+                    "Person": _row_person(_df) or (_ls_person or person_scope),
+                    "Debt / Arbitrage Fund": str(_df.get("scheme_name") or _sc),
+                    "Current ₹": round(_cur_mv, 0),
+                    "Continuing STP Outgo ₹/mo": round(_eff_out, 0),
+                    f"Planned Outgo ({_ls_dur}m) ₹": round(_eff_out * _ls_dur, 0),
+                    "Park Lumpsum ₹": round(_alloc, 0),
+                    f"Remaining Parked ({_ls_dur}m) ₹": round(_rem_parked, 0),
+                    "Share %": round(_share * 100.0, 1),
+                    "Post-Parking ₹": round(_cur_mv + _alloc, 0),
+                })
+            st.markdown("###### Step 3A · Debt / Arbitrage Parking & Remaining Balance")
+            if _park_rows:
+                ui.safe_dataframe(pd.DataFrame(_park_rows), empty_message="No eligible Debt/Arbitrage funds.")
+            else:
+                st.info("No Debt/Arbitrage funds with active continuing STP outgo found for the selected person.")
+
+            # --- 3B: Excess-only STP pool summary ---
+            st.caption(
+                f"Step 3B · Excess STP pool: ₹{_excess_stp_pool_dur:,.0f} over {_ls_dur}m "
+                f"(₹{_stp_pool_mo:,.0f}/mo; Debt cap retained: ₹{_retained_debt_lumpsum:,.0f} "
+                f"incl. prior deficit ₹{_prior_min_deficit:,.0f})."
+            )
+            _eq_targets = [
+                {
+                    "Person": _ls_person or person_scope,
+                    "Source Bucket": "Debt & Arbitrage (Excess Only)",
+                    f"Excess Pool ({_ls_dur}m) ₹": round(_excess_stp_pool_dur, 0),
+                    "Suggested New STP ₹/mo": round(_stp_pool_mo, 0),
+                    "Rule": "Same-person, same-AMC, continuing STP only",
+                }
+            ]
+            ui.safe_dataframe(pd.DataFrame(_eq_targets), empty_message="No excess STP pool.")
+
+            # --- 3C: Suggested bucket allocation after existing + excess STP ---
+            st.markdown(f"###### Step 3C · Suggested Bucket Allocation After {_ls_dur}m STP")
+            _c3_rows = []
+            _proj_totals = {}
+            for _b in EXPOSURE_BUCKETS:
+                _cur_b = float(actual_exp_mv.get(_b, 0.0))
+                _ex_flow = (
+                    _adj_flow_by_bucket.get(_b, float(_db_bucket_mo.get(_b, 0.0) if "_db_bucket_mo" in locals() else 0.0) * _ls_dur)
+                )
+                if _b in _debt_buckets:
+                    _new_flow = _retained_debt_lumpsum - _excess_stp_pool_dur
+                else:
+                    _new_flow = 0.0
+                _proj_b = max(0.0, _cur_b + _ex_flow + _new_flow)
+                _proj_totals[_b] = _proj_b
+                _rng = _as_range(existing_plan_pct.get(_b, 0.0))
+                _c3_rows.append({
+                    "Bucket": _b,
+                    "Current ₹": round(_cur_b, 0),
+                    f"Existing STP ({_ls_dur}m) ₹": round(_ex_flow, 0),
+                    f"New / Net Lumpsum ({_ls_dur}m) ₹": round(_new_flow, 0),
+                    f"Projected ({_ls_dur}m) ₹": round(_proj_b, 0),
+                    "Target Min %": round(float(_rng.get("min", 0.0)), 1),
+                    "Target Max %": round(float(_rng.get("max", 0.0)), 1),
+                })
+            _tot_proj = sum(_proj_totals.values()) or 1.0
+            for _r in _c3_rows:
+                _pct = (_r[f"Projected ({_ls_dur}m) ₹"] / _tot_proj) * 100.0
+                _r[f"Projected ({_ls_dur}m) %"] = round(_pct, 1)
+                if _pct < _r["Target Min %"]:
+                    _r["Status"] = f"Below min ({_pct - _r['Target Min %']:+.1f}%)"
+                elif _r["Target Max %"] > 0 and _pct > _r["Target Max %"]:
+                    _r["Status"] = f"Above max ({_pct - _r['Target Max %']:+.1f}%)"
+                else:
+                    _r["Status"] = "Within range"
+            ui.safe_dataframe(pd.DataFrame(_c3_rows), empty_message="No bucket projection available.")
 
     # ===================================================================
     # STAGE 2: Investor Profile & Context Inputs (MF-Only)
