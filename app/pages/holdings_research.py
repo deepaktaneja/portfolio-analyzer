@@ -5202,7 +5202,20 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 "Status": _status,
             })
         st.markdown(f"###### Projected 12-Month Allocation vs Target — {person_scope}")
-        ui.safe_dataframe(pd.DataFrame(proj_summary_rows), empty_message="No projected exposure data.")
+        if proj_summary_rows:
+            _t1_df = pd.DataFrame(proj_summary_rows)
+            _t1_tot = {col: "" for col in _t1_df.columns}
+            _t1_tot["Bucket"] = "Total"
+            for _col in ("Current ₹", "12m STP ₹", "Projected 12m ₹"):
+                if _col in _t1_df.columns:
+                    _t1_tot[_col] = round(float(pd.to_numeric(_t1_df[_col], errors="coerce").fillna(0.0).sum()), 0)
+            for _col in ("Current %", "Projected 12m %", "Target Min %", "Target Max %"):
+                if _col in _t1_df.columns:
+                    _t1_tot[_col] = round(float(pd.to_numeric(_t1_df[_col], errors="coerce").fillna(0.0).sum()), 1)
+            proj_summary_rows_with_total = pd.concat([_t1_df, pd.DataFrame([_t1_tot])], ignore_index=True)
+        else:
+            proj_summary_rows_with_total = pd.DataFrame(proj_summary_rows)
+        ui.safe_dataframe(proj_summary_rows_with_total, empty_message="No projected exposure data.")
 
         # ---- STP adjustment recommendations ----
         stp_adj = _compute_stp_adjustments(
@@ -5221,7 +5234,20 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 "Adjust the STP amount into each source→destination pair so your projected 12-month "
                 "exposure stays within your target min–max range. Debt & Arbitrage stays in lumpsum / Step 3."
             )
-            ui.safe_dataframe(pd.DataFrame(stp_adj), empty_message="No STP adjustments needed.")
+            _t2_df = pd.DataFrame(stp_adj)
+            _t2_tot = {col: "" for col in _t2_df.columns}
+            _t2_tot["Person"] = "Total"
+            for _col in (
+                "Current STP ₹/mo",
+                "Recommended STP ₹/mo",
+                "Recommended STP ₹/yr",
+                "Change STP ₹/mo",
+                "Change STP ₹/yr",
+            ):
+                if _col in _t2_df.columns:
+                    _t2_tot[_col] = round(float(pd.to_numeric(_t2_df[_col], errors="coerce").fillna(0.0).sum()), 0)
+            _t2_df = pd.concat([_t2_df, pd.DataFrame([_t2_tot])], ignore_index=True)
+            ui.safe_dataframe(_t2_df, empty_message="No STP adjustments needed.")
         else:
             _n_stp = len(stp_entries or [])
             _n_ov = len(_saved_stp_overrides or {})
@@ -5298,7 +5324,20 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                     "Status": _st_after,
                 })
             st.markdown(f"###### Projected 12-Month Allocation AFTER Recommended STP Changes — {person_scope}")
-            ui.safe_dataframe(pd.DataFrame(_after_rows), empty_message="No post-adjustment projection.")
+            if _after_rows:
+                _t3_df = pd.DataFrame(_after_rows)
+                _t3_tot = {col: "" for col in _t3_df.columns}
+                _t3_tot["Bucket"] = "Total"
+                for _col in ("Current ₹", "Adjusted 12m STP ₹", "After 12m ₹"):
+                    if _col in _t3_df.columns:
+                        _t3_tot[_col] = round(float(pd.to_numeric(_t3_df[_col], errors="coerce").fillna(0.0).sum()), 0)
+                for _col in ("Current %", "After 12m %", "Target Min %", "Target Max %"):
+                    if _col in _t3_df.columns:
+                        _t3_tot[_col] = round(float(pd.to_numeric(_t3_df[_col], errors="coerce").fillna(0.0).sum()), 1)
+                _t3_df = pd.concat([_t3_df, pd.DataFrame([_t3_tot])], ignore_index=True)
+            else:
+                _t3_df = pd.DataFrame(_after_rows)
+            ui.safe_dataframe(_t3_df, empty_message="No post-adjustment projection.")
 
 
     # ===================================================================
