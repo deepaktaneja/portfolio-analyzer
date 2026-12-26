@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 import re
+import json
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
@@ -399,6 +400,66 @@ def delete_allocation_plan(person_scope: str, plan_label: str = "Default") -> No
     except Exception:  # noqa: BLE001
         pass
 
+
+def _saved_plan_table(conn) -> None:
+    conn.execute(
+        sql_text(
+            """
+            CREATE TABLE IF NOT EXISTS mf_saved_plan (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                person_scope TEXT NOT NULL,
+                plan_label TEXT NOT NULL,
+                plan_type TEXT NOT NULL,
+                plan_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE (person_scope, plan_label)
+            )
+            """
+        )
+    )
+    conn.execute(
+        sql_text(
+            "CREATE INDEX IF NOT EXISTS idx_mf_saved_plan_person_label "
+            "ON mf_saved_plan (person_scope, plan_label)"
+        )
+    )
+    conn.execute(
+        sql_text(
+            "CREATE INDEX IF NOT EXISTS idx_mf_saved_plan_person "
+            "ON mf_saved_plan (person_scope)"
+        )
+    )
+
+
+def _lumpsum_deployment_table(conn) -> None:
+    conn.execute(
+        sql_text(
+            """
+            CREATE TABLE IF NOT EXISTS mf_lumpsum_deployment (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                person_scope TEXT NOT NULL,
+                deployment_date TEXT NOT NULL,
+                amount REAL NOT NULL,
+                duration_months INTEGER NOT NULL,
+                bucket_allocation TEXT NOT NULL,
+                fund_allocation TEXT NOT NULL,
+                stp_schedule TEXT NOT NULL,
+                status TEXT NOT NULL,
+                notes TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+    )
+    conn.execute(
+        sql_text(
+            "CREATE INDEX IF NOT EXISTS idx_mf_lumpsum_deployment_person_date "
+            "ON mf_lumpsum_deployment (person_scope, deployment_date)"
+        )
+    )
+
+
 def delete_bucket_override(scheme_code: str) -> None:
     try:
         engine = get_mf_analytics_engine()
@@ -410,6 +471,240 @@ def delete_bucket_override(scheme_code: str) -> None:
             )
     except Exception:  # noqa: BLE001, S110
         pass
+
+
+def save_saved_plan(
+    person_scope: str,
+    plan_label: str,
+    plan_type: str,
+    plan_data: dict,
+    updated_at: str | None = None,
+) -> int:
+    """Persist a complete plan snapshot (allocation + STP + lumpsum).
+
+    Returns the new/updated row id, or -1 on failure.
+    """
+    try:
+        engine = get_mf_analytics_engine()
+        ts = updated_at or datetime.now(UTC).isoformat()
+        with engine.begin() as conn:
+            _saved_plan_table(conn)
+            conn.execute(
+                sql_text(
+                    "DELETE FROM mf_saved_plan WHERE person_scope = :scope AND plan_label = :label"
+                ),
+                {"scope": str(person_scope or "All people"), "label": plan_label},
+            )
+            cur = conn.execute(
+                sql_text(
+                    "INSERT INTO mf_saved_plan "
+                    "(person_scope, plan_label, plan_type, plan_json, created_at, updated_at) "
+                    "VALUES (:scope, :label, :type, :json, :created, :updated)"
+                ),
+                {
+                    "scope": str(person_scope or "All people"),
+                    "label": plan_label,
+                    "type": plan_type,
+                    "json": json.dumps(plan_data, default=str),
+                    "created": ts,
+                    "updated": ts,
+                },
+            )
+            return int(cur.lastrowid or 0)
+    except Exception:  # noqa: BLE001
+        return -1
+
+
+def list_saved_plans(person_scope: str) -> list[dict]:
+    """Return list of saved plans for ``person_scope``."""
+    try:
+        engine = get_mf_analytics_engine()
+        with engine.begin() as conn:
+            _saved_plan_table(conn)
+            rows = conn.execute(
+                sql_text(
+                    "SELECT id, plan_label, plan_type, created_at, updated_at "
+                    "FROM mf_saved_plan WHERE person_scope = :scope "
+                    "ORDER BY updated_at DESC"
+                ),
+                {"scope": str(person_scope or "All people")},
+            ).fetchall()
+        return [
+            {
+                "id": r[0],
+                "plan_label": r[1],
+                "plan_type": r[2],
+                "created_at": r[3],
+                "updated_at": r[4],
+            }
+            for r in rows
+        ]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def load_saved_plan(plan_id: int) -> dict | None:
+    """Return a single saved plan's full data by id, or None."""
+    try:
+        engine = get_mf_analytics_engine()
+        with engine.begin() as conn:
+            _saved_plan_table(conn)
+            row = conn.execute(
+                sql_text(
+                    "SELECT person_scope, plan_label, plan_type, plan_json, created_at, updated_at "
+                    "FROM mf_saved_plan WHERE id = :pid"
+                ),
+                {"pid": plan_id},
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "id": plan_id,
+            "person_scope": row[0],
+            "plan_label": row[1],
+            "plan_type": row[2],
+            "plan_data": json.loads(row[3]) if row[3] else {},
+            "created_at": row[4],
+            "updated_at": row[5],
+        }
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def delete_saved_plan(plan_id: int) -> None:
+    """Remove a saved plan by id."""
+    try:
+        engine = get_mf_analytics_engine()
+        with engine.begin() as conn:
+            _saved_plan_table(conn)
+            conn.execute(
+                sql_text("DELETE FROM mf_saved_plan WHERE id = :pid"),
+                {"pid": plan_id},
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def save_lumpsum_deployment(
+    person_scope: str,
+    deployment_date: str,
+    amount: float,
+    duration_months: int,
+    bucket_allocation: dict,
+    fund_allocation: list[dict],
+    stp_schedule: dict,
+    status: str = "planned",
+    notes: str | None = None,
+) -> int:
+    """Record an actual/planned lumpsum deployment for audit history."""
+    try:
+        engine = get_mf_analytics_engine()
+        ts = datetime.now(UTC).isoformat()
+        with engine.begin() as conn:
+            _lumpsum_deployment_table(conn)
+            cur = conn.execute(
+                sql_text(
+                    "INSERT INTO mf_lumpsum_deployment "
+                    "(person_scope, deployment_date, amount, duration_months, "
+                    "bucket_allocation, fund_allocation, stp_schedule, status, notes, created_at) "
+                    "VALUES (:scope, :date, :amt, :dur, :buck, :fund, :stp, :status, :notes, :created)"
+                ),
+                {
+                    "scope": str(person_scope or "All people"),
+                    "date": deployment_date,
+                    "amt": float(amount),
+                    "dur": int(duration_months),
+                    "buck": json.dumps(bucket_allocation, default=str),
+                    "fund": json.dumps(fund_allocation, default=str),
+                    "stp": json.dumps(stp_schedule, default=str),
+                    "status": status,
+                    "notes": notes,
+                    "created": ts,
+                },
+            )
+            return int(cur.lastrowid or 0)
+    except Exception:  # noqa: BLE001
+        return -1
+
+
+def load_lumpsum_deployments(person_scope: str, days: int = 365) -> list[dict]:
+    """Return lumpsum deployments for ``person_scope`` within the last ``days`` days."""
+    try:
+        engine = get_mf_analytics_engine()
+        with engine.begin() as conn:
+            _lumpsum_deployment_table(conn)
+            from datetime import date, timedelta
+
+            cutoff = (date.today() - timedelta(days=days)).isoformat()
+            rows = conn.execute(
+                sql_text(
+                    "SELECT id, deployment_date, amount, duration_months, "
+                    "bucket_allocation, fund_allocation, stp_schedule, status, notes, created_at "
+                    "FROM mf_lumpsum_deployment "
+                    "WHERE person_scope = :scope AND deployment_date >= :cutoff "
+                    "ORDER BY deployment_date DESC"
+                ),
+                {"scope": str(person_scope or "All people"), "cutoff": cutoff},
+            ).fetchall()
+        return [
+            {
+                "id": r[0],
+                "deployment_date": r[1],
+                "amount": r[2],
+                "duration_months": r[3],
+                "bucket_allocation": json.loads(r[4]) if r[4] else {},
+                "fund_allocation": json.loads(r[5]) if r[5] else [],
+                "stp_schedule": json.loads(r[6]) if r[6] else {},
+                "status": r[7],
+                "notes": r[8],
+                "created_at": r[9],
+            }
+            for r in rows
+        ]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def get_lumpsum_context(person_scope: str) -> dict:
+    """Return aggregated context from prior lumpsum deployments (last 365 days).
+
+    Keys:
+      total_deployed_365d, deployed_to_debt_arb_365d, deployed_to_equity_365d,
+      active_stp_monthly_by_bucket (dict bucket->₹/mo still running),
+      deployment_count
+    """
+    ctx = {
+        "total_deployed_365d": 0.0,
+        "deployed_to_debt_arb_365d": 0.0,
+        "deployed_to_equity_365d": 0.0,
+        "active_stp_monthly_by_bucket": {},
+        "deployment_count": 0,
+    }
+    try:
+        deps = load_lumpsum_deployments(person_scope, days=365)
+        debt_buckets = {
+            b for b in EXPOSURE_BUCKETS if "debt" in b.lower() or "arbitrage" in b.lower()
+        }
+        for d in deps:
+            amt = float(d.get("amount", 0.0) or 0.0)
+            ctx["total_deployed_365d"] += amt
+            ctx["deployment_count"] += 1
+            buck_alloc = d.get("bucket_allocation") or {}
+            for b, mv in buck_alloc.items():
+                mv = float(mv or 0.0)
+                if b in debt_buckets:
+                    ctx["deployed_to_debt_arb_365d"] += mv
+                else:
+                    ctx["deployed_to_equity_365d"] += mv
+            stp_sched = d.get("stp_schedule") or {}
+            for b, monthly_amt in stp_sched.items():
+                ctx["active_stp_monthly_by_bucket"][b] = (
+                    ctx["active_stp_monthly_by_bucket"].get(b, 0.0)
+                    + float(monthly_amt or 0.0)
+                )
+    except Exception:  # noqa: BLE001
+        pass
+    return ctx
 
 
 def _load_fund_house_map_uncached() -> dict[str, str]:
@@ -5170,6 +5465,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     })
     if not _available_persons:
         _available_persons = ["deepak", "reema"]
+
     _ls_c1, _ls_c2, _ls_c3 = st.columns([0.45, 0.30, 0.25])
     with _ls_c1:
         _lumpsum_input = st.number_input(
@@ -5202,6 +5498,37 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     st.session_state["sec2_lumpsum_amount"] = _lumpsum_input
     st.session_state["sec2_lumpsum_person"] = _lumpsum_person
     st.session_state["sec2_lumpsum_duration_mo"] = _lumpsum_duration
+
+    # --- Load Saved Plan dropdown (after person is known) ---
+    _saved_plans = list_saved_plans(_lumpsum_person)
+    if _saved_plans:
+        _load_plan_c1, _load_plan_c2 = st.columns([0.6, 0.4])
+        with _load_plan_c1:
+            _plan_options = {p["plan_label"]: p["id"] for p in _saved_plans}
+            _selected_plan_label = st.selectbox(
+                "Load saved plan (optional)",
+                ["— None —"] + list(_plan_options.keys()),
+                key="sec2_load_plan_select",
+                help="Select a previously saved plan to pre-fill inputs",
+            )
+        with _load_plan_c2:
+            st.markdown("")
+            if st.button(
+                "Apply Saved Plan",
+                key="sec2_apply_saved_plan_btn",
+                use_container_width=True,
+                disabled=not _selected_plan_label or _selected_plan_label == "— None —",
+            ):
+                _pid = _plan_options.get(_selected_plan_label)
+                if _pid:
+                    _saved = load_saved_plan(_pid)
+                    if _saved:
+                        _inp = _saved.get("plan_data", {}).get("inputs", {})
+                        st.session_state["sec2_lumpsum_amount"] = float(_inp.get("lumpsum_amount", 0.0) or 0.0)
+                        st.session_state["sec2_lumpsum_person"] = str(_inp.get("person", "") or "").lower()
+                        st.session_state["sec2_lumpsum_duration_mo"] = int(_inp.get("stp_duration_months", 12) or 12)
+                        st.success(f"Plan '{_selected_plan_label}' loaded. Review inputs below and click Deploy.")
+                        st.rerun()
 
     if st.button(
         "Step 3 · Deploy Lumpsum",
@@ -5709,6 +6036,20 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         st.markdown(
             f"###### Step 3 · Lumpsum Deployment Planner — {_ls_person or person_scope} ({_ls_dur}m STP)"
         )
+
+        # --- Prior deployment context banner ---
+        _ls_ctx = get_lumpsum_context(_ls_person)
+        if _ls_ctx["deployment_count"] > 0:
+            st.info(
+                f"📊 Prior deployments (last 365 days) for **{_ls_person}**: "
+                f"₹{_ls_ctx['total_deployed_365d']:,.0f} total across {_ls_ctx['deployment_count']} deployment(s) "
+                f"(₹{_ls_ctx['deployed_to_debt_arb_365d']:,.0f} Debt/Arbitrage, "
+                f"₹{_ls_ctx['deployed_to_equity_365d']:,.0f} Equity/Hybrid). "
+                f"Active STPs running: "
+                + ", ".join(f"{b} ₹{v:,.0f}/mo" for b, v in _ls_ctx["active_stp_monthly_by_bucket"].items())
+                or "none"
+            )
+
         if _ls_amt <= 0:
             st.info("Enter a Lumpsum ₹ amount above 0 to compute the Debt/Arbitrage parking and STP plan.")
         else:
@@ -6109,6 +6450,154 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 ui.safe_dataframe(pd.DataFrame(_stp_fund_rows), empty_message="No fund-level STP suggestions.")
             else:
                 st.info("No fund-level STP suggestions available (no excess STP pool or all eligible funds excluded).")
+
+            # --- Save Plan Section ---
+            st.markdown("---")
+            st.markdown("#### 💾 Save This Plan for Future Reference")
+            _sv_c1, _sv_c2, _sv_c3 = st.columns([0.35, 0.35, 0.30])
+            with _sv_c1:
+                _save_plan_label = st.text_input(
+                    "Plan name",
+                    value=st.session_state.get(f"sec2_save_plan_label_{_ls_person}", "Default"),
+                    key=f"sec2_save_plan_label_input_{_ls_person}",
+                    help="Name to identify this saved plan",
+                )
+            with _sv_c2:
+                _save_plan_type = st.selectbox(
+                    "Plan type",
+                    ["full", "allocation", "stp", "lumpsum"],
+                    index=0,
+                    key=f"sec2_save_plan_type_{_ls_person}",
+                    help="What this plan captures",
+                )
+            with _sv_c3:
+                st.markdown("")
+                if st.button(
+                    "Save Plan",
+                    key=f"sec2_save_plan_btn_{_ls_person}",
+                    use_container_width=True,
+                    type="primary",
+                ):
+                    _plan_data = {
+                        "inputs": {
+                            "person": _ls_person,
+                            "lumpsum_amount": _ls_amt,
+                            "stp_duration_months": _ls_dur,
+                            "excluded_funds": list(_excluded_stp_set),
+                        },
+                        "outputs": {
+                            "retained_debt_lumpsum": _retained_debt_lumpsum,
+                            "excess_stp_pool_dur": _excess_stp_pool_dur,
+                            "stp_pool_mo": _stp_pool_mo,
+                            "park_rows": _park_rows,
+                            "eq_targets": _eq_targets,
+                            "c3_rows": _c3_rows,
+                            "stp_fund_rows": _stp_fund_rows,
+                            "unallocated_excess": _unallocated_excess,
+                        },
+                        "context": {
+                            "total_mf": total_mf,
+                            "actual_exp_mv": actual_exp_mv,
+                            "existing_plan_pct": existing_plan_pct,
+                        },
+                    }
+                    _new_id = save_saved_plan(
+                        _ls_person, _save_plan_label, _save_plan_type, _plan_data
+                    )
+                    if _new_id > 0:
+                        st.success(f"Plan '{_save_plan_label}' saved for {_ls_person}!")
+                    else:
+                        st.error("Failed to save plan. Please try again.")
+
+            # --- Record Deployment Section ---
+            st.markdown("#### 📝 Record Lumpsum Deployment")
+            _rec_c1, _rec_c2, _rec_c3, _rec_c4 = st.columns([0.25, 0.20, 0.25, 0.30])
+            with _rec_c1:
+                _rec_date = st.date_input(
+                    "Deployment date",
+                    value=date.today(),
+                    key=f"sec2_rec_date_{_ls_person}",
+                )
+            with _rec_c2:
+                _rec_amount = st.number_input(
+                    "Amount ₹",
+                    min_value=0.0,
+                    value=float(_ls_amt),
+                    step=10000.0,
+                    key=f"sec2_rec_amount_{_ls_person}",
+                )
+            with _rec_c3:
+                _rec_status = st.selectbox(
+                    "Status",
+                    ["planned", "deployed"],
+                    index=1,
+                    key=f"sec2_rec_status_{_ls_person}",
+                )
+            with _rec_c4:
+                _rec_notes = st.text_input(
+                    "Notes",
+                    value="",
+                    key=f"sec2_rec_notes_{_ls_person}",
+                    help="Optional notes about this deployment",
+                )
+            st.markdown("")
+            if st.button(
+                "Record Deployment",
+                key=f"sec2_rec_deploy_btn_{_ls_person}",
+                use_container_width=True,
+            ):
+                _bucket_alloc = {r["Bucket"]: r.get("New / Net Lumpsum (₹)", 0.0) for r in _c3_rows}
+                _fund_alloc = [
+                    {
+                        "scheme": r["Scheme"],
+                        "bucket": r["Bucket"],
+                        "current_mv": r["Current ₹"],
+                        "stp_amount": r["Suggested STP (₹)"],
+                        "excluded": r["Excluded"],
+                    }
+                    for r in _stp_fund_rows
+                ]
+                _stp_sched = {r["Bucket"]: r.get("Monthly STP ₹/mo", 0.0) for r in _c3_rows}
+                _dep_id = save_lumpsum_deployment(
+                    _ls_person,
+                    str(_rec_date),
+                    _rec_amount,
+                    _ls_dur,
+                    _bucket_alloc,
+                    _fund_alloc,
+                    _stp_sched,
+                    _rec_status,
+                    _rec_notes,
+                )
+                if _dep_id > 0:
+                    st.success(f"Deployment recorded (₹{_rec_amount:,.0f}) for {_ls_person}!")
+                else:
+                    st.error("Failed to record deployment. Please try again.")
+
+            # --- Prior Lumpsum Investments (last 365 days) ---
+            with st.expander("📜 Prior Lumpsum Investments (Last 365 Days)", expanded=False):
+                _prior_deps = load_lumpsum_deployments(_ls_person, days=365)
+                if _prior_deps:
+                    _dep_rows = []
+                    for _d in _prior_deps:
+                        _buck = _d.get("bucket_allocation") or {}
+                        _buck_str = ", ".join(
+                            f"{k}: ₹{v:,.0f}" for k, v in _buck.items() if v
+                        ) or "—"
+                        _dep_rows.append({
+                            "Date": _d["deployment_date"],
+                            "Amount ₹": _k(float(_d.get("amount", 0.0) or 0.0)),
+                            "Duration (m)": _d.get("duration_months", 0),
+                            "Bucket Allocation": _buck_str,
+                            "Status": _d.get("status", "").title(),
+                            "Notes": _d.get("notes") or "",
+                        })
+                    ui.safe_dataframe(
+                        pd.DataFrame(_dep_rows),
+                        empty_message="No prior deployments found.",
+                    )
+                else:
+                    st.info("No lumpsum deployments recorded in the last 365 days.")
 
     # ===================================================================
     # STAGE 2: Investor Profile & Context Inputs (MF-Only)
