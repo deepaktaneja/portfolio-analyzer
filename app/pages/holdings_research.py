@@ -7533,10 +7533,24 @@ def render(ctx: AppContext) -> None:
         value=set(_mf_saved_persons) == set(_mf_all_persons),
         key="mf_profile_select_all_cb",
     )
+
+    # --- Select All / Deselect All: manage session state for each person ---
+    # Streamlit honors `value` only on first render; after that, widget state
+    # lives in st.session_state keyed by the widget key. To make Select All
+    # actually check/uncheck every person, we write each person's key directly.
+    if _mf_select_all:
+        for _p in _mf_all_persons:
+            st.session_state[f"mf_profile_cb_{_p}"] = True
+    elif not _mf_select_all and set(_mf_saved_persons) == set(_mf_all_persons):
+        # Select All was just unchecked while everything was selected
+        for _p in _mf_all_persons:
+            st.session_state[f"mf_profile_cb_{_p}"] = False
+
     _mf_selected_persons: list[str] = []
     for _i, _p in enumerate(_mf_all_persons):
         _col_idx = (_i + 1) % len(_cb_cols)
-        _default_checked = _p in _mf_saved_persons
+        # Read from session state (source of truth after first render)
+        _default_checked = bool(st.session_state.get(f"mf_profile_cb_{_p}", _p in _mf_saved_persons))
         if _mf_select_all:
             _default_checked = True
         if _cb_cols[_col_idx].checkbox(_p, value=_default_checked, key=f"mf_profile_cb_{_p}"):
