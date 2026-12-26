@@ -5249,6 +5249,13 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         st.session_state["mf_within_eq"][bucket] = float(st.session_state.get(key, 0.0))
 
     # Initialize range-based session state (backward-compat with flat mf_within_eq)
+    # Detect person-selection change and reset stale allocation state so inputs
+    # reflect the currently selected person's target allocation.
+    _prev_persons = st.session_state.get("mf_prev_selected_persons")
+    if _prev_persons != _selected_persons:
+        st.session_state.pop("mf_eq_range", None)
+        st.session_state.pop("mf_within_eq_range", None)
+        st.session_state.pop("mf_within_eq", None)
     if "mf_eq_range" not in st.session_state:
         # base_eq_pct can be float or RangeDict; base_within_eq values can be float or RangeDict
         beq = _as_range(base_eq_pct) if isinstance(base_eq_pct, dict) else {"min": float(base_eq_pct), "max": float(base_eq_pct)}
@@ -6781,6 +6788,9 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             )
             st.success(f"Saved existing exposure plan updated for {person_scope}!")
             st.rerun()
+
+    # Store current person selection for change detection on next rerun
+    st.session_state["mf_prev_selected_persons"] = _selected_persons
 
 
 BUCKET_INDEX_PROXY = {
