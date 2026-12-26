@@ -5092,13 +5092,44 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     if not person_scope:
         person_scope = _selected_persons[0] if len(_selected_persons) == 1 else "All people"
 
-    # _scheme_rows(ctx) already returns person-scoped data because
-    # ctx.filters.person_name is set. No additional filtering needed.
-    # When multiple persons are selected (but not "All people"),
-    # compute actual exposure directly from the filtered rows instead of
-    # _compute_lookthrough(ctx) which would reload ALL people's data because
-    # ctx.person_name is a joined name like "Deepak + Reema" that matches
-    # no single person.
+    # Build person name -> person_id map from people list for creating
+    # person-scoped contexts when aggregating multi-person data.
+    # Load people within this function since it's not passed as a parameter.
+    _mdb_mtime, _mnav_cache_mtime, _msource_stamp = _mf_cache_inputs(
+        "data/mf", ctx.xirr_db_path
+    )
+    _people = _load_mf_people(
+        ctx.xirr_db_path,
+        getattr(ctx.filters, "person_id", None),
+        True,
+        True,
+        ctx.filters.end_date,
+        _mdb_mtime,
+        _mnav_cache_mtime,
+        recalc_version=st.session_state.get("mf_recalc_version", 0),
+    )
+    _person_id_map = {name: pid for pid, name in _people}
+
+    # For multi-person selection, aggregate rows from each person's scoped ctx
+    # so that _scheme_rows loads only that person's data. Without this,
+    # ctx.person_name is a joined name (e.g. "Deepak + Reema") that matches
+    # no single person, causing _mf_folder to fall back to "data/mf" and load
+    # ALL people's data.
+    if len(_selected_persons) > 1 and person_scope != "All people":
+        _aggregated_rows = []
+        _total_mf = 0.0
+        for _person_name in _selected_persons:
+            _person_id = _person_id_map.get(_person_name)
+            if _person_id is not None:
+                _person_ctx = _mf_profile_context(ctx, _person_id, _person_name)
+                _person_rows, _, _, _, _person_total_mf, _person_mf_txs = _scheme_rows(_person_ctx)
+                _aggregated_rows.extend(_person_rows)
+                _total_mf += _person_total_mf
+        rows = _aggregated_rows
+        total_mf = _total_mf
+    # else: single person or All people - ctx is already scoped correctly,
+    # rows from _scheme_rows(ctx) are correct.
+
     _multi_person = len(_selected_persons) > 1 and person_scope != "All people"
     if _multi_person:
         _actual_mv_by_bucket = {b: 0.0 for b in EXPOSURE_BUCKETS}
