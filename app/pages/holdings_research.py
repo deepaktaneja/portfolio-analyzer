@@ -7026,52 +7026,55 @@ def render(ctx: AppContext) -> None:
         nav_cache_mtime,
         recalc_version=recalc_version,
     )
-    name_counts: dict[str, int] = {}
-    for _person_id, name in people:
-        name_counts[name] = name_counts.get(name, 0) + 1
-    labels_by_id = {
-        person_id: (
-            name
-            if name_counts[name] == 1 and name != "All (Combined)"
-            else f"{name} ({person_id})"
-        )
-        for person_id, name in people
-    }
-    profiles = {"All (Combined)": None}
-    profiles.update({labels_by_id[pid]: (pid, name) for pid, name in people})
-    profile_options = list(profiles)
-    default_profile = "All (Combined)"
-    previous_person_id = st.session_state.get("mf_person_id")
-    if previous_person_id is not None:
-        for option, profile in profiles.items():
-            if isinstance(profile, tuple) and profile[0] == previous_person_id:
-                default_profile = option
-                break
-    if st.session_state.get("mf_profile") not in profile_options:
-        st.session_state["mf_profile"] = default_profile
 
     st.markdown("### Mutual Funds")
-    selected_profile = st.radio(
-        "Profile / Person",
-        profile_options,
-        horizontal=True,
-        key="mf_profile",
+    # ---- Person selection: checkboxes for multi-person plan building ----
+    _mf_all_persons = sorted({name for _pid, name in people})
+    if not _mf_all_persons:
+        _mf_all_persons = ["Deepak", "Reema"]
+
+    _mf_saved_persons = st.session_state.get("mf_selected_persons", _mf_all_persons[:1])
+    _mf_saved_persons = [p for p in _mf_saved_persons if p in _mf_all_persons] or _mf_all_persons[:1]
+
+    _cb_cols = st.columns(min(len(_mf_all_persons) + 1, 5))
+    _mf_select_all = _cb_cols[0].checkbox(
+        "Select All",
+        value=set(_mf_saved_persons) == set(_mf_all_persons),
+        key="mf_profile_select_all_cb",
     )
-    selected_profile_data = profiles[selected_profile]
-    if selected_profile_data is None:
-        selected_person_id = None
-        selected_profile_name = "All (Combined)"
-    else:
-        selected_person_id, selected_profile_name = selected_profile_data
-    st.session_state["mf_person_id"] = selected_person_id
+    _mf_selected_persons: list[str] = []
+    for _i, _p in enumerate(_mf_all_persons):
+        _col_idx = (_i + 1) % len(_cb_cols)
+        _default_checked = _p in _mf_saved_persons
+        if _mf_select_all:
+            _default_checked = True
+        if _cb_cols[_col_idx].checkbox(_p, value=_default_checked, key=f"mf_profile_cb_{_p}"):
+            _mf_selected_persons.append(_p)
+
+    if not _mf_selected_persons:
+        st.warning("Select at least one person.")
+        _mf_selected_persons = _mf_saved_persons
+
+    st.session_state["mf_selected_persons"] = _mf_selected_persons
+
+    # Single person → scoped ctx; multiple → "All people" aggregation
+    _mf_selected_person_id = None
+    _mf_selected_person_name = _mf_selected_persons[0] if len(_mf_selected_persons) == 1 else "All (Combined)"
+    if len(_mf_selected_persons) == 1:
+        # Look up person_id from people list
+        for _pid, _pname in people:
+            if _pname == _mf_selected_persons[0]:
+                _mf_selected_person_id = _pid
+                break
+
     st.caption(
-        f"Profile: {selected_profile_name} · MF tables, folios, XIRR and cache keys "
-        "scoped to the selected person (read-only; data/xirr.sqlite3 is not written)."
+        f"Profile: {_mf_selected_person_name} · MF tables, folios, XIRR and cache keys "
+        "scoped to the selected person(s) (read-only; data/xirr.sqlite3 is not written)."
     )
 
     # Person-scoped context: every MF table / folio / XIRR / cache key on this
     # page follows the selected profile immediately.
-    ctx = _mf_profile_context(ctx, selected_person_id, selected_profile_name)
+    ctx = _mf_profile_context(ctx, _mf_selected_person_id, _mf_selected_person_name)
 
     from app.components.mf_advisor import render_mf_advisor
     render_mf_advisor(ctx)

@@ -4895,52 +4895,55 @@ def render(ctx: AppContext) -> None:
     f = ctx.filters
     st.markdown("### Direct Equity")
     people = _load_direct_equity_people(ctx.xirr_db_path)
-    name_counts: dict[str, int] = {}
-    for _person_id, name in people:
-        name_counts[name] = name_counts.get(name, 0) + 1
-    labels_by_id = {
-        person_id: (
-            name
-            if name_counts[name] == 1 and name != "All (Combined)"
-            else f"{name} ({person_id})"
-        )
-        for person_id, name in people
-    }
-    profiles = {"All (Combined)": None}
-    profiles.update({labels_by_id[person_id]: (person_id, name) for person_id, name in people})
-    profile_options = list(profiles)
-    default_profile = "All (Combined)"
-    previous_person_id = st.session_state.get("direct_equity_person_id")
-    if previous_person_id is not None:
-        for option, profile in profiles.items():
-            if isinstance(profile, tuple) and profile[0] == previous_person_id:
-                default_profile = option
-                break
-    if st.session_state.get("direct_equity_profile") not in profile_options:
-        st.session_state["direct_equity_profile"] = default_profile
-    selected_profile = st.radio(
-        "Profile / Person",
-        profile_options,
-        horizontal=True,
-        key="direct_equity_profile",
+    # ---- Person selection: checkboxes for multi-person plan building ----
+    _de_all_persons = sorted({name for _pid, name in people})
+    if not _de_all_persons:
+        _de_all_persons = ["Deepak", "Reema"]
+
+    _de_saved_persons = st.session_state.get("de_selected_persons", _de_all_persons[:1])
+    _de_saved_persons = [p for p in _de_saved_persons if p in _de_all_persons] or _de_all_persons[:1]
+
+    _de_cb_cols = st.columns(min(len(_de_all_persons) + 1, 5))
+    _de_select_all = _de_cb_cols[0].checkbox(
+        "Select All",
+        value=set(_de_saved_persons) == set(_de_all_persons),
+        key="de_profile_select_all_cb",
     )
-    selected_profile_data = profiles[selected_profile]
-    if selected_profile_data is None:
-        selected_person_id = None
-        selected_profile_name = "All (Combined)"
-    else:
-        selected_person_id, selected_profile_name = selected_profile_data
-    st.session_state["direct_equity_person_id"] = selected_person_id
+    _de_selected_persons: list[str] = []
+    for _i, _p in enumerate(_de_all_persons):
+        _col_idx = (_i + 1) % len(_de_cb_cols)
+        _default_checked = _p in _de_saved_persons
+        if _de_select_all:
+            _default_checked = True
+        if _de_cb_cols[_col_idx].checkbox(_p, value=_default_checked, key=f"de_profile_cb_{_p}"):
+            _de_selected_persons.append(_p)
+
+    if not _de_selected_persons:
+        st.warning("Select at least one person.")
+        _de_selected_persons = _de_saved_persons
+
+    st.session_state["de_selected_persons"] = _de_selected_persons
+
+    # Single person → scoped; multiple → "All (Combined)"
+    _de_selected_person_id = None
+    _de_selected_person_name = _de_selected_persons[0] if len(_de_selected_persons) == 1 else "All (Combined)"
+    if len(_de_selected_persons) == 1:
+        for _pid, _pname in people:
+            if _pname == _de_selected_persons[0]:
+                _de_selected_person_id = _pid
+                break
+
+    st.session_state["direct_equity_person_id"] = _de_selected_person_id
     st.caption(
-        "Monthly Direct Equity Decision Engine - action cards, SIP planner, "
-        "sector guardrails and walk-forward backtester."
+        f"Profile: {_de_selected_person_name} · Monthly Direct Equity Decision Engine - "
+        "action cards, SIP planner, sector guardrails and walk-forward backtester."
     )
     if not f.show_equity:
         st.info("Select Direct Equity in the sidebar Asset type filter to view this page.")
         return
 
     direct_equity_ctx = _direct_equity_profile_context(
-        ctx, selected_person_id, selected_profile_name
+        ctx, _de_selected_person_id, _de_selected_person_name
     )
     tab_action, tab_sector, tab_backtest = st.tabs([
         "Monthly Action & SIP Engine",
