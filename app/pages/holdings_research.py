@@ -5090,11 +5090,20 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
 
     # When multiple persons are selected, restrict rows to only those persons so
     # the "All people" aggregation covers exactly the selected set.
+    # Also filter for single person so allocation is person-specific regardless
+    # of _mf_folder name matching.
     if len(_selected_persons) > 1:
         rows = [
             r
             for r in (rows or [])
             if str(r.get("person_name") or "").strip() in _selected_persons
+        ]
+    elif len(_selected_persons) == 1:
+        rows = [
+            r
+            for r in (rows or [])
+            if str(r.get("person_name") or "").strip().lower()
+            == _selected_persons[0].strip().lower()
         ]
 
     lt = _compute_lookthrough(ctx)
@@ -6458,8 +6467,8 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             with _sv_c1:
                 _save_plan_label = st.text_input(
                     "Plan name",
-                    value=st.session_state.get(f"sec2_save_plan_label_{_ls_person}", "Default"),
-                    key=f"sec2_save_plan_label_input_{_ls_person}",
+                    value="Default",
+                    key=f"sec2_save_plan_label_input_{_ls_person or 'all'}",
                     help="Name to identify this saved plan",
                 )
             with _sv_c2:
@@ -6474,13 +6483,13 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 st.markdown("")
                 if st.button(
                     "Save Plan",
-                    key=f"sec2_save_plan_btn_{_ls_person}",
+                    key=f"sec2_save_plan_btn_{_ls_person or 'all'}",
                     use_container_width=True,
                     type="primary",
                 ):
                     _plan_data = {
                         "inputs": {
-                            "person": _ls_person,
+                            "person": _ls_person or "all",
                             "lumpsum_amount": _ls_amt,
                             "stp_duration_months": _ls_dur,
                             "excluded_funds": list(_excluded_stp_set),
@@ -6501,11 +6510,19 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                             "existing_plan_pct": existing_plan_pct,
                         },
                     }
-                    _new_id = save_saved_plan(
-                        _ls_person, _save_plan_label, _save_plan_type, _plan_data
-                    )
-                    if _new_id > 0:
-                        st.success(f"Plan '{_save_plan_label}' saved for {_ls_person}!")
+                    # Determine which persons to save against:
+                    # - If a single person is selected in Step 3, save for that person only
+                    # - If "All people" / no specific person, save for every person in _available_persons
+                    _save_persons = [_ls_person] if _ls_person else list(_available_persons)
+                    _saved_ids = []
+                    for _sp in _save_persons:
+                        _new_id = save_saved_plan(
+                            _sp, _save_plan_label, _save_plan_type, _plan_data
+                        )
+                        _saved_ids.append(_new_id)
+                    if any(_i > 0 for _i in _saved_ids):
+                        _who = _ls_person if _ls_person else "all people"
+                        st.success(f"Plan '{_save_plan_label}' saved for {_who}!")
                     else:
                         st.error("Failed to save plan. Please try again.")
 
