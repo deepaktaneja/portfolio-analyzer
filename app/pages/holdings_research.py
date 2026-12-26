@@ -5132,22 +5132,45 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
 
     _multi_person = len(_selected_persons) > 1 and person_scope != "All people"
     if _multi_person:
-        _actual_mv_by_bucket = {b: 0.0 for b in EXPOSURE_BUCKETS}
-        _total_mv = 0.0
-        for r in rows:
-            b = r.get("bucket")
-            mv = float(r.get("market_value") or 0.0)
-            if b in _actual_mv_by_bucket:
-                _actual_mv_by_bucket[b] += mv
-                _total_mv += mv
-        if _total_mv > 0:
-            actual_exp_pct = {b: round(_actual_mv_by_bucket[b] / _total_mv * 100.0, 2) for b in EXPOSURE_BUCKETS}
-            actual_exp_mv = _actual_mv_by_bucket
+        # For multi-person selection, compute look-through allocation for each
+        # person separately and aggregate weighted by each person's total market
+        # value. This ensures hybrid funds are split into equity/debt based on
+        # look-through, not counted as raw "Hybrid" bucket.
+        _eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
+        _weighted_market_cap = {b: 0.0 for b in _eq_buckets}
+        _weighted_debt_pct = 0.0
+        _total_all_mv = 0.0
+        for _person_name in _selected_persons:
+            _person_id = _person_id_map.get(_person_name)
+            if _person_id is None:
+                continue
+            _person_ctx = _mf_profile_context(ctx, _person_id, _person_name)
+            _person_lt = _compute_lookthrough(_person_ctx)
+            if not _person_lt or not _person_lt.get("total"):
+                continue
+            _person_total = _person_lt["total"]
+            _person_market_cap = _person_total.get("market_cap") or {}
+            _person_debt_pct = float(_person_total.get("debt_pct") or 0.0)
+            # Person's total market value from their rows
+            _person_rows, _, _, _, _person_total_mv, _ = _scheme_rows(_person_ctx)
+            _person_mv = sum(float(r.get("market_value") or 0) for r in _person_rows)
+            if _person_mv <= 0:
+                continue
+            # Weight this person's allocation by their total market value
+            _weight = _person_mv
+            _total_all_mv += _person_mv
+            for _b in _eq_buckets:
+                _weighted_market_cap[_b] += float(_person_market_cap.get(_b, 0.0)) * _weight
+            _weighted_debt_pct += _person_debt_pct * _weight
+        if _total_all_mv > 0:
+            actual_exp_pct = {b: round(_weighted_market_cap[b] / _total_all_mv, 2) for b in _eq_buckets}
+            actual_exp_pct["Debt & Arbitrage"] = round(_weighted_debt_pct / _total_all_mv, 2)
+            actual_exp_mv = {b: round(actual_exp_pct[b] * _total_all_mv / 100.0, 2) for b in EXPOSURE_BUCKETS}
             actual_eq_pct = round(
-                sum(actual_exp_pct.get(b, 0.0) for b in ["Large Cap", "Mid Cap", "Small Cap", "International"]), 1
+                sum(actual_exp_pct.get(b, 0.0) for b in _eq_buckets), 1
             )
             actual_debt_pct = round(100.0 - actual_eq_pct, 1)
-            actual_within_eq = {b: 0.0 for b in ["Large Cap", "Mid Cap", "Small Cap", "International"]}
+            actual_within_eq = {b: round(_weighted_market_cap[b] / _total_all_mv, 2) for b in _eq_buckets}
             lt = None
         else:
             actual_exp_pct = {b: 0.0 for b in EXPOSURE_BUCKETS}
