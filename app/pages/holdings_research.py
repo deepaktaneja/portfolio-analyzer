@@ -4785,41 +4785,12 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         _folder, getattr(ctx, "xirr_db_path", None)
     )
 
-    # --- Person selection: checkboxes for multi-person plan building ---
-    _all_persons = sorted({
-        str(r.get("person_name") or "").strip()
-        for r in (rows or [])
-        if str(r.get("person_name") or "").strip()
-    })
-    if not _all_persons:
-        _all_persons = ["Deepak", "Reema"]
-
-    _saved_persons = st.session_state.get("mf_selected_persons", _all_persons[:1])
-    _saved_persons = [p for p in _saved_persons if p in _all_persons] or _all_persons[:1]
-
-    st.markdown("#### Select Person(s) for Plan")
-    _cb_cols = st.columns(min(len(_all_persons) + 1, 5))
-    _select_all = _cb_cols[0].checkbox(
-        "Select All",
-        value=set(_saved_persons) == set(_all_persons),
-        key="mf_select_all_persons_cb",
-    )
-    _selected_persons: list[str] = []
-    for _i, _p in enumerate(_all_persons):
-        _col_idx = (_i + 1) % len(_cb_cols)
-        _default_checked = _p in _saved_persons
-        if _select_all:
-            _default_checked = True
-        if _cb_cols[_col_idx].checkbox(_p, value=_default_checked, key=f"mf_person_cb_{_p}"):
-            _selected_persons.append(_p)
-
+    # Person selection is handled at page level (see render()).  Use session
+    # state to determine scope: single person → scoped, multiple → All people.
+    _selected_persons = st.session_state.get("mf_selected_persons", [])
     if not _selected_persons:
-        st.warning("Select at least one person to build a plan.")
-        _selected_persons = _saved_persons
+        _selected_persons = ["Deepak", "Reema"]
 
-    st.session_state["mf_selected_persons"] = _selected_persons
-
-    # For single-person selection, keep existing behavior; for multi, loop below
     person_scope = _selected_persons[0] if len(_selected_persons) == 1 else "All people"
 
     # When multiple persons are selected, restrict rows to only those persons so
