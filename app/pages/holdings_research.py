@@ -5701,6 +5701,10 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 tok = _re.split(r"[-–—|]", s)[0].strip()
                 return " ".join(tok.split()[:2])
 
+            def _k(x: float) -> float:
+                """Round to nearest ₹1,000."""
+                return round(float(x or 0.0) / 1000.0) * 1000.0
+
             def _is_debt_arb(row: dict) -> bool:
                 exp_b = str(_bucket_to_exposure(str(row.get("bucket") or "")) or "").lower()
                 raw_b = str(row.get("bucket") or "").lower()
@@ -5760,6 +5764,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
 
             _adj_src_delta_mo: dict[str, float] = {}
             _adj_dest_rec_mo: dict[str, float] = {}
+            _excluded_stp_set: set[str] = set()
             for _ar in (locals().get('stp_adj') or []):
                 _ap = str(_ar.get("Person") or "").strip().lower()
                 if _ls_person and _ap != _ls_person:
@@ -5846,10 +5851,56 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             _excess_stp_pool_dur = max(0.0, _ls_amt - _retained_debt_lumpsum)
             _stp_pool_mo = _excess_stp_pool_dur / float(_ls_dur)
 
+            # --- Phase 2: Route excess STP pool to Equity/Hybrid buckets within planned headroom ---
+            _excess_pool = _excess_stp_pool_dur
+            _new_flow_by_bucket: dict[str, float] = {b: 0.0 for b in EXPOSURE_BUCKETS}
+
+            # Debt bucket receives the retained (debt-max-capped) lumpsum amount
+            for _b in _debt_buckets:
+                _new_flow_by_bucket[_b] = _retained_debt_lumpsum
+
+            # Projected position before new STP deployment (current + existing flows over duration)
+            _proj_before: dict[str, float] = {}
+            for _b in EXPOSURE_BUCKETS:
+                _cur_b = float(actual_exp_mv.get(_b, 0.0))
+                _ex_flow_b = (
+                    _adj_flow_by_bucket.get(
+                        _b,
+                        float(_db_bucket_mo.get(_b, 0.0) if "_db_bucket_mo" in locals() else 0.0) * _ls_dur,
+                    )
+                )
+                _proj_before[_b] = _cur_b + _ex_flow_b
+
+            # Allocate excess pool to non-debt buckets, capped at each bucket's planned max headroom
+            _non_debt_buckets = [b for b in EXPOSURE_BUCKETS if b not in _debt_buckets]
+            _unallocated_excess = 0.0
+            if _excess_pool > 0 and _non_debt_buckets:
+                _total_after = max(1.0, sum(_proj_before.values()) + _excess_pool)
+                _max_additional: dict[str, float] = {}
+                for _b in _non_debt_buckets:
+                    _rng = _as_range(existing_plan_pct.get(_b, 0.0))
+                    _max_pct = float(_rng.get("max", _rng["min"]))
+                    _max_mv = (_max_pct / 100.0) * _total_after
+                    _max_additional[_b] = max(0.0, _max_mv - _proj_before[_b])
+                _total_max_additional = sum(_max_additional.values())
+                if _total_max_additional > 0:
+                    for _b in _non_debt_buckets:
+                        if _max_additional[_b] <= 0:
+                            continue
+                        _share = _max_additional[_b] / _total_max_additional
+                        _alloc = min(_excess_pool * _share, _max_additional[_b])
+                        _new_flow_by_bucket[_b] = _alloc
+                    _unallocated_excess = max(0.0, _excess_pool - sum(_new_flow_by_bucket[b] for b in _non_debt_buckets))
+                else:
+                    _unallocated_excess = _excess_pool
+
             # --- 3A: Debt / Arbitrage parking & remaining balance ---
             _park_rows = []
             _total_eff_out = sum(x[3] for x in _debt_candidates) or 1.0
             for _df, _sc, _cur_mv, _eff_out in _debt_candidates:
+                _df_nm = str(_df.get("scheme_name") or "").strip().lower()
+                if _df_nm in _excluded_stp_set:
+                    continue
                 _share = _eff_out / _total_eff_out
                 _alloc = _ls_amt * _share
                 _stp_from_park = min(_alloc, _alloc * (_excess_stp_pool_dur / _ls_amt)) if _ls_amt > 0 else 0.0
@@ -5857,13 +5908,13 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 _park_rows.append({
                     "Person": _row_person(_df) or (_ls_person or person_scope),
                     "Debt / Arbitrage Fund": str(_df.get("scheme_name") or _sc),
-                    "Current ₹": round(_cur_mv, 0),
-                    "Continuing STP Outgo ₹/mo": round(_eff_out, 0),
-                    f"Planned Outgo ({_ls_dur}m) ₹": round(_eff_out * _ls_dur, 0),
-                    "Park Lumpsum ₹": round(_alloc, 0),
-                    f"Remaining Parked ({_ls_dur}m) ₹": round(_rem_parked, 0),
+                    "Current ₹": _k(_cur_mv),
+                    "Continuing STP Outgo ₹/mo": _k(_eff_out),
+                    f"Planned Outgo ({_ls_dur}m) ₹": _k(_eff_out * _ls_dur),
+                    "Park Lumpsum ₹": _k(_alloc),
+                    f"Remaining Parked ({_ls_dur}m) ₹": _k(_rem_parked),
                     "Share %": round(_share * 100.0, 1),
-                    "Post-Parking ₹": round(_cur_mv + _alloc, 0),
+                    "Post-Parking ₹": _k(_cur_mv + _alloc),
                 })
             st.markdown("###### Step 3A · Debt / Arbitrage Parking & Remaining Balance")
             if _park_rows:
@@ -5873,16 +5924,16 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
 
             # --- 3B: Excess-only STP pool summary ---
             st.caption(
-                f"Step 3B · Excess STP pool: ₹{_excess_stp_pool_dur:,.0f} over {_ls_dur}m "
-                f"(₹{_stp_pool_mo:,.0f}/mo; Debt cap retained: ₹{_retained_debt_lumpsum:,.0f} "
-                f"incl. prior deficit ₹{_prior_min_deficit:,.0f})."
+                f"Step 3B · Excess STP pool: ₹{_k(_excess_stp_pool_dur):,.0f} over {_ls_dur}m "
+                f"(₹{_k(_stp_pool_mo):,.0f}/mo; Debt cap retained: ₹{_k(_retained_debt_lumpsum):,.0f} "
+                f"incl. prior deficit ₹{_k(_prior_min_deficit):,.0f})."
             )
             _eq_targets = [
                 {
                     "Person": _ls_person or person_scope,
                     "Source Bucket": "Debt & Arbitrage (Excess Only)",
-                    f"Excess Pool ({_ls_dur}m) ₹": round(_excess_stp_pool_dur, 0),
-                    "Suggested New STP ₹/mo": round(_stp_pool_mo, 0),
+                    f"Excess Pool ({_ls_dur}m) ₹": _k(_excess_stp_pool_dur),
+                    "Suggested New STP ₹/mo": _k(_stp_pool_mo),
                     "Rule": f"Same-person, same-AMC, continuing STP only ({len(_excluded_stp_set)} excluded)" if _excluded_stp_set else "Same-person, same-AMC, continuing STP only",
                 }
             ]
@@ -5890,6 +5941,21 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
 
             # --- 3C: Suggested bucket allocation after existing + excess STP ---
             st.markdown(f"###### Step 3C · Suggested Bucket Allocation After {_ls_dur}m STP")
+
+            # Determine which buckets are fully excluded (all funds in bucket excluded from STP)
+            _excluded_bucket_set: set[str] = set()
+            for _b in EXPOSURE_BUCKETS:
+                _bucket_funds = [
+                    r for r in _person_rows
+                    if str(r.get("bucket") or "") == _b
+                    and float(r.get("market_value") or 0.0) > 0
+                ]
+                if _bucket_funds and all(
+                    str(r.get("scheme_name") or "").strip().lower() in _excluded_stp_set
+                    for r in _bucket_funds
+                ):
+                    _excluded_bucket_set.add(_b)
+
             _c3_rows = []
             _proj_totals = {}
             for _b in EXPOSURE_BUCKETS:
@@ -5897,33 +5963,96 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 _ex_flow = (
                     _adj_flow_by_bucket.get(_b, float(_db_bucket_mo.get(_b, 0.0) if "_db_bucket_mo" in locals() else 0.0) * _ls_dur)
                 )
-                if _b in _debt_buckets:
-                    _new_flow = _retained_debt_lumpsum - _excess_stp_pool_dur
-                else:
+                _new_flow = _new_flow_by_bucket.get(_b, 0.0)
+                # If every fund in this bucket is excluded, do not suggest new STP into it
+                if _b in _excluded_bucket_set:
                     _new_flow = 0.0
                 _proj_b = max(0.0, _cur_b + _ex_flow + _new_flow)
                 _proj_totals[_b] = _proj_b
                 _rng = _as_range(existing_plan_pct.get(_b, 0.0))
                 _c3_rows.append({
                     "Bucket": _b,
-                    "Current ₹": round(_cur_b, 0),
-                    f"Existing STP ({_ls_dur}m) ₹": round(_ex_flow, 0),
-                    f"New / Net Lumpsum ({_ls_dur}m) ₹": round(_new_flow, 0),
-                    f"Projected ({_ls_dur}m) ₹": round(_proj_b, 0),
+                    "Current ₹": _k(_cur_b),
+                    f"Existing STP ({_ls_dur}m) ₹": _k(_ex_flow),
+                    f"New / Net Lumpsum ({_ls_dur}m) ₹": _k(_new_flow),
+                    f"Projected ({_ls_dur}m) ₹": _k(_proj_b),
                     "Target Min %": round(float(_rng.get("min", 0.0)), 1),
                     "Target Max %": round(float(_rng.get("max", 0.0)), 1),
                 })
             _tot_proj = sum(_proj_totals.values()) or 1.0
+
+            # --- Phase 3: Enforce planned min-max per bucket (clamp New flow if projected breaches max) ---
+            for _r in _c3_rows:
+                _pct = (_r[f"Projected ({_ls_dur}m) ₹"] / _tot_proj) * 100.0
+                _rng = _as_range(existing_plan_pct.get(_r["Bucket"], 0.0))
+                _min_pct = float(_rng.get("min", 0.0))
+                _max_pct = float(_rng.get("max", _rng["min"]))
+                if _max_pct > 0 and _pct > _max_pct + 0.5:
+                    # Clamp New flow so projected % equals plan max
+                    _target_mv = (_max_pct / 100.0) * _tot_proj
+                    _allowed_new = max(0.0, _target_mv - (_r["Current ₹"] + _r[f"Existing STP ({_ls_dur}m) ₹"]))
+                    _r[f"New / Net Lumpsum ({_ls_dur}m) ₹"] = _k(_allowed_new)
+                    _r[f"Projected ({_ls_dur}m) ₹"] = _k(_r["Current ₹"] + _r[f"Existing STP ({_ls_dur}m) ₹"] + _allowed_new)
+                _pct = (_r[f"Projected ({_ls_dur}m) ₹"] / _tot_proj) * 100.0
+                _r[f"Projected ({_ls_dur}m) %"] = round(_pct, 1)
+                if _pct < _min_pct - 0.5:
+                    _r["Status"] = f"Below min ({_pct - _min_pct:+.1f}%)"
+                elif _max_pct > 0 and _pct > _max_pct + 0.5:
+                    _r["Status"] = f"Above max ({_pct - _max_pct:+.1f}%)"
+                else:
+                    _r["Status"] = "Within range"
+
+            # Recompute totals after clamping
+            _tot_proj = sum(_r[f"Projected ({_ls_dur}m) ₹"] for _r in _c3_rows) or 1.0
             for _r in _c3_rows:
                 _pct = (_r[f"Projected ({_ls_dur}m) ₹"] / _tot_proj) * 100.0
                 _r[f"Projected ({_ls_dur}m) %"] = round(_pct, 1)
-                if _pct < _r["Target Min %"]:
-                    _r["Status"] = f"Below min ({_pct - _r['Target Min %']:+.1f}%)"
-                elif _r["Target Max %"] > 0 and _pct > _r["Target Max %"]:
-                    _r["Status"] = f"Above max ({_pct - _r['Target Max %']:+.1f}%)"
-                else:
-                    _r["Status"] = "Within range"
+
+            if _unallocated_excess > 0:
+                st.info(
+                    f"₹{_k(_unallocated_excess):,.0f} of the excess STP pool could not be deployed — "
+                    "all Equity/Hybrid buckets are already at their planned maximum allocation."
+                )
             ui.safe_dataframe(pd.DataFrame(_c3_rows), empty_message="No bucket projection available.")
+
+            # --- 3D: Fund-level STP deployment suggestions ---
+            st.markdown(f"###### Step 3D · Suggested Fund-Level STP Deployment ({_ls_dur}m)")
+            _stp_fund_rows = []
+            for _b in _non_debt_buckets:
+                _bucket_new_flow = _new_flow_by_bucket.get(_b, 0.0)
+                if _bucket_new_flow <= 0:
+                    continue
+                _bucket_funds = [
+                    r for r in _person_rows
+                    if str(r.get("bucket") or "") == _b
+                    and float(r.get("market_value") or 0.0) > 0
+                ]
+                if not _bucket_funds:
+                    continue
+                _total_mv = sum(float(r.get("market_value") or 0.0) for r in _bucket_funds)
+                for _rf in _bucket_funds:
+                    _nm = str(_rf.get("scheme_name") or "").strip()
+                    _is_excluded = _nm.lower() in _excluded_stp_set
+                    _fmv = float(_rf.get("market_value") or 0.0)
+                    if _is_excluded:
+                        _fund_stp = 0.0
+                    elif _total_mv > 0:
+                        _fund_stp = _bucket_new_flow * (_fmv / _total_mv)
+                    else:
+                        _fund_stp = _bucket_new_flow / len(_bucket_funds)
+                    _stp_fund_rows.append({
+                        "Person": _row_person(_rf) or (_ls_person or person_scope),
+                        "Bucket": _b,
+                        "Scheme": _nm,
+                        "Current ₹": _k(_fmv),
+                        "Excluded": "Yes" if _is_excluded else "No",
+                        f"Suggested STP ({_ls_dur}m) ₹": _k(_fund_stp),
+                        f"Monthly STP ₹/mo": _k(_fund_stp / _ls_dur),
+                    })
+            if _stp_fund_rows:
+                ui.safe_dataframe(pd.DataFrame(_stp_fund_rows), empty_message="No fund-level STP suggestions.")
+            else:
+                st.info("No fund-level STP suggestions available (no excess STP pool or all eligible funds excluded).")
 
     # ===================================================================
     # STAGE 2: Investor Profile & Context Inputs (MF-Only)
