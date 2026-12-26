@@ -7519,46 +7519,73 @@ def render(ctx: AppContext) -> None:
     )
 
     st.markdown("### Mutual Funds")
-    # ---- Person selection: checkboxes for multi-person plan building ----
+    # ---- Person selection: checkboxes for multi-person plan building ---
+    # Selection is managed entirely via st.session_state["mf_selected_persons"]
+    # to avoid Streamlit's key+value checkbox persistence quirks (value is
+    # ignored once a key exists in session state).
+    from app.mf_ui import _mf_cache_inputs
+
+    db_mtime, nav_cache_mtime, _source_stamp = _mf_cache_inputs(
+        "data/mf", ctx.xirr_db_path
+    )
+    people = _load_mf_people(
+        ctx.xirr_db_path,
+        getattr(ctx.filters, "person_id", None),
+        True,
+        True,
+        ctx.filters.end_date,
+        db_mtime,
+        nav_cache_mtime,
+        recalc_version=recalc_version,
+    )
+
     _mf_all_persons = sorted({name for _pid, name in people})
     if not _mf_all_persons:
         _mf_all_persons = ["Deepak", "Reema"]
 
-    _mf_saved_persons = st.session_state.get("mf_selected_persons", _mf_all_persons[:1])
-    _mf_saved_persons = [p for p in _mf_saved_persons if p in _mf_all_persons] or _mf_all_persons[:1]
+    # Initialize session state on first load
+    if "mf_selected_persons" not in st.session_state:
+        st.session_state["mf_selected_persons"] = _mf_all_persons[:1]
+
+    _mf_selected_persons = list(st.session_state["mf_selected_persons"])
+    # Sanity: drop persons no longer in data
+    _mf_selected_persons = [p for p in _mf_selected_persons if p in _mf_all_persons]
+    if not _mf_selected_persons:
+        _mf_selected_persons = [_mf_all_persons[0]]
+        st.session_state["mf_selected_persons"] = _mf_selected_persons
 
     _cb_cols = st.columns(min(len(_mf_all_persons) + 1, 5))
-    _mf_select_all = _cb_cols[0].checkbox(
-        "Select All",
-        value=set(_mf_saved_persons) == set(_mf_all_persons),
-        key="mf_profile_select_all_cb",
-    )
 
-    # --- Select All / Deselect All: manage session state for each person ---
-    # Streamlit honors `value` only on first render; after that, widget state
-    # lives in st.session_state keyed by the widget key. To make Select All
-    # actually check/uncheck every person, we write each person's key directly.
-    if _mf_select_all:
-        for _p in _mf_all_persons:
-            st.session_state[f"mf_profile_cb_{_p}"] = True
-    elif not _mf_select_all and set(_mf_saved_persons) == set(_mf_all_persons):
-        # Select All was just unchecked while everything was selected
-        for _p in _mf_all_persons:
-            st.session_state[f"mf_profile_cb_{_p}"] = False
+    # Select All checkbox (no key — value always derived from session state)
+    _all_selected = set(_mf_selected_persons) == set(_mf_all_persons)
+    with _cb_cols[0]:
+        if st.checkbox("Select All", value=_all_selected):
+            if not _all_selected:
+                st.session_state["mf_selected_persons"] = list(_mf_all_persons)
+                _mf_selected_persons = list(_mf_all_persons)
+        else:
+            if _all_selected:
+                st.session_state["mf_selected_persons"] = []
+                _mf_selected_persons = []
 
-    _mf_selected_persons: list[str] = []
+    # Individual person checkboxes (no key — value derived from session state)
     for _i, _p in enumerate(_mf_all_persons):
         _col_idx = (_i + 1) % len(_cb_cols)
-        # Read from session state (source of truth after first render)
-        _default_checked = bool(st.session_state.get(f"mf_profile_cb_{_p}", _p in _mf_saved_persons))
-        if _mf_select_all:
-            _default_checked = True
-        if _cb_cols[_col_idx].checkbox(_p, value=_default_checked, key=f"mf_profile_cb_{_p}"):
-            _mf_selected_persons.append(_p)
+        with _cb_cols[_col_idx]:
+            _is_checked = _p in _mf_selected_persons
+            if st.checkbox(_p, value=_is_checked):
+                if _p not in _mf_selected_persons:
+                    st.session_state["mf_selected_persons"].append(_p)
+                    _mf_selected_persons.append(_p)
+            else:
+                if _p in _mf_selected_persons:
+                    st.session_state["mf_selected_persons"].remove(_p)
+                    _mf_selected_persons.remove(_p)
 
     if not _mf_selected_persons:
         st.warning("Select at least one person.")
-        _mf_selected_persons = _mf_saved_persons
+        _mf_selected_persons = [_mf_all_persons[0]]
+        st.session_state["mf_selected_persons"] = _mf_selected_persons
 
     st.session_state["mf_selected_persons"] = _mf_selected_persons
 
