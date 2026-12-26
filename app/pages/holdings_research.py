@@ -5092,28 +5092,13 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     if not person_scope:
         person_scope = _selected_persons[0] if len(_selected_persons) == 1 else "All people"
 
-    # When multiple persons are selected, restrict rows to only those persons so
-    # the "All people" aggregation covers exactly the selected set.
-    # Also filter for single person so allocation is person-specific regardless
-    # of _mf_folder name matching.
-    if len(_selected_persons) > 1:
-        rows = [
-            r
-            for r in (rows or [])
-            if str(r.get("person_name") or "").strip() in _selected_persons
-        ]
-    elif len(_selected_persons) == 1:
-        rows = [
-            r
-            for r in (rows or [])
-            if str(r.get("person_name") or "").strip().lower()
-            == _selected_persons[0].strip().lower()
-        ]
-
-    # When multiple persons selected (but not "All people"), compute actual
-    # exposure directly from the filtered rows instead of _compute_lookthrough(ctx)
-    # which would reload ALL people's data because ctx.person_name is a joined
-    # name like "Deepak + Reema" that matches no single person.
+    # _scheme_rows(ctx) already returns person-scoped data because
+    # ctx.filters.person_name is set. No additional filtering needed.
+    # When multiple persons are selected (but not "All people"),
+    # compute actual exposure directly from the filtered rows instead of
+    # _compute_lookthrough(ctx) which would reload ALL people's data because
+    # ctx.person_name is a joined name like "Deepak + Reema" that matches
+    # no single person.
     _multi_person = len(_selected_persons) > 1 and person_scope != "All people"
     if _multi_person:
         _actual_mv_by_bucket = {b: 0.0 for b in EXPOSURE_BUCKETS}
