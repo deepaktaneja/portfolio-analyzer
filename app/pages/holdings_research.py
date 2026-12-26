@@ -5081,12 +5081,16 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     )
 
     # Person selection is handled at page level (see render()).  Use session
-    # state to determine scope: single person → scoped, multiple → All people.
+    # state to determine scope: single person → scoped, multiple → aggregation
+    # of selected persons.  "All people" is used only when every person is
+    # selected; otherwise the scope name is the joined person names.
     _selected_persons = st.session_state.get("mf_selected_persons", [])
     if not _selected_persons:
         _selected_persons = ["Deepak", "Reema"]
 
-    person_scope = _selected_persons[0] if len(_selected_persons) == 1 else "All people"
+    person_scope = st.session_state.get("mf_person_scope_name")
+    if not person_scope:
+        person_scope = _selected_persons[0] if len(_selected_persons) == 1 else "All people"
 
     # When multiple persons are selected, restrict rows to only those persons so
     # the "All people" aggregation covers exactly the selected set.
@@ -7544,9 +7548,21 @@ def render(ctx: AppContext) -> None:
 
     st.session_state["mf_selected_persons"] = _mf_selected_persons
 
-    # Single person → scoped ctx; multiple → "All people" aggregation
+    # Determine the scope name for save/load/display purposes:
+    # - Single person → that person's name
+    # - All persons selected → "All people"
+    # - Multiple but not all → joined names like "Deepak + Reema"
+    _all_selected = set(_mf_selected_persons) == set(_mf_all_persons)
+    if len(_mf_selected_persons) == 1:
+        _mf_selected_person_name = _mf_selected_persons[0]
+    elif _all_selected:
+        _mf_selected_person_name = "All people"
+    else:
+        _mf_selected_person_name = " + ".join(_mf_selected_persons)
+    st.session_state["mf_person_scope_name"] = _mf_selected_person_name
+
+    # Single person → scoped ctx; multiple → aggregation of selected persons
     _mf_selected_person_id = None
-    _mf_selected_person_name = _mf_selected_persons[0] if len(_mf_selected_persons) == 1 else "All (Combined)"
     if len(_mf_selected_persons) == 1:
         # Look up person_id from people list
         for _pid, _pname in people:
