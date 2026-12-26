@@ -274,17 +274,19 @@ def _allocation_plan_table(conn) -> None:
         sql_text(
             """
             CREATE TABLE IF NOT EXISTS mf_allocation_plan (
-                person_scope TEXT PRIMARY KEY,
+                person_scope TEXT NOT NULL,
+                plan_label TEXT NOT NULL DEFAULT 'Default',
                 weights_json TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (person_scope, plan_label)
             )
             """
         )
     )
 
 
-def _load_allocation_plan_uncached(person_scope: str) -> dict | None:
-    """Return saved allocation plan metadata/weights for ``person_scope``, or None."""
+def _load_allocation_plan_uncached(person_scope: str, plan_label: str = "Default") -> dict | None:
+    """Return saved allocation plan metadata/weights for ``person_scope``/``plan_label``, or None."""
     try:
         engine = get_mf_analytics_engine()
         with engine.begin() as conn:
@@ -292,9 +294,12 @@ def _load_allocation_plan_uncached(person_scope: str) -> dict | None:
             row = conn.execute(
                 sql_text(
                     "SELECT weights_json, updated_at FROM mf_allocation_plan "
-                    "WHERE person_scope = :scope"
+                    "WHERE person_scope = :scope AND plan_label = :label"
                 ),
-                {"scope": str(person_scope or "All people")},
+                {
+                    "scope": str(person_scope or "All people"),
+                    "label": plan_label,
+                },
             ).fetchone()
         if not row:
             return None
@@ -306,21 +311,43 @@ def _load_allocation_plan_uncached(person_scope: str) -> dict | None:
 @st.cache_data(max_entries=8)
 def load_allocation_plan(
     person_scope: str,
+    plan_label: str = "Default",
     nav_cache_mtime: int | None = None,
 ) -> dict | None:
-    """Return saved allocation plan metadata/weights for ``person_scope``, or None.
+    """Return saved allocation plan metadata/weights for ``person_scope``/``plan_label``, or None.
 
     Cached persistently — invalidated when the MF analytics DB mtime changes.
     ``nav_cache_mtime`` is passed as a cache-input key so any DB/table change
     forces a refresh.
     """
-    return _load_allocation_plan_uncached(person_scope)
+    return _load_allocation_plan_uncached(person_scope, plan_label)
+
+
+def list_allocation_plans(person_scope: str) -> list[dict]:
+    """Return list of {plan_label, updated_at} for all saved plans of ``person_scope``."""
+    try:
+        engine = get_mf_analytics_engine()
+        with engine.begin() as conn:
+            _allocation_plan_table(conn)
+            rows = conn.execute(
+                sql_text(
+                    "SELECT plan_label, updated_at FROM mf_allocation_plan "
+                    "WHERE person_scope = :scope ORDER BY updated_at DESC"
+                ),
+                {"scope": str(person_scope or "All people")},
+            ).fetchall()
+        return [{"plan_label": r[0], "updated_at": r[1]} for r in rows]
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def save_allocation_plan(
-    person_scope: str, weights: dict[str, float | RangeDict], updated_at: str | None = None
+    person_scope: str,
+    plan_label: str,
+    weights: dict[str, float | RangeDict],
+    updated_at: str | None = None,
 ) -> None:
-    """Persist (upsert) target allocation plan weights for ``person_scope``.
+    """Persist (upsert) target allocation plan weights for ``person_scope``/``plan_label``.
 
     Accepts both flat floats and {min, max} range dicts — ranges are serialized
     as-is (they are already JSON-serialisable dicts).
@@ -338,13 +365,14 @@ def save_allocation_plan(
             _allocation_plan_table(conn)
             conn.execute(
                 sql_text(
-                    "INSERT INTO mf_allocation_plan (person_scope, weights_json, updated_at) "
-                    "VALUES (:scope, :weights, :updated_at) "
-                    "ON CONFLICT(person_scope) DO UPDATE SET "
+                    "INSERT INTO mf_allocation_plan (person_scope, plan_label, weights_json, updated_at) "
+                    "VALUES (:scope, :label, :weights, :updated_at) "
+                    "ON CONFLICT(person_scope, plan_label) DO UPDATE SET "
                     "weights_json=excluded.weights_json, updated_at=excluded.updated_at"
                 ),
                 {
                     "scope": str(person_scope or "All people"),
+                    "label": plan_label,
                     "weights": json.dumps(serialisable),
                     "updated_at": ts,
                 },
@@ -353,15 +381,20 @@ def save_allocation_plan(
         pass
 
 
-def delete_allocation_plan(person_scope: str) -> None:
-    """Remove saved allocation plan for ``person_scope``."""
+def delete_allocation_plan(person_scope: str, plan_label: str = "Default") -> None:
+    """Remove saved allocation plan for ``person_scope``/``plan_label``."""
     try:
         engine = get_mf_analytics_engine()
         with engine.begin() as conn:
             _allocation_plan_table(conn)
             conn.execute(
-                sql_text("DELETE FROM mf_allocation_plan WHERE person_scope = :scope"),
-                {"scope": str(person_scope or "All people")},
+                sql_text(
+                    "DELETE FROM mf_allocation_plan WHERE person_scope = :scope AND plan_label = :label"
+                ),
+                {
+                    "scope": str(person_scope or "All people"),
+                    "label": plan_label,
+                },
             )
     except Exception:  # noqa: BLE001
         pass
@@ -4752,7 +4785,52 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         _folder, getattr(ctx, "xirr_db_path", None)
     )
 
-    person_scope = getattr(ctx.filters, "person_name", None) or "All people"
+    # --- Person selection: checkboxes for multi-person plan building ---
+    _all_persons = sorted({
+        str(r.get("person_name") or "").strip()
+        for r in (rows or [])
+        if str(r.get("person_name") or "").strip()
+    })
+    if not _all_persons:
+        _all_persons = ["Deepak", "Reema"]
+
+    _saved_persons = st.session_state.get("mf_selected_persons", _all_persons[:1])
+    _saved_persons = [p for p in _saved_persons if p in _all_persons] or _all_persons[:1]
+
+    st.markdown("#### Select Person(s) for Plan")
+    _cb_cols = st.columns(min(len(_all_persons) + 1, 5))
+    _select_all = _cb_cols[0].checkbox(
+        "Select All",
+        value=set(_saved_persons) == set(_all_persons),
+        key="mf_select_all_persons_cb",
+    )
+    _selected_persons: list[str] = []
+    for _i, _p in enumerate(_all_persons):
+        _col_idx = (_i + 1) % len(_cb_cols)
+        _default_checked = _p in _saved_persons
+        if _select_all:
+            _default_checked = True
+        if _cb_cols[_col_idx].checkbox(_p, value=_default_checked, key=f"mf_person_cb_{_p}"):
+            _selected_persons.append(_p)
+
+    if not _selected_persons:
+        st.warning("Select at least one person to build a plan.")
+        _selected_persons = _saved_persons
+
+    st.session_state["mf_selected_persons"] = _selected_persons
+
+    # For single-person selection, keep existing behavior; for multi, loop below
+    person_scope = _selected_persons[0] if len(_selected_persons) == 1 else "All people"
+
+    # When multiple persons are selected, restrict rows to only those persons so
+    # the "All people" aggregation covers exactly the selected set.
+    if len(_selected_persons) > 1:
+        rows = [
+            r
+            for r in (rows or [])
+            if str(r.get("person_name") or "").strip() in _selected_persons
+        ]
+
     lt = _compute_lookthrough(ctx)
     # --- Compute actual exposure using the SAME pipeline as Section 1's
     # donut charts (_donut_fund_allocations → _weighted_bucket_allocations
@@ -4852,12 +4930,12 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         return None, ts
 
     saved_weights, saved_updated_at = _parse_saved(
-        load_allocation_plan(person_scope, nav_cache_mtime=_nav_cache_mtime)
+        load_allocation_plan(person_scope, plan_label="Default", nav_cache_mtime=_nav_cache_mtime)
     )
     family_weights: dict[str, float] | None = None
     if person_scope != "All people":
         family_weights, _ = _parse_saved(
-            load_allocation_plan("All people", nav_cache_mtime=_nav_cache_mtime)
+            load_allocation_plan("All people", plan_label="Default", nav_cache_mtime=_nav_cache_mtime)
         )
 
     # ===================================================================
@@ -4992,6 +5070,13 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         )
     with c_save:
         st.markdown("")
+        plan_label = st.text_input(
+            "Plan name",
+            value=st.session_state.get(f"mf_plan_label_{person_scope}", "Default"),
+            key=f"mf_plan_label_input_{person_scope}",
+            help="Name for this saved allocation plan",
+        )
+        st.session_state[f"mf_plan_label_{person_scope}"] = plan_label
         if st.button("Save Existing Plan", key="save_existing_plan_btn", use_container_width=True):
             if not is_valid_plan:
                 st.warning(
@@ -4999,9 +5084,9 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 )
             else:
                 try:
-                    save_allocation_plan(person_scope, existing_plan_pct, datetime.now(UTC).isoformat())
+                    save_allocation_plan(person_scope, plan_label, existing_plan_pct, datetime.now(UTC).isoformat())
                 except TypeError:
-                    save_allocation_plan(person_scope, existing_plan_pct)
+                    save_allocation_plan(person_scope, plan_label, existing_plan_pct)
                 st.success(f"Saved MF two-tier exposure plan (ranges) for {person_scope}!")
                 st.rerun()
     with c_use:
@@ -6047,7 +6132,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                         "Current ₹": _k(_fmv),
                         "Excluded": "Yes" if _is_excluded else "No",
                         f"Suggested STP ({_ls_dur}m) ₹": _k(_fund_stp),
-                        f"Monthly STP ₹/mo": _k(_fund_stp / _ls_dur),
+                        "Monthly STP ₹/mo": _k(_fund_stp / _ls_dur),
                     })
             if _stp_fund_rows:
                 ui.safe_dataframe(pd.DataFrame(_stp_fund_rows), empty_message="No fund-level STP suggestions.")
@@ -6202,11 +6287,18 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             )
             st.success("AI suggested exposure plan mapped and adopted for Tab 4 Rebalancing!")
     with b2:
+        ai_plan_label = st.text_input(
+            "Plan name",
+            value=st.session_state.get(f"mf_ai_plan_label_{person_scope}", "Default"),
+            key=f"mf_ai_plan_label_input_{person_scope}",
+            help="Name for this saved AI plan",
+        )
+        st.session_state[f"mf_ai_plan_label_{person_scope}"] = ai_plan_label
         if st.button("Overwrite Saved Existing Plan with AI Suggestion", key="overwrite_plan_btn", use_container_width=True):
             try:
-                save_allocation_plan(person_scope, suggested_exp, datetime.now(UTC).isoformat())
+                save_allocation_plan(person_scope, ai_plan_label, suggested_exp, datetime.now(UTC).isoformat())
             except TypeError:
-                save_allocation_plan(person_scope, suggested_exp)
+                save_allocation_plan(person_scope, ai_plan_label, suggested_exp)
             st.session_state["mf_target_allocation"] = _exposure_to_fund_buckets(
                 suggested_exp, cur_fund_bucket_mv
             )
