@@ -5110,34 +5110,65 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             == _selected_persons[0].strip().lower()
         ]
 
-    lt = _compute_lookthrough(ctx)
-    # --- Compute actual exposure using the SAME pipeline as Section 1's
-    # donut charts (_donut_fund_allocations → _weighted_bucket_allocations
-    # → _set2_pie_series) so "Actual Within-Eq %" in the drift table matches
-    # the donut Set 2 exactly.  The previous path (_actual_lookthrough_exposure
-    # → _overall_to_two_tier) used a different per-fund debt/cap computation
-    # and could diverge from the donut. ---
-    _eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
-    _fund_recs = (lt or {}).get("funds") or []
-    if _fund_recs:
-        _donut_constituents = _load_donut_constituents(_fund_recs, rows)
-        _donut_funds = _donut_fund_allocations(_fund_recs, rows, _donut_constituents)
-        _weighted_mv = _weighted_bucket_allocations(_donut_funds, rows, "market_value")
-        _set2 = _set2_pie_series(_weighted_mv)
-        actual_eq_pct = float(_weighted_mv.get("Equity", 0.0))
-        actual_debt_pct = round(100.0 - actual_eq_pct, 1)
-        actual_within_eq = {b: float(_set2.get(b, 0.0)) for b in _eq_buckets}
-        actual_exp_pct = {}
-        for b in EXPOSURE_BUCKETS:
-            if b in _eq_buckets:
-                actual_exp_pct[b] = round(actual_eq_pct * actual_within_eq[b] / 100.0, 2)
-            else:
-                actual_exp_pct[b] = actual_debt_pct
-        actual_exp_mv = {b: round(total_mf * actual_exp_pct[b] / 100.0, 2) for b in EXPOSURE_BUCKETS}
+    # When multiple persons selected (but not "All people"), compute actual
+    # exposure directly from the filtered rows instead of _compute_lookthrough(ctx)
+    # which would reload ALL people's data because ctx.person_name is a joined
+    # name like "Deepak + Reema" that matches no single person.
+    _multi_person = len(_selected_persons) > 1 and person_scope != "All people"
+    if _multi_person:
+        _actual_mv_by_bucket = {b: 0.0 for b in EXPOSURE_BUCKETS}
+        _total_mv = 0.0
+        for r in rows:
+            b = r.get("bucket")
+            mv = float(r.get("market_value") or 0.0)
+            if b in _actual_mv_by_bucket:
+                _actual_mv_by_bucket[b] += mv
+                _total_mv += mv
+        if _total_mv > 0:
+            actual_exp_pct = {b: round(_actual_mv_by_bucket[b] / _total_mv * 100.0, 2) for b in EXPOSURE_BUCKETS}
+            actual_exp_mv = _actual_mv_by_bucket
+            actual_eq_pct = round(
+                sum(actual_exp_pct.get(b, 0.0) for b in ["Large Cap", "Mid Cap", "Small Cap", "International"]), 1
+            )
+            actual_debt_pct = round(100.0 - actual_eq_pct, 1)
+            actual_within_eq = {b: 0.0 for b in ["Large Cap", "Mid Cap", "Small Cap", "International"]}
+            lt = None
+        else:
+            actual_exp_pct = {b: 0.0 for b in EXPOSURE_BUCKETS}
+            actual_exp_mv = {b: 0.0 for b in EXPOSURE_BUCKETS}
+            actual_eq_pct = 0.0
+            actual_debt_pct = 0.0
+            actual_within_eq = {b: 0.0 for b in ["Large Cap", "Mid Cap", "Small Cap", "International"]}
+            lt = None
     else:
-        actual_exp_mv, actual_exp_pct = _actual_lookthrough_exposure(rows, total_mf, lt)
-        actual_eq_pct, actual_within_eq = _overall_to_two_tier(actual_exp_pct)
-        actual_debt_pct = round(100.0 - actual_eq_pct, 1)
+        lt = _compute_lookthrough(ctx)
+        # --- Compute actual exposure using the SAME pipeline as Section 1's
+        # donut charts (_donut_fund_allocations → _weighted_bucket_allocations
+        # → _set2_pie_series) so "Actual Within-Eq %" in the drift table matches
+        # the donut Set 2 exactly.  The previous path (_actual_lookthrough_exposure
+        # → _overall_to_two_tier) used a different per-fund debt/cap computation
+        # and could diverge from the donut. ---
+        _eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
+        _fund_recs = (lt or {}).get("funds") or []
+        if _fund_recs:
+            _donut_constituents = _load_donut_constituents(_fund_recs, rows)
+            _donut_funds = _donut_fund_allocations(_fund_recs, rows, _donut_constituents)
+            _weighted_mv = _weighted_bucket_allocations(_donut_funds, rows, "market_value")
+            _set2 = _set2_pie_series(_weighted_mv)
+            actual_eq_pct = float(_weighted_mv.get("Equity", 0.0))
+            actual_debt_pct = round(100.0 - actual_eq_pct, 1)
+            actual_within_eq = {b: float(_set2.get(b, 0.0)) for b in _eq_buckets}
+            actual_exp_pct = {}
+            for b in EXPOSURE_BUCKETS:
+                if b in _eq_buckets:
+                    actual_exp_pct[b] = round(actual_eq_pct * actual_within_eq[b] / 100.0, 2)
+                else:
+                    actual_exp_pct[b] = actual_debt_pct
+            actual_exp_mv = {b: round(total_mf * actual_exp_pct[b] / 100.0, 2) for b in EXPOSURE_BUCKETS}
+        else:
+            actual_exp_mv, actual_exp_pct = _actual_lookthrough_exposure(rows, total_mf, lt)
+            actual_eq_pct, actual_within_eq = _overall_to_two_tier(actual_exp_pct)
+            actual_debt_pct = round(100.0 - actual_eq_pct, 1)
 
     # --- SIP / STPS: infer active systematic flows and project where they take
     # the portfolio in 12 months (flow-only, no market-return assumption). ---
@@ -5226,7 +5257,11 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         st.success(f"Loaded saved MF exposure plan for **{person_scope}**{suffix}.")
         base_overall = {b: saved_weights.get(b, 0.0) for b in EXPOSURE_BUCKETS}
     else:
-        st.info(f"No saved MF exposure plan for **{person_scope}** — pre-populated from Section 1 look-through actuals.")
+        # Only show "No saved plan" message for single person or "All people";
+        # for combined multi-person selections, silently use actuals.
+        _is_single_or_all = len(_selected_persons) == 1 or person_scope == "All people"
+        if _is_single_or_all:
+            st.info(f"No saved MF exposure plan for **{person_scope}** — pre-populated from Section 1 look-through actuals.")
         base_overall = {b: actual_exp_pct.get(b, 0.0) for b in EXPOSURE_BUCKETS}
 
     if person_scope != "All people" and family_weights:
