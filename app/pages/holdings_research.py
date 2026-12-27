@@ -1914,7 +1914,9 @@ def _asset_split_headline(lt: dict | None) -> str:
     return f"{eq:.1f}% Eq / {de:.1f}% Debt"
 
 
-def _compute_lookthrough_uncached(ctx: AppContext) -> dict | None:
+def _compute_lookthrough_uncached(
+    ctx: AppContext, preloaded_rows: list[dict] | None = None
+) -> dict | None:
     """Compute the look-through allocation without rendering.
 
     Uses the look-through engine (src.mf.lookthrough) with the disclosed
@@ -1924,13 +1926,19 @@ def _compute_lookthrough_uncached(ctx: AppContext) -> dict | None:
     Returns a dict with ``funds`` (per-scheme look-through records),
     ``total`` (portfolio totals), ``missing`` and ``est_codes``,
     or None when no usable data exists.
+
+    If ``preloaded_rows`` is supplied (e.g. aggregated multi-person rows),
+    those rows are used directly instead of re-loading via ``_scheme_rows(ctx)``.
     """
     from src.mf import lookthrough as lt
 
     mf = get_mf_context(ctx)
     if not isinstance(mf, dict) or not mf.get("has_mf_data"):
         return None
-    rows, _nav, _gains, _cost, _market_value, _transactions = _scheme_rows(ctx)
+    if preloaded_rows is not None:
+        rows = preloaded_rows
+    else:
+        rows, _nav, _gains, _cost, _market_value, _transactions = _scheme_rows(ctx)
     # Exclude zero-balance / sold schemes: they must never appear in the
     # look-through tables (redeemed / switched-out funds). Use the reconciled
     # scheme rows so weights reflect registrar valuation, not ledger estimates.
@@ -3160,7 +3168,58 @@ def _render_section1_allocation(ctx: AppContext) -> None:
         "master holdings & XIRR table.",
     )
     st.caption("Section 1 XIRR (e.g. 13.8%): Open-Lot Weighted XIRR -- based on currently held schemes only (units > 0.01 per registrar valuation), excluding exited funds from the cashflow stream.")
-    rows, _nav, _gains, total_cost, total_mv, mf_txs = _scheme_rows(ctx)
+
+    # Multi-person selection: aggregate rows from each person's scoped ctx
+    # so that donut charts reflect only the selected persons' allocation,
+    # not all persons' data (which _scheme_rows(ctx) loads when
+    # ctx.filters.person_id is None).
+    from app.mf_ui import _mf_cache_inputs
+
+    _selected_persons = sorted(st.session_state.get("mf_selected_persons", []))
+    _multi_person = len(_selected_persons) > 1
+    if _multi_person:
+        _mdb_mtime, _mnav_cache_mtime, _msource_stamp = _mf_cache_inputs(
+            "data/mf", ctx.xirr_db_path
+        )
+
+        # Target date for tax engine calls
+        _target_date = getattr(ctx.filters, "end_date", None) or date.today()
+        if not isinstance(_target_date, date):
+            _target_date = date.fromisoformat(str(_target_date)[:10])
+
+        _people = _load_mf_people(
+            ctx.xirr_db_path,
+            getattr(ctx.filters, "person_id", None),
+            True,
+            True,
+            ctx.filters.end_date,
+            _mdb_mtime,
+            _mnav_cache_mtime,
+            recalc_version=st.session_state.get("mf_recalc_version", 0),
+        )
+        _person_id_map = {name: pid for pid, name in _people}
+        _aggregated_rows = []
+        _total_cost = 0.0
+        _total_mv = 0.0
+        _mf_txs = []
+        for _person_name in _selected_persons:
+            _person_id = _person_id_map.get(_person_name)
+            if _person_id is None:
+                continue
+            _person_ctx = _mf_profile_context(ctx, _person_id, _person_name)
+            _person_rows, _, _, _person_cost, _person_mv, _person_txs = _scheme_rows(
+                _person_ctx
+            )
+            _aggregated_rows.extend(_person_rows)
+            _total_cost += _person_cost
+            _total_mv += _person_mv
+            _mf_txs.extend(_person_txs)
+        rows = _aggregated_rows
+        total_cost = _total_cost
+        total_mv = _total_mv
+        mf_txs = _mf_txs
+    else:
+        rows, _nav, _gains, total_cost, total_mv, mf_txs = _scheme_rows(ctx)
     # Warning banner for folios with clamped negative / dust units
     # (missing opening purchase history from partial-history statements).
     # Those schemes remain in the pooled portfolio XIRR cashflow stream.
@@ -3173,7 +3232,7 @@ def _render_section1_allocation(ctx: AppContext) -> None:
             "active market valuation; these schemes remain in the pooled "
             "portfolio XIRR cashflow stream."
         )
-    lt = _compute_lookthrough(ctx)
+    lt = _compute_lookthrough_uncached(ctx, preloaded_rows=rows if _multi_person else None)
     if not rows:
         st.info(
             "No mutual fund data found for the selected person. "
@@ -5065,39 +5124,28 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         "Step A: Set Equity vs. Debt & Arbitrage (100%). Step B: Split Equity across Caps & International (100%).",
     )
 
-    rows, _nav, _gains, _total_cost, total_mf, mf_txs = _scheme_rows(ctx)
-    if not rows:
-        st.info("Add MF data to set a target allocation.")
-        return
-
-    from app.mf_ui import _mf_cache_inputs
-
-    _folder = _mf_folder(ctx)
-    _target_date = getattr(ctx.filters, "end_date", None) or date.today()
-    if not isinstance(_target_date, date):
-        _target_date = date.fromisoformat(str(_target_date)[:10])
-    _db_mtime, _nav_cache_mtime, _source_stamp = _mf_cache_inputs(
-        _folder, getattr(ctx, "xirr_db_path", None)
-    )
-
-    # Person selection is handled at page level (see render()).  Use session
-    # state to determine scope: single person → scoped, multiple → aggregation
-    # of selected persons.  "All people" is used only when every person is
-    # selected; otherwise the scope name is the joined person names.
-    _selected_persons = st.session_state.get("mf_selected_persons", [])
+    _selected_persons = sorted(st.session_state.get("mf_selected_persons", []))
     if not _selected_persons:
         _selected_persons = ["Deepak", "Reema"]
 
     person_scope = st.session_state.get("mf_person_scope_name")
     if not person_scope:
-        person_scope = _selected_persons[0] if len(_selected_persons) == 1 else "All people"
+        _sorted_persons = sorted(_selected_persons)
+        person_scope = _sorted_persons[0] if len(_sorted_persons) == 1 else " + ".join(_sorted_persons)
 
     # Build person name -> person_id map from people list for creating
     # person-scoped contexts when aggregating multi-person data.
-    # Load people within this function since it's not passed as a parameter.
+    from app.mf_ui import _mf_cache_inputs
+
     _mdb_mtime, _mnav_cache_mtime, _msource_stamp = _mf_cache_inputs(
         "data/mf", ctx.xirr_db_path
     )
+
+    # Target date for tax engine calls
+    _target_date = getattr(ctx.filters, "end_date", None) or date.today()
+    if not isinstance(_target_date, date):
+        _target_date = date.fromisoformat(str(_target_date)[:10])
+
     _people = _load_mf_people(
         ctx.xirr_db_path,
         getattr(ctx.filters, "person_id", None),
@@ -5115,9 +5163,11 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     # ctx.person_name is a joined name (e.g. "Deepak + Reema") that matches
     # no single person, causing _mf_folder to fall back to "data/mf" and load
     # ALL people's data.
-    if len(_selected_persons) > 1 and person_scope != "All people":
+    _multi_person = len(_selected_persons) > 1
+    if _multi_person:
         _aggregated_rows = []
         _total_mf = 0.0
+        _mf_txs = []
         for _person_name in _selected_persons:
             _person_id = _person_id_map.get(_person_name)
             if _person_id is not None:
@@ -5125,89 +5175,42 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 _person_rows, _, _, _, _person_total_mf, _person_mf_txs = _scheme_rows(_person_ctx)
                 _aggregated_rows.extend(_person_rows)
                 _total_mf += _person_total_mf
+                _mf_txs.extend(_person_mf_txs)
         rows = _aggregated_rows
         total_mf = _total_mf
-    # else: single person or All people - ctx is already scoped correctly,
-    # rows from _scheme_rows(ctx) are correct.
-
-    _multi_person = len(_selected_persons) > 1 and person_scope != "All people"
-    if _multi_person:
-        # For multi-person selection, compute look-through allocation for each
-        # person separately and aggregate weighted by each person's total market
-        # value. This ensures hybrid funds are split into equity/debt based on
-        # look-through, not counted as raw "Hybrid" bucket.
-        _eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
-        _weighted_market_cap = {b: 0.0 for b in _eq_buckets}
-        _weighted_debt_pct = 0.0
-        _total_all_mv = 0.0
-        for _person_name in _selected_persons:
-            _person_id = _person_id_map.get(_person_name)
-            if _person_id is None:
-                continue
-            _person_ctx = _mf_profile_context(ctx, _person_id, _person_name)
-            _person_lt = _compute_lookthrough(_person_ctx)
-            if not _person_lt or not _person_lt.get("total"):
-                continue
-            _person_total = _person_lt["total"]
-            _person_market_cap = _person_total.get("market_cap") or {}
-            _person_debt_pct = float(_person_total.get("debt_pct") or 0.0)
-            # Person's total market value from their rows
-            _person_rows, _, _, _, _person_total_mv, _ = _scheme_rows(_person_ctx)
-            _person_mv = sum(float(r.get("market_value") or 0) for r in _person_rows)
-            if _person_mv <= 0:
-                continue
-            # Weight this person's allocation by their total market value
-            _weight = _person_mv
-            _total_all_mv += _person_mv
-            for _b in _eq_buckets:
-                _weighted_market_cap[_b] += float(_person_market_cap.get(_b, 0.0)) * _weight
-            _weighted_debt_pct += _person_debt_pct * _weight
-        if _total_all_mv > 0:
-            actual_exp_pct = {b: round(_weighted_market_cap[b] / _total_all_mv, 2) for b in _eq_buckets}
-            actual_exp_pct["Debt & Arbitrage"] = round(_weighted_debt_pct / _total_all_mv, 2)
-            actual_exp_mv = {b: round(actual_exp_pct[b] * _total_all_mv / 100.0, 2) for b in EXPOSURE_BUCKETS}
-            actual_eq_pct = round(
-                sum(actual_exp_pct.get(b, 0.0) for b in _eq_buckets), 1
-            )
-            actual_debt_pct = round(100.0 - actual_eq_pct, 1)
-            actual_within_eq = {b: round(_weighted_market_cap[b] / _total_all_mv, 2) for b in _eq_buckets}
-            lt = None
-        else:
-            actual_exp_pct = {b: 0.0 for b in EXPOSURE_BUCKETS}
-            actual_exp_mv = {b: 0.0 for b in EXPOSURE_BUCKETS}
-            actual_eq_pct = 0.0
-            actual_debt_pct = 0.0
-            actual_within_eq = {b: 0.0 for b in ["Large Cap", "Mid Cap", "Small Cap", "International"]}
-            lt = None
+        mf_txs = _mf_txs
     else:
-        lt = _compute_lookthrough(ctx)
-        # --- Compute actual exposure using the SAME pipeline as Section 1's
-        # donut charts (_donut_fund_allocations → _weighted_bucket_allocations
-        # → _set2_pie_series) so "Actual Within-Eq %" in the drift table matches
-        # the donut Set 2 exactly.  The previous path (_actual_lookthrough_exposure
-        # → _overall_to_two_tier) used a different per-fund debt/cap computation
-        # and could diverge from the donut. ---
-        _eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
-        _fund_recs = (lt or {}).get("funds") or []
-        if _fund_recs:
-            _donut_constituents = _load_donut_constituents(_fund_recs, rows)
-            _donut_funds = _donut_fund_allocations(_fund_recs, rows, _donut_constituents)
-            _weighted_mv = _weighted_bucket_allocations(_donut_funds, rows, "market_value")
-            _set2 = _set2_pie_series(_weighted_mv)
-            actual_eq_pct = float(_weighted_mv.get("Equity", 0.0))
-            actual_debt_pct = round(100.0 - actual_eq_pct, 1)
-            actual_within_eq = {b: float(_set2.get(b, 0.0)) for b in _eq_buckets}
-            actual_exp_pct = {}
-            for b in EXPOSURE_BUCKETS:
-                if b in _eq_buckets:
-                    actual_exp_pct[b] = round(actual_eq_pct * actual_within_eq[b] / 100.0, 2)
-                else:
-                    actual_exp_pct[b] = actual_debt_pct
-            actual_exp_mv = {b: round(total_mf * actual_exp_pct[b] / 100.0, 2) for b in EXPOSURE_BUCKETS}
-        else:
-            actual_exp_mv, actual_exp_pct = _actual_lookthrough_exposure(rows, total_mf, lt)
-            actual_eq_pct, actual_within_eq = _overall_to_two_tier(actual_exp_pct)
-            actual_debt_pct = round(100.0 - actual_eq_pct, 1)
+        rows, _nav, _gains, _total_cost, total_mf, mf_txs = _scheme_rows(ctx)
+    if not rows:
+        st.info("Add MF data to set a target allocation.")
+        return
+
+    # Compute actual exposure using the SAME pipeline as Section 1's
+    # donut charts (_donut_fund_allocations → _weighted_bucket_allocations
+    # → _set2_pie_series) so "Actual Within-Eq %" in the drift table matches
+    # the donut Set 2 exactly.  Works for both single-person and multi-person.
+    _eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
+    lt = _compute_lookthrough_uncached(ctx, preloaded_rows=rows if _multi_person else None)
+    _fund_recs = (lt or {}).get("funds") or []
+    if _fund_recs:
+        _donut_constituents = _load_donut_constituents(_fund_recs, rows)
+        _donut_funds = _donut_fund_allocations(_fund_recs, rows, _donut_constituents)
+        _weighted_mv = _weighted_bucket_allocations(_donut_funds, rows, "market_value")
+        _set2 = _set2_pie_series(_weighted_mv)
+        actual_eq_pct = float(_weighted_mv.get("Equity", 0.0))
+        actual_debt_pct = round(100.0 - actual_eq_pct, 1)
+        actual_within_eq = {b: float(_set2.get(b, 0.0)) for b in _eq_buckets}
+        actual_exp_pct = {}
+        for b in EXPOSURE_BUCKETS:
+            if b in _eq_buckets:
+                actual_exp_pct[b] = round(actual_eq_pct * actual_within_eq[b] / 100.0, 2)
+            else:
+                actual_exp_pct[b] = actual_debt_pct
+        actual_exp_mv = {b: round(total_mf * actual_exp_pct[b] / 100.0, 2) for b in EXPOSURE_BUCKETS}
+    else:
+        actual_exp_mv, actual_exp_pct = _actual_lookthrough_exposure(rows, total_mf, lt)
+        actual_eq_pct, actual_within_eq = _overall_to_two_tier(actual_exp_pct)
+        actual_debt_pct = round(100.0 - actual_eq_pct, 1)
 
     # --- SIP / STPS: infer active systematic flows and project where they take
     # the portfolio in 12 months (flow-only, no market-return assumption). ---
@@ -5279,12 +5282,12 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         return None, ts
 
     saved_weights, saved_updated_at = _parse_saved(
-        load_allocation_plan(person_scope, plan_label="Default", nav_cache_mtime=_nav_cache_mtime)
+        load_allocation_plan(person_scope, plan_label="Default", nav_cache_mtime=_mnav_cache_mtime)
     )
     family_weights: dict[str, float] | None = None
     if person_scope != "All people":
         family_weights, _ = _parse_saved(
-            load_allocation_plan("All people", plan_label="Default", nav_cache_mtime=_nav_cache_mtime)
+            load_allocation_plan("All people", plan_label="Default", nav_cache_mtime=_mnav_cache_mtime)
         )
 
     # ===================================================================
@@ -7644,12 +7647,13 @@ def render(ctx: AppContext) -> None:
     # - All persons selected → "All people"
     # - Multiple but not all → joined names like "Deepak + Reema"
     _all_selected = set(_mf_selected_persons) == set(_mf_all_persons)
-    if len(_mf_selected_persons) == 1:
-        _mf_selected_person_name = _mf_selected_persons[0]
+    _sorted_persons = sorted(_mf_selected_persons)
+    if len(_sorted_persons) == 1:
+        _mf_selected_person_name = _sorted_persons[0]
     elif _all_selected:
         _mf_selected_person_name = "All people"
     else:
-        _mf_selected_person_name = " + ".join(_mf_selected_persons)
+        _mf_selected_person_name = " + ".join(_sorted_persons)
     st.session_state["mf_person_scope_name"] = _mf_selected_person_name
 
     # Single person → scoped ctx; multiple → aggregation of selected persons
