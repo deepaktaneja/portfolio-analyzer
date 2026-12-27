@@ -213,7 +213,8 @@ def _mf_cost_basis_upto(mf_txs, end) -> float:
 
 def _classify_mf_scheme(category, scheme_name):
     txt=(str(category or "")+" "+str(scheme_name or "")).lower()
-    if any(k in txt for k in ("gold","silver","commodity","international","foreign","overseas")): return {"Alternatives":1.0}
+    if any(k in txt for k in ("gold","silver")): return {"Gold":1.0}
+    if any(k in txt for k in ("commodity","international","foreign","overseas")): return {"Alternatives":1.0}
     if any(k in txt for k in ("liquid","overnight","gilt","money market","bond","credit risk","corporate bond","debt","stip","sdl")): return {"Debt":1.0}
     if any(k in txt for k in ("arbitrage","equity savings")): return {"Equity":1.0}
     if any(k in txt for k in ("hybrid","balanced","multi asset","aggressive","conservative")): return {"Equity":0.65,"Debt":0.35}
@@ -386,7 +387,7 @@ def _donut(buckets):
         for k, v in data.items():
             st.markdown(f"**{k} {v / total * 100:.1f}%**")
     with c2:
-        colors = ["#33689e", "#6ba26b", "#a5653f", "#9b6f9e", "#cccccc"]
+        colors = ["#33689e", "#6ba26b", "#d4af37", "#a5653f", "#9b6f9e", "#cccccc"]
         fig = go.Figure(go.Pie(labels=list(data.keys()), values=list(data.values()), hole=0.55,
                                marker={"colors": colors[: len(data)]},
                                textinfo="percent", textposition="inside"))
@@ -395,7 +396,7 @@ def _donut(buckets):
 
 def _mf_set1_buckets_for_overview(ctx, mf) -> dict[str, float]:
     """Use the exact MF page look-through pipeline (_compute_lookthrough + _weighted_bucket_allocations + _set1_pie_series)."""
-    buckets = {"Equity": 0.0, "Arbitrage": 0.0, "Debt": 0.0, "Cash": 0.0}
+    buckets = {"Equity": 0.0, "Arbitrage": 0.0, "Debt": 0.0, "Cash": 0.0, "Gold": 0.0}
     try:
         from app.pages.holdings_research import (
             _compute_lookthrough,
@@ -418,7 +419,8 @@ def _mf_set1_buckets_for_overview(ctx, mf) -> dict[str, float]:
                 tot_pct = sum(float(v or 0.0) for v in s1.values())
                 if tot_pct > 0:
                     for k, pct in s1.items():
-                        buckets[k] = mf_mv * (float(pct) / tot_pct)
+                        if k in buckets:
+                            buckets[k] = mf_mv * (float(pct) / tot_pct)
                     return buckets
     except Exception:  # noqa: BLE001
         pass
@@ -449,11 +451,12 @@ def _render_allocation_section(ctx, mf, holdings):
         "Arbitrage": round(float(mf_b.get("Arbitrage") or 0.0), 2),
         "Debt": round(float(mf_b.get("Debt") or 0.0), 2),
         "Cash": round(float(mf_b.get("Cash") or 0.0), 2),
+        "Gold": round(float(mf_b.get("Gold") or 0.0), 2),
     }
     t1, t2 = st.tabs(["BY ASSET", "BY INVESTMENT TYPE"])
     with t1:
         _donut(cons_buckets)
-        st.caption("Consolidated MF bucket classification plus Direct Equity in Equity.")
+        st.caption("Consolidated MF bucket classification plus Direct Equity in Equity. Gold shown as a separate asset class.")
     with t2:
         _donut({"Direct Equity": alloc["Direct Equity"], "Mutual Funds": alloc["Mutual Funds"]})
 
@@ -564,7 +567,7 @@ def _year_options(txs, mf_txs, f):
     return ["Since inception"] + [str(y) for y in yopts]
 
 def _allocation_buckets(eq_value, mf):
-    ae = float(eq_value or 0); ad = 0.0; aa = 0.0; ao = 0.0
+    ae = float(eq_value or 0); ad = 0.0; aa = 0.0; ag = 0.0; ao = 0.0
     mt = float(mf.get("total_value") or 0)
     for r in mf.get("scheme_rows", []):
         v = float(r.get("current_value") or 0)
@@ -575,11 +578,12 @@ def _allocation_buckets(eq_value, mf):
             if k == "Equity": ae += v * rr
             elif k == "Debt": ad += v * rr
             elif k == "Alternatives": aa += v * rr
+            elif k == "Gold": ag += v * rr
             elif k == "Others": ao += v * rr
-    ta = ae + ad + aa + ao; ex = mt + float(eq_value or 0)
+    ta = ae + ad + aa + ag + ao; ex = mt + float(eq_value or 0)
     if abs(ta - ex) > 1.0:
         ao += ex - ta
-    return {"Equity": round(ae, 2), "Debt": round(ad, 2), "Alternatives": round(aa, 2), "Others": round(ao, 2), "Direct Equity": round(float(eq_value or 0), 2), "Mutual Funds": round(mt, 2)}
+    return {"Equity": round(ae, 2), "Debt": round(ad, 2), "Alternatives": round(aa, 2), "Gold": round(ag, 2), "Others": round(ao, 2), "Direct Equity": round(float(eq_value or 0), 2), "Mutual Funds": round(mt, 2)}
 
 def _cumulative_series(rows):
     xs, ypf, y50, y500 = [], [], [], []

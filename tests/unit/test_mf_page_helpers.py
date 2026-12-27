@@ -791,7 +791,7 @@ def test_bucket_flow_from_sips_stps_maps_sips_and_stps():
 def test_bucket_flow_from_sips_stps_ignores_unmapped_and_empty():
     assert _bucket_flow_from_sips_stps([], {}, {}) == {
         b: 0.0 for b in ("Large Cap", "Mid Cap", "Small Cap",
-                         "International", "Debt & Arbitrage")
+                         "International", "Debt & Arbitrage", "Gold")
     }
     bucket_by_code = {"U1": None}
     flow = _bucket_flow_from_sips_stps(

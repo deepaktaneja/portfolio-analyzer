@@ -60,8 +60,8 @@ from src.xirr import annualize_pct, to_date
 
 UTC = ZoneInfo("UTC")
 
-BUCKETS: list[str] = ["Large Cap", "Mid Cap", "Small Cap", "Hybrid", "International", "Debt", "Arbitrage"]
-EXPOSURE_BUCKETS: list[str] = ["Large Cap", "Mid Cap", "Small Cap", "International", "Debt & Arbitrage"]
+BUCKETS: list[str] = ["Large Cap", "Mid Cap", "Small Cap", "Hybrid", "International", "Debt", "Arbitrage", "Gold"]
+EXPOSURE_BUCKETS: list[str] = ["Large Cap", "Mid Cap", "Small Cap", "International", "Debt & Arbitrage", "Gold"]
 BUCKET_COLORS = {
     "Large Cap": "#1f77b4",
     "Mid Cap": "#ff7f0e",
@@ -70,10 +70,12 @@ BUCKET_COLORS = {
     "International": "#d62728",
     "Debt": "#9467bd",
     "Arbitrage": "#8c564b",  # brown/orange for arbitrage (cash-like equity)
+    "Gold": "#d4af37",
 }
 ASSET_CLASS_COLORS = {
     "Equity": "#1f77b4",
     "Debt": "#9467bd",
+    "Gold": "#d4af37",
     "International fund": "#d62728",
     "Cash/Other": "#8c564b",
     "Cash": "#8c564b",
@@ -755,6 +757,9 @@ def classify_bucket(
     # Normalise punctuation so dotted RTA abbreviations (e.g. "Dyn.Ass.Alloc.")
     # still match the keyword rules below.
     text = re.sub(r"[^a-z0-9]+", " ", text)
+    # (0) gold / silver schemes — standalone Gold asset class
+    if any(k in text for k in ("gold", "silver")):
+        return "Gold", "metadata"
     # (1) international keywords
     if any(k in text for k in ("international", "foreign", "overseas", "usbf", "nasdaq", "intl")):
         return "International", "metadata"
@@ -1452,7 +1457,8 @@ def _bucket_pie_figure(bucket_values: dict[str, float], top_margin: int = 10):
 
 # Slice labels for the two donut chart sets.
 # Arbitrage is now a separate bucket (not Debt), shown in SET1 alongside Equity/Debt/Cash.
-SET1_PIE_LABELS = ("Equity", "Arbitrage", "Debt", "Cash")
+# Gold is a standalone asset class (not part of Equity/Debt).
+SET1_PIE_LABELS = ("Equity", "Arbitrage", "Debt", "Cash", "Gold")
 SET2_PIE_LABELS = ("Large Cap", "Mid Cap", "Small Cap", "International")
 
 # Look-through per-scheme allocation keys, per bucket label.
@@ -1460,6 +1466,7 @@ ALLOCATION_REC_KEYS = {
     "Equity": "equity_pct",
     "Debt": "debt_pct",
     "Cash": "cash_other_pct",
+    "Gold": "gold_pct",
     "Large Cap": "large_cap_pct",
     "Mid Cap": "mid_cap_pct",
     "Small Cap": "small_cap_pct",
@@ -2415,9 +2422,10 @@ def _fund_allocation(f: dict) -> dict | None:
     if (f.get("equity_pct") is None and f.get("debt_pct") is None
            ):
         return None
-    return {
+    result = {
         "equity_pct": f.get("equity_pct") or 0.0,
         "debt_pct": f.get("debt_pct") or 0.0,
+        "gold_pct": f.get("gold_pct") or 0.0,
         "market_cap": {
             "Large Cap": f.get("large_cap_pct") or 0.0,
             "Mid Cap": f.get("mid_cap_pct") or 0.0,
@@ -2425,6 +2433,7 @@ def _fund_allocation(f: dict) -> dict | None:
             "International": f.get("international_pct") or 0.0,
         },
     }
+    return result
 
 
 def _lookthrough_alloc_from_total(total: dict | None) -> dict | None:
@@ -2433,17 +2442,21 @@ def _lookthrough_alloc_from_total(total: dict | None) -> dict | None:
     if not total:
         return None
     if total.get("market_cap"):
-        return total
-    return {
-        "equity_pct": total.get("equity_pct") or 0.0,
-        "debt_pct": total.get("debt_pct") or 0.0,
-        "market_cap": {
-            "Large Cap": total.get("large_cap_pct") or 0.0,
-            "Mid Cap": total.get("mid_cap_pct") or 0.0,
-            "Small Cap": total.get("small_cap_pct") or 0.0,
-            "International": total.get("international_pct") or 0.0,
-        },
-    }
+        result = dict(total)
+        result["gold_pct"] = total.get("gold_pct") or 0.0
+    else:
+        result = {
+            "equity_pct": total.get("equity_pct") or 0.0,
+            "debt_pct": total.get("debt_pct") or 0.0,
+            "gold_pct": total.get("gold_pct") or 0.0,
+            "market_cap": {
+                "Large Cap": total.get("large_cap_pct") or 0.0,
+                "Mid Cap": total.get("mid_cap_pct") or 0.0,
+                "Small Cap": total.get("small_cap_pct") or 0.0,
+                "International": total.get("international_pct") or 0.0,
+            },
+        }
+    return result
 
 
 def _lookthrough_split_text(alloc: dict | None) -> str:
@@ -3279,6 +3292,7 @@ def _rule_based_target_allocation(age: int, risk: str, horizon: int,
     Arbitrage funds are now a separate bucket (not Debt), so a portion
     of the equity allocation is reserved for Arbitrage (5% fixed),
     with the remaining equity split across Large/Mid/Small/International.
+    Gold is a standalone 5% satellite allocation.
     Each equity / debt bucket gets a ±5pp range around the base target.
     """
     equity = max(20, min(90, 110 - int(age)))
@@ -3286,10 +3300,12 @@ def _rule_based_target_allocation(age: int, risk: str, horizon: int,
         equity = min(90, equity + 5)
     elif horizon <= 3:
         equity = max(20, equity - 10)
-    debt = 100 - equity
     # 5% of total allocation reserved for Arbitrage (equity-style cash-like)
     arb_share = 5.0
+    # 5% satellite allocation to Gold
+    gold_share = 5.0
     equity_adjusted = equity - arb_share
+    debt = 100 - equity - gold_share
     splits = {
         "Conservative": {"Large Cap": 0.60, "Mid Cap": 0.20, "Small Cap": 0.10, "International": 0.10},
         "Moderate": {"Large Cap": 0.50, "Mid Cap": 0.25, "Small Cap": 0.15, "International": 0.10},
@@ -3302,6 +3318,7 @@ def _rule_based_target_allocation(age: int, risk: str, horizon: int,
     alloc["Arbitrage"] = {"min": round(arb_share, 1), "max": round(arb_share, 1)}
     alloc["Hybrid"] = {"min": 0.0, "max": 0.0}
     alloc["Debt"] = {"min": round(max(0.0, debt - 5.0), 1), "max": round(min(100.0, debt + 5.0), 1)}
+    alloc["Gold"] = {"min": round(gold_share, 1), "max": round(gold_share, 1)}
     return alloc
 
 
@@ -3355,7 +3372,8 @@ def _actual_lookthrough_exposure(
             "Mid Cap": float(mc.get("Mid Cap") or 0.0),
             "Small Cap": float(mc.get("Small Cap") or 0.0),
             "International": float(mc.get("International") or 0.0),
-            "Debt & Arbitrage": float(tot_alloc.get("debt_pct") or 0.0)
+            "Debt & Arbitrage": float(tot_alloc.get("debt_pct") or 0.0),
+            "Gold": float(tot_alloc.get("gold_pct") or 0.0),
         }
         s = sum(raw_vals.values())
         if s > 0:
@@ -3387,13 +3405,15 @@ def _actual_lookthrough_exposure(
             sc = float(mc.get("Small Cap") or 0.0)
             intl = float(mc.get("International") or 0.0)
             da = float(alloc.get("debt_pct") or 0.0)
-            tot_a = lc + mid + sc + intl + da
+            gold_pct = float(alloc.get("gold_pct") or 0.0)
+            tot_a = lc + mid + sc + intl + da + gold_pct
             if tot_a > 0:
                 exp_mv["Large Cap"] += mv * (lc / tot_a)
                 exp_mv["Mid Cap"] += mv * (mid / tot_a)
                 exp_mv["Small Cap"] += mv * (sc / tot_a)
                 exp_mv["International"] += mv * (intl / tot_a)
                 exp_mv["Debt & Arbitrage"] += mv * (da / tot_a)
+                exp_mv["Gold"] += mv * (gold_pct / tot_a)
                 continue
         b = r.get("bucket")
         if b in ("Large Cap", "Mid Cap", "Small Cap", "International"):
@@ -3403,6 +3423,8 @@ def _actual_lookthrough_exposure(
         elif b == "Hybrid":
             exp_mv["Large Cap"] += mv * 0.65
             exp_mv["Debt & Arbitrage"] += mv * 0.35
+        elif b == "Gold":
+            exp_mv["Gold"] += mv
 
     total_mv = sum(exp_mv.values()) or denom
     if total_mv > 0:
@@ -3561,6 +3583,53 @@ def _two_tier_to_overall(target_eq_pct: float | RangeDict, within_eq_pct: dict[s
         return overall
 
 
+def _three_tier_to_overall(
+    target_eq_range: dict[str, float],
+    target_debt_range: dict[str, float],
+    within_eq_pct: dict[str, float | RangeDict],
+) -> dict[str, RangeDict]:
+    """Combine (equity range, debt range, within-equity 100%) into overall EXPOSURE_BUCKETS weights/ranges.
+
+    Produces a 3-way asset-class split: Equity (split across Large/Mid/Small/International
+    via within_eq), Debt & Arbitrage, and Gold (the remainder after Equity + Debt).
+
+    Args:
+        target_eq_range: {"min": x, "max": y} equity % of portfolio
+        target_debt_range: {"min": x, "max": y} debt % of portfolio
+        within_eq_pct: {bucket: value-or-range} within-equity splits summing to 100%
+
+    Returns:
+        dict with keys: Large Cap, Mid Cap, Small Cap, International, Debt & Arbitrage, Gold
+        Each value is a {"min": ..., "max": ...} range dict. All maxes sum to ≥100 and
+        all mins sum to ≤100.
+    """
+    eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
+
+    eq_r = _as_range(target_eq_range)
+    debt_r = _as_range(target_debt_range)
+
+    # Gold = remainder after Equity + Debt
+    gold_min = round(max(0.0, 100.0 - eq_r["max"] - debt_r["max"]), 1)
+    gold_max = round(max(0.0, 100.0 - eq_r["min"] - debt_r["min"]), 1)
+
+    overall: dict[str, RangeDict] = {}
+    for b in eq_buckets:
+        wr = _as_range(within_eq_pct.get(b, 0.0))
+        overall[b] = {
+            "min": round(eq_r["min"] * wr["min"] / 100.0, 1),
+            "max": round(eq_r["max"] * wr["max"] / 100.0, 1),
+        }
+    overall["Debt & Arbitrage"] = {
+        "min": round(debt_r["min"], 1),
+        "max": round(debt_r["max"], 1),
+    }
+    overall["Gold"] = {
+        "min": round(gold_min, 1),
+        "max": round(gold_max, 1),
+    }
+    return overall
+
+
 def _normalize_plan_midpoints(
     target_ranges: dict[str, float | RangeDict],
 ) -> dict[str, float]:
@@ -3617,12 +3686,14 @@ def _exposure_to_fund_buckets(
     for b in ("Large Cap", "Mid Cap", "Small Cap", "International"):
         fund_w[b] = round(_range_midpoint(exp_weights.get(b, 0.0)), 2)
     da_target = round(_range_midpoint(exp_weights.get("Debt & Arbitrage", 0.0)), 2)
+    gold_target = round(_range_midpoint(exp_weights.get("Gold", 0.0)), 2)
     cur_debt = float(cur_fund_bucket_mv.get("Debt", 0.0) or 0.0)
     cur_arb = float(cur_fund_bucket_mv.get("Arbitrage", 0.0) or 0.0)
     debt_share = (cur_debt / (cur_debt + cur_arb)) if (cur_debt + cur_arb) > 0 else 0.5
     fund_w["Debt"] = round(da_target * debt_share, 2)
     fund_w["Arbitrage"] = round(da_target * (1.0 - debt_share), 2)
     fund_w["Hybrid"] = 0.0
+    fund_w["Gold"] = gold_target
     diff = round(100.0 - sum(fund_w.values()), 2)
     if diff != 0.0:
         top_b = max(BUCKETS, key=lambda k: fund_w[k])
@@ -4559,6 +4630,9 @@ def _compute_stp_adjustments(
                 ),
             )
             dest_name = str(target.get("scheme_name") or target.get("scheme_code") or b)
+        elif b == "Gold":
+            # No actual Gold fund exists yet — use placeholder destination
+            dest_name = "Gold Fund"
         else:
             dest_name = "Manual review — select equity/hybrid fund"
         adjustments.append(
@@ -4576,6 +4650,64 @@ def _compute_stp_adjustments(
                 "Reason": f"Projected {pp:.1f}% below min {rng['min']:.1f}% — start STP into equity/hybrid.",
             }
         )
+
+    # --- 25% cap on Gold STP: Gold STP must not exceed 25% of total STP amount ---
+    gold_idx = None
+    total_stp_mo = 0.0
+    for idx, row in enumerate(adjustments):
+        total_stp_mo += float(row.get("Recommended STP ₹/mo", 0.0) or 0.0)
+        if row.get("Bucket") == "Gold":
+            gold_idx = idx
+    if gold_idx is not None and total_stp_mo > 0:
+        gold_rec = adjustments[gold_idx]
+        gold_mo = float(gold_rec.get("Recommended STP ₹/mo", 0.0) or 0.0)
+        gold_cap = 0.25 * total_stp_mo
+        if gold_mo > gold_cap + 1.0:
+            excess = gold_mo - gold_cap
+            adjustments[gold_idx]["Recommended STP ₹/mo"] = round(gold_cap, 0)
+            adjustments[gold_idx]["Recommended STP ₹/yr"] = round(gold_cap * 12, 0)
+            adjustments[gold_idx]["Change STP ₹/mo"] = round(
+                gold_cap - float(gold_rec.get("Current STP ₹/mo", 0.0) or 0.0), 0
+            )
+            adjustments[gold_idx]["Change STP ₹/yr"] = round(
+                (gold_cap - float(gold_rec.get("Current STP ₹/mo", 0.0) or 0.0)) * 12, 0
+            )
+            adjustments[gold_idx]["Reason"] = (
+                f"{adjustments[gold_idx]['Reason']} "
+                f"Capped Gold STP at 25% of total STP (₹{gold_cap:,.0f}/mo)."
+            )
+            # Re-distribute excess to other underweight equity buckets pro-rata
+            other_underweight = [
+                idx for idx, row in enumerate(adjustments)
+                if idx != gold_idx
+                and row.get("Bucket") in ("Large Cap", "Mid Cap", "Small Cap", "International")
+                and "below min" in str(row.get("Reason", ""))
+            ]
+            if other_underweight and excess > 0:
+                total_other_change = sum(
+                    float(adjustments[i].get("Change STP ₹/mo", 0.0) or 0.0) for i in other_underweight
+                )
+                if total_other_change > 0:
+                    for i in other_underweight:
+                        share = float(adjustments[i].get("Change STP ₹/mo", 0.0) or 0.0) / total_other_change
+                        add_i = excess * share
+                        adjustments[i]["Recommended STP ₹/mo"] = round(
+                            float(adjustments[i].get("Recommended STP ₹/mo", 0.0) or 0.0) + add_i, 0
+                        )
+                        adjustments[i]["Recommended STP ₹/yr"] = round(
+                            float(adjustments[i].get("Recommended STP ₹/mo", 0.0) or 0.0) * 12, 0
+                        )
+                        adjustments[i]["Change STP ₹/mo"] = round(
+                            float(adjustments[i].get("Recommended STP ₹/mo", 0.0) or 0.0)
+                            - float(adjustments[i].get("Current STP ₹/mo", 0.0) or 0.0), 0
+                        )
+                        adjustments[i]["Change STP ₹/yr"] = round(
+                            float(adjustments[i].get("Change STP ₹/mo", 0.0) or 0.0) * 12, 0
+                        )
+                        adjustments[i]["Reason"] = (
+                            f"{adjustments[i]['Reason']} "
+                            f"+₹{add_i:,.0f}/mo re-distributed from Gold cap."
+                        )
 
     return adjustments
 
@@ -4630,6 +4762,9 @@ def _build_tax_aware_rebalance_plan(
             bucket_gain_sum["Large Cap"] += gain * 0.65
             bucket_mv_sum["Debt & Arbitrage"] += mv * 0.35
             bucket_gain_sum["Debt & Arbitrage"] += gain * 0.35
+        elif b == "Gold":
+            bucket_mv_sum["Gold"] += mv
+            bucket_gain_sum["Gold"] += gain
 
     gain_ratio = {
         b: (bucket_gain_sum[b] / bucket_mv_sum[b]) if bucket_mv_sum[b] > 0 else 0.15
@@ -4741,9 +4876,9 @@ def _build_tax_aware_rebalance_plan(
         table_rows.append({
             "Exposure Bucket": b,
             "Actual ₹ (Today)": round(float(actual_exp_mv.get(b, 0.0)), 0),
-            "Projected ₹ (12 mo)": round(act, 0),
+            "Plan Basis ₹": round(act, 0),
             "Target ₹": round(tgt, 0),
-            "Drift ₹ (vs 12-mo projected)": round(drift, 0),
+            "Drift ₹ (vs Target)": round(drift, 0),
             "Action": action,
             "Tax-Free Sell ₹": round(sell_amt, 0),
             "Est. LTCG ₹": round(est_ltcg_by_bucket[b], 0),
@@ -4940,7 +5075,7 @@ def _build_tax_aware_rebalance_plan(
         table_rows.append({
             "Exposure Bucket": b,
             "Actual ₹ (Today)": round(float(actual_exp_mv.get(b, 0.0)), 0),
-            "Planned / Target Basis ₹": round(act, 0),
+            "Plan Basis ₹": round(act, 0),
             "Target ₹": round(tgt, 0),
             "Drift ₹ (vs Target)": round(drift, 0),
             "Action": action,
@@ -5082,6 +5217,17 @@ def _build_same_person_redeploy_plan(
                 continue
             schemes = bucket_to_schemes.get((sell_person, ub), [])
             if not schemes:
+                if ub == "Gold":
+                    # No actual Gold fund held — suggest placeholder target
+                    deploy_amt = min(proceeds - deployed, remaining_drift[ub])
+                    if deploy_amt > 0:
+                        buy_scheme = "Gold Fund (placeholder)"
+                        buy_bucket = "Gold"
+                        remaining_drift[ub] -= deploy_amt
+                        deployed += deploy_amt
+                        # Continue to other underweight buckets instead of breaking,
+                        # so sale proceeds can also fund real equity/debt funds.
+                        continue
                 continue
 
             def _concentration_key(s: dict) -> tuple[int, float, str]:
@@ -5198,12 +5344,15 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         _weighted_mv = _weighted_bucket_allocations(_donut_funds, rows, "market_value")
         _set2 = _set2_pie_series(_weighted_mv)
         actual_eq_pct = float(_weighted_mv.get("Equity", 0.0))
-        actual_debt_pct = round(100.0 - actual_eq_pct, 1)
+        actual_gold_pct = float(_weighted_mv.get("Gold", 0.0))
+        actual_debt_pct = round(100.0 - actual_eq_pct - actual_gold_pct, 1)
         actual_within_eq = {b: float(_set2.get(b, 0.0)) for b in _eq_buckets}
         actual_exp_pct = {}
         for b in EXPOSURE_BUCKETS:
             if b in _eq_buckets:
                 actual_exp_pct[b] = round(actual_eq_pct * actual_within_eq[b] / 100.0, 2)
+            elif b == "Gold":
+                actual_exp_pct[b] = actual_gold_pct
             else:
                 actual_exp_pct[b] = actual_debt_pct
         actual_exp_mv = {b: round(total_mf * actual_exp_pct[b] / 100.0, 2) for b in EXPOSURE_BUCKETS}
@@ -5335,12 +5484,17 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     _prev_persons = st.session_state.get("mf_prev_selected_persons")
     if _prev_persons != _selected_persons:
         st.session_state.pop("mf_eq_range", None)
+        st.session_state.pop("mf_debt_range", None)
         st.session_state.pop("mf_within_eq_range", None)
         st.session_state.pop("mf_within_eq", None)
     if "mf_eq_range" not in st.session_state:
         # base_eq_pct can be float or RangeDict; base_within_eq values can be float or RangeDict
         beq = _as_range(base_eq_pct) if isinstance(base_eq_pct, dict) else {"min": float(base_eq_pct), "max": float(base_eq_pct)}
         st.session_state["mf_eq_range"] = beq
+    if "mf_debt_range" not in st.session_state:
+        # Default Debt range: 25–35% (leaving 30–50% for Gold)
+        bdebt = {"min": 25.0, "max": 35.0}
+        st.session_state["mf_debt_range"] = bdebt
     if "mf_within_eq_range" not in st.session_state:
         st.session_state["mf_within_eq_range"] = {}
         for b in eq_buckets:
@@ -5355,7 +5509,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     for b in eq_buckets:
         st.session_state["mf_within_eq"][b] = _range_midpoint(st.session_state["mf_within_eq_range"].get(b, 0.0))
 
-    # Tier 1: Equity vs Debt & Arbitrage (Total = 100%) — now a range
+    # Tier 1: Equity vs Debt vs Gold (Total = 100%) — now ranges
     st.markdown("**Step A — Asset Class Split (Total = 100.0%)**")
     t1_c1, t1_c2, t1_c3, t1_c4 = st.columns(4)
     with t1_c1:
@@ -5376,15 +5530,44 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             step=1.0,
             key=f"mf_tier1_eq_max_{slug}",
         )
-    planned_eq_range = {"min": round(eq_min, 1), "max": round(eq_max, 1)}
-    st.session_state["mf_eq_range"] = planned_eq_range
-    planned_debt_range = {"min": round(100.0 - planned_eq_range["max"], 1), "max": round(100.0 - planned_eq_range["min"], 1)}
     with t1_c2:
-        st.metric("Target Debt & Arbitrage (% range)", f"{planned_debt_range['min']:.1f}–{planned_debt_range['max']:.1f}%")
+        st.markdown("**Debt Range (% of portfolio)**")
+        debt_min = st.number_input(
+            "Debt Min %",
+            min_value=0.0,
+            max_value=100.0,
+            value=float(st.session_state.get("mf_debt_range", {"min": 25.0, "max": 35.0})["min"]),
+            step=1.0,
+            key=f"mf_tier1_debt_min_{slug}",
+        )
+        debt_max = st.number_input(
+            "Debt Max %",
+            min_value=0.0,
+            max_value=100.0,
+            value=float(st.session_state.get("mf_debt_range", {"min": 25.0, "max": 35.0})["max"]),
+            step=1.0,
+            key=f"mf_tier1_debt_max_{slug}",
+        )
+    planned_eq_range = {"min": round(eq_min, 1), "max": round(eq_max, 1)}
+    planned_debt_range = {"min": round(debt_min, 1), "max": round(debt_max, 1)}
+    st.session_state["mf_eq_range"] = planned_eq_range
+    st.session_state["mf_debt_range"] = planned_debt_range
+    # Gold is the remainder: 100 − Equity − Debt
+    gold_min = round(max(0.0, 100.0 - planned_eq_range["max"] - planned_debt_range["max"]), 1)
+    gold_max = round(max(0.0, 100.0 - planned_eq_range["min"] - planned_debt_range["min"]), 1)
     with t1_c3:
-        st.metric("Actual Look-Through Eq : Debt", f"{actual_eq_pct:.1f}% : {actual_debt_pct:.1f}%")
+        st.metric("Target Debt (% range)", f"{planned_debt_range['min']:.1f}–{planned_debt_range['max']:.1f}%")
+        st.metric("Target Gold (% range)", f"{gold_min:.1f}–{gold_max:.1f}%")
     with t1_c4:
         st.metric("MF Corpus (Scope)", _fmt_inr_l_cr(total_mf))
+
+    # Validation: mins must sum ≤ 100, maxes must sum ≤ 100 (so Gold ≥ 0)
+    mins_sum = planned_eq_range["min"] + planned_debt_range["min"]
+    maxs_sum = planned_eq_range["max"] + planned_debt_range["max"]
+    if mins_sum > 100.0:
+        st.error(f"Equity Min + Debt Min = {mins_sum:.1f}% exceeds 100%. Reduce one or both.")
+    elif maxs_sum > 100.0:
+        st.error(f"Equity Max + Debt Max = {maxs_sum:.1f}% exceeds 100%. Reduce one or both.")
 
     # Tier 2: Within-Equity Cap & International Split (Equity Sleeve = 100%) — now ranges
     st.markdown("**Step B — Within-Equity Allocation (Equity Sleeve = 100%)**")
@@ -5420,7 +5603,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     within_eq_min_sum = _ranges_sum_min(planned_within_eq_range)
     within_eq_max_sum = _ranges_sum_max(planned_within_eq_range)
     is_valid_plan = (within_eq_min_sum <= 100.0 <= within_eq_max_sum)
-    existing_plan_pct = _two_tier_to_overall(planned_eq_range, planned_within_eq_range)
+    existing_plan_pct = _three_tier_to_overall(planned_eq_range, planned_debt_range, planned_within_eq_range)
     # Normalize plan midpoints to sum to exactly 100% (Large Cap first, then Mid Cap)
     existing_plan_pct_mid = _normalize_plan_midpoints(existing_plan_pct)
 
@@ -5433,25 +5616,10 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         )
     with c_save:
         st.markdown("")
-        plan_label = st.text_input(
-            "Plan name",
-            value=st.session_state.get(f"mf_plan_label_{person_scope}", "Default"),
-            key=f"mf_plan_label_input_{person_scope}",
-            help="Name for this saved allocation plan",
+        st.caption(
+            "Target-allocation weights are now saved together with the computed advice "
+            "under 'Save Overall Plan' below (single plan to refer back to)."
         )
-        st.session_state[f"mf_plan_label_{person_scope}"] = plan_label
-        if st.button("Save Existing Plan", key="save_existing_plan_btn", use_container_width=True):
-            if not is_valid_plan:
-                st.warning(
-                    f"Within-Equity min sum {within_eq_min_sum}% / max sum {within_eq_max_sum}% must bracket 100.0%. Adjust ranges before saving."
-                )
-            else:
-                try:
-                    save_allocation_plan(person_scope, plan_label, existing_plan_pct, datetime.now(UTC).isoformat())
-                except TypeError:
-                    save_allocation_plan(person_scope, plan_label, existing_plan_pct)
-                st.success(f"Saved MF two-tier exposure plan (ranges) for {person_scope}!")
-                st.rerun()
     with c_use:
         st.markdown("")
         if st.button(
@@ -5518,6 +5686,84 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         )
     else:
         st.caption("No active SIPs/STPs inferred — the plan uses your current position (12-month projection equals today's actuals).")
+
+    # ===================================================================
+    # Load Overall Plan — restore a previously saved snapshot (Step 1 tax
+    # harvesting + rebalancing, Step 2 STP advice, Step 3 lumpsum inputs)
+    # so it can be referred to later without recalculating.
+    # ===================================================================
+    _ov_saved_plans = [
+        p for p in list_saved_plans(person_scope) if str(p.get("plan_type", "")).lower() == "full"
+    ]
+    _ov_loaded = st.session_state.get("sec2_overall_plan_loaded")
+    if _ov_loaded:
+        _ov_cx, _ov_cy = st.columns([0.7, 0.3])
+        with _ov_cx:
+            st.info(
+                f"📋 Showing saved overall plan '**{_ov_loaded['label']}**' "
+                f"(saved {str(_ov_loaded.get('saved_at') or '')[:10]}). "
+                "Step 1 / Step 2 advice is displayed as-saved, not recalculated."
+            )
+        with _ov_cy:
+            st.markdown("")
+    elif _ov_saved_plans:
+        _ov_c1, _ov_c2 = st.columns([0.6, 0.4])
+        with _ov_c1:
+            _ov_plan_options = {p["plan_label"]: p["id"] for p in _ov_saved_plans}
+            _ov_selected_label = st.selectbox(
+                "Load Overall Plan (saved STP + tax harvest + rebalance)",
+                ["— None —"] + list(_ov_plan_options.keys()),
+                key="sec2_load_overall_plan_select",
+                help="Restore a previously saved overall plan. The saved Step 1 / Step 2 advice is shown as-is without recalculating.",
+            )
+        with _ov_c2:
+            st.markdown("")
+            if st.button(
+                "Apply Saved Overall Plan",
+                key="sec2_apply_overall_plan_btn",
+                use_container_width=True,
+                disabled=not _ov_selected_label or _ov_selected_label == "— None —",
+            ):
+                _ov_pid = _ov_plan_options.get(_ov_selected_label)
+                if _ov_pid:
+                    _ov_saved = load_saved_plan(_ov_pid)
+                    if _ov_saved:
+                        _ov_data = _ov_saved.get("plan_data", {}) or {}
+                        if _ov_data.get("outputs", {}).get("step1"):
+                            st.session_state["sec2_step1_snapshot"] = _ov_data["outputs"]["step1"]
+                            st.session_state["sec2_show_step1"] = True
+                            st.session_state["sec2_show_step2"] = False
+                            st.session_state["sec2_show_step3"] = False
+                        if _ov_data.get("outputs", {}).get("step2"):
+                            st.session_state["sec2_step2_snapshot"] = _ov_data["outputs"]["step2"]
+                            st.session_state["sec2_show_step2"] = True
+                        _ov_in = _ov_data.get("inputs", {}) or {}
+                        st.session_state["sec2_lumpsum_amount"] = float(_ov_in.get("lumpsum_amount", 0.0) or 0.0)
+                        st.session_state["sec2_lumpsum_person"] = str(_ov_in.get("lumpsum_person", "") or "").lower()
+                        st.session_state["sec2_lumpsum_duration_mo"] = int(_ov_in.get("stp_duration_months", 12) or 12)
+                        # Restore saved target-allocation weights so Step A / Step B sliders
+                        # reflect the saved plan on rerun (initialisation only runs when
+                        # the key is absent, so a set value survives into the slider widgets).
+                        _ov_ta = _ov_data.get("target_allocation") or {}
+                        if _ov_ta.get("eq_range"):
+                            st.session_state["mf_eq_range"] = _ov_ta["eq_range"]
+                        if _ov_ta.get("debt_range"):
+                            st.session_state["mf_debt_range"] = _ov_ta["debt_range"]
+                        if _ov_ta.get("within_eq_range"):
+                            st.session_state["mf_within_eq_range"] = _ov_ta["within_eq_range"]
+                        st.session_state["sec2_overall_plan_loaded"] = {
+                            "id": _ov_pid,
+                            "label": _ov_selected_label,
+                            "person_scope": _ov_saved.get("person_scope"),
+                            "saved_at": _ov_data.get("saved_at"),
+                        }
+                        st.success(
+                            f"Overall plan '{_ov_selected_label}' loaded. Targets and saved Step 1 / Step 2 "
+                            "advice are restored without recalculating."
+                        )
+                        st.rerun()
+    else:
+        st.caption("No saved overall plans yet. Run Step 1 / Step 2 (and Step 3), then save the plan below.")
 
     # ===================================================================
     # STEP 1: Immediate Rebalance & Tax Harvesting (current drift only)
@@ -5636,20 +5882,58 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         st.session_state["sec2_show_step3"] = True
 
     if st.session_state.get("sec2_show_step1") and is_valid_plan:
-        rebal_rows, rebal_sum, harvest_rows = _build_tax_aware_rebalance_plan(
-            rows,
-            actual_exp_mv,
-            existing_plan_pct,
-            total_mf,
-            ltcg_exempt_limit=1_25_000.0,
-            projected_exp_mv=projected_exp_mv,
-            sip_stp_flow=monthly_flow_by_bucket,
-            stp_flow_by_bucket=stp_flow_by_bucket,
-            ctx=ctx,
-            mf_txs=mf_txs,
-            end_date=_target_date,
-            use_projected=False,  # Engine 1: immediate tax harvesting on current drift only
-        )
+        _s1_saved = st.session_state.get("sec2_step1_snapshot")
+        if _s1_saved:
+            # --- Render from saved snapshot (no recalculation) ---
+            rebal_rows = _s1_saved["rebal_rows"]
+            rebal_sum = _s1_saved["rebal_sum"]
+            harvest_rows = _s1_saved["harvest_rows"]
+            redeploy_rows = _s1_saved.get("redeploy_rows")
+            if not redeploy_rows:
+                _s1_person = getattr(getattr(ctx, "filters", None), "person_name", None) or ""
+                redeploy_rows = _build_same_person_redeploy_plan(
+                    harvest_rows, rows, actual_exp_mv, existing_plan_pct, total_mf, _s1_person, mf_txs=mf_txs
+                )
+        else:
+            # --- Live computation ---
+            rebal_rows, rebal_sum, harvest_rows = _build_tax_aware_rebalance_plan(
+                rows,
+                actual_exp_mv,
+                existing_plan_pct,
+                total_mf,
+                ltcg_exempt_limit=1_25_000.0,
+                projected_exp_mv=projected_exp_mv,
+                sip_stp_flow=monthly_flow_by_bucket,
+                stp_flow_by_bucket=stp_flow_by_bucket,
+                ctx=ctx,
+                mf_txs=mf_txs,
+                end_date=_target_date,
+                use_projected=False,  # Engine 1: immediate tax harvesting on current drift only
+            )
+            _s1_person = getattr(getattr(ctx, "filters", None), "person_name", None) or ""
+            redeploy_rows = _build_same_person_redeploy_plan(
+                harvest_rows, rows, actual_exp_mv, existing_plan_pct, total_mf, _s1_person, mf_txs=mf_txs
+            )
+            st.session_state["sec2_step1_snapshot"] = {
+                "rebal_rows": rebal_rows,
+                "rebal_sum": rebal_sum,
+                "harvest_rows": harvest_rows,
+                "redeploy_rows": redeploy_rows,
+                "saved_at": datetime.now(UTC).isoformat(),
+            }
+
+        # --- Remove Gold completely from Step 1 (user does not want gold lumpsum) ---
+        rebal_rows = [r for r in (rebal_rows or []) if str(r.get("Exposure Bucket", "")) != "Gold"]
+        redeploy_rows = [
+            r for r in (redeploy_rows or [])
+            if str(r.get("Buy Bucket", "")) != "Gold" and str(r.get("Sell Bucket", "")) != "Gold"
+        ]
+        rebal_sum = {
+            "total_tax_free_sell": round(sum(float(r.get("Tax-Free Sell ₹", 0) or 0) for r in rebal_rows), 0),
+            "total_est_ltcg": round(sum(float(r.get("Est. LTCG ₹", 0) or 0) for r in rebal_rows), 0),
+            "total_fresh_buy": round(sum(float(r.get("Fresh Buy / SIP ₹", 0) or 0) for r in rebal_rows), 0),
+            "ltcg_limit": 1_25_000.0,
+        }
         st.markdown("###### Step 1 · Immediate Rebalance & Tax Harvesting (Current Drift Only)")
         st.caption(
             "Drift/actions measured against current position (not projected).  "
@@ -5668,10 +5952,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             "Each sell is paired with a buy in an underweight bucket held by the same person.  "
             "If no eligible underweight target fund exists, shows 'Hold cash / manual review'."
         )
-        person_name = getattr(getattr(ctx, "filters", None), "person_name", None) or ""
-        redeploy_rows = _build_same_person_redeploy_plan(
-            harvest_rows, rows, actual_exp_mv, existing_plan_pct, total_mf, person_name, mf_txs=mf_txs
-        )
+
         if redeploy_rows:
             ui.safe_dataframe(pd.DataFrame(redeploy_rows), empty_message="No redeploy actions needed.")
             total_deploy = sum(float(r.get("Deploy ₹") or 0) for r in redeploy_rows)
@@ -5744,6 +6025,8 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 "Target Max %": round(float(_rng["max"]), 1),
                 "Status": _status,
             })
+        # --- Remove Gold from projected summary (user does not want gold lumpsum) ---
+        proj_summary_rows = [r for r in proj_summary_rows if r.get("Bucket") != "Gold"]
         st.markdown(f"###### Projected 12-Month Allocation vs Target — {person_scope}")
         if proj_summary_rows:
             _t1_df = pd.DataFrame(proj_summary_rows)
@@ -5761,14 +6044,24 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         ui.safe_dataframe(proj_summary_rows_with_total, empty_message="No projected exposure data.")
 
         # ---- STP adjustment recommendations ----
-        stp_adj = _compute_stp_adjustments(
-            rows,
-            stp_entries,
-            _db_projected_exp_pct if _saved_stp_overrides else projected_exp_pct,
-            existing_plan_pct,
-            _db_denom if _saved_stp_overrides else _proj_total,
-            stp_overrides=_saved_stp_overrides,  # Engine 2: overrides drive current STP
-        )
+        _s2_saved = st.session_state.get("sec2_step2_snapshot")
+        if _s2_saved:
+            # --- Render from saved snapshot (no recalculation) ---
+            stp_adj = list(_s2_saved["stp_adj"])
+        else:
+            # --- Live computation ---
+            stp_adj = _compute_stp_adjustments(
+                rows,
+                stp_entries,
+                _db_projected_exp_pct if _saved_stp_overrides else projected_exp_pct,
+                existing_plan_pct,
+                _db_denom if _saved_stp_overrides else _proj_total,
+                stp_overrides=_saved_stp_overrides,  # Engine 2: overrides drive current STP
+            )
+            st.session_state["sec2_step2_snapshot"] = {
+                "stp_adj": stp_adj,
+                "saved_at": datetime.now(UTC).isoformat(),
+            }
         st.markdown(
             f"###### STP Adjustment Recommendations (to land inside target range in 12 months) — {person_scope}"
         )
@@ -6388,6 +6681,23 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 else:
                     _unallocated_excess = _excess_pool
 
+            # --- 25% cap on Gold lumpsum allocation ---
+            _gold_alloc = _new_flow_by_bucket.get("Gold", 0.0)
+            _total_nondebt_alloc = sum(_new_flow_by_bucket[b] for b in _non_debt_buckets)
+            if _total_nondebt_alloc > 0 and _gold_alloc > 0.25 * _total_nondebt_alloc + 1.0:
+                _gold_cap = 0.25 * _total_nondebt_alloc
+                _excess_gold = _gold_alloc - _gold_cap
+                _new_flow_by_bucket["Gold"] = _gold_cap
+                # Re-distribute excess to other non-debt buckets pro-rata
+                _other_buckets = [b for b in _non_debt_buckets if b != "Gold"]
+                _other_alloc_sum = sum(_new_flow_by_bucket[b] for b in _other_buckets)
+                if _other_alloc_sum > 0 and _excess_gold > 0:
+                    for _b in _other_buckets:
+                        if _new_flow_by_bucket[_b] <= 0:
+                            continue
+                        _share = _new_flow_by_bucket[_b] / _other_alloc_sum
+                        _new_flow_by_bucket[_b] = round(_new_flow_by_bucket[_b] + _excess_gold * _share, 2)
+
             # --- 3A: Debt / Arbitrage parking & remaining balance ---
             _park_rows = []
             _total_eff_out = sum(x[3] for x in _debt_candidates) or 1.0
@@ -6522,6 +6832,17 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                     and float(r.get("market_value") or 0.0) > 0
                 ]
                 if not _bucket_funds:
+                    # No actual fund in this bucket — add placeholder row (e.g., Gold Fund)
+                    if _b == "Gold":
+                        _stp_fund_rows.append({
+                            "Person": _ls_person or person_scope,
+                            "Bucket": "Gold",
+                            "Scheme": "Gold Fund (placeholder)",
+                            "Current ₹": _k(0.0),
+                            "Excluded": "No",
+                            f"Suggested STP ({_ls_dur}m) ₹": _k(_bucket_new_flow),
+                            "Monthly STP ₹/mo": _k(_bucket_new_flow / _ls_dur),
+                        })
                     continue
                 _total_mv = sum(float(r.get("market_value") or 0.0) for r in _bucket_funds)
                 for _rf in _bucket_funds:
@@ -6703,6 +7024,135 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                     )
                 else:
                     st.info("No lumpsum deployments recorded in the last 365 days.")
+
+    # ===================================================================
+    # Save Overall Plan — snapshot of Step 1 (tax harvesting + rebalancing),
+    # Step 2 (STP advice) and Step 3 (lumpsum inputs) for later reference.
+    # ===================================================================
+    st.markdown("---")
+    st.markdown("#### 💾 Save Overall Plan for Future Reference")
+    st.caption(
+        "Stores the currently displayed Step 1 / Step 2 / Step 3 advice as a dated snapshot "
+        "you can reload under 'Load Overall Plan' instead of recalculating."
+    )
+    _sv_c1, _sv_c2, _sv_c3 = st.columns([0.34, 0.33, 0.33])
+    with _sv_c1:
+        _sv_plan_label = st.text_input(
+            "Plan name",
+            value=st.session_state.get("sec2_overall_plan_label", "My MF Plan"),
+            key="sec2_overall_plan_label_input",
+            help="Name to identify this saved plan.",
+        )
+        st.session_state["sec2_overall_plan_label"] = _sv_plan_label
+    with _sv_c2:
+        _sv_has_data = bool(
+            st.session_state.get("sec2_step1_snapshot")
+            or st.session_state.get("sec2_step2_snapshot")
+            or float(st.session_state.get("sec2_lumpsum_amount", 0.0) or 0.0) > 0
+        )
+        st.markdown("")
+        if st.button(
+            "Save Overall Plan",
+            key="sec2_save_overall_plan_btn",
+            use_container_width=True,
+            type="primary",
+            disabled=not _sv_has_data,
+            help="Saves the displayed Step 1 tax-harvest/rebalance plan, Step 2 STP advice and Step 3 lumpsum inputs.",
+        ):
+            _sv_plan_data = {
+                "schema_version": 1,
+                "saved_at": datetime.now(UTC).isoformat(),
+                "person_scope": person_scope,
+                "target_date": str(_target_date),
+                "target_allocation": {
+                    "eq_range": st.session_state.get("mf_eq_range"),
+                    "debt_range": st.session_state.get("mf_debt_range"),
+                    "within_eq_range": st.session_state.get("mf_within_eq_range"),
+                    "existing_plan_pct": existing_plan_pct,
+                    "existing_plan_pct_mid": existing_plan_pct_mid,
+                    "is_valid_plan": bool(is_valid_plan),
+                },
+                "inputs": {
+                    "lumpsum_amount": float(st.session_state.get("sec2_lumpsum_amount", 0.0) or 0.0),
+                    "lumpsum_person": str(st.session_state.get("sec2_lumpsum_person", "") or "").strip().lower(),
+                    "stp_duration_months": int(st.session_state.get("sec2_lumpsum_duration_mo", 12) or 12),
+                },
+                "context": {
+                    "total_mf": float(total_mf or 0.0),
+                    "actual_exp_mv": actual_exp_mv,
+                    "actual_exp_pct": actual_exp_pct,
+                    "existing_plan_pct": existing_plan_pct,
+                    "existing_plan_pct_mid": existing_plan_pct_mid,
+                    "is_valid_plan": bool(is_valid_plan),
+                    "projected_exp_mv": projected_exp_mv,
+                    "projected_exp_pct": projected_exp_pct,
+                    "sip_monthly": float(_sip_monthly or 0.0),
+                    "stp_monthly": float(_stp_monthly or 0.0),
+                },
+                "outputs": {
+                    "step1": st.session_state.get("sec2_step1_snapshot") or {},
+                    "step2": st.session_state.get("sec2_step2_snapshot") or {},
+                    "step3": {
+                        "retained_debt_lumpsum": float(_retained_debt_lumpsum)
+                        if "_retained_debt_lumpsum" in locals()
+                        else 0.0,
+                        "excess_stp_pool_dur": float(_excess_stp_pool_dur)
+                        if "_excess_stp_pool_dur" in locals()
+                        else 0.0,
+                        "stp_pool_mo": float(_stp_pool_mo) if "_stp_pool_mo" in locals() else 0.0,
+                        "unallocated_excess": float(_unallocated_excess)
+                        if "_unallocated_excess" in locals()
+                        else 0.0,
+                        "park_rows": _park_rows if "_park_rows" in locals() else [],
+                        "c3_rows": _c3_rows if "_c3_rows" in locals() else [],
+                        "eq_targets": _eq_targets if "_eq_targets" in locals() else [],
+                        "stp_fund_rows": _stp_fund_rows if "_stp_fund_rows" in locals() else [],
+                    },
+                },
+            }
+            _sv_new_id = save_saved_plan(person_scope, _sv_plan_label, "full", _sv_plan_data)
+            # Also persist the strategic target-allocation weights to the allocation-plan
+            # store so "Use Existing Plan for Rebalancing" keeps working with this label.
+            _sv_alloc_ok = True
+            try:
+                save_allocation_plan(person_scope, _sv_plan_label, existing_plan_pct)
+            except TypeError:
+                save_allocation_plan(person_scope, _sv_plan_label, existing_plan_pct)
+            except Exception:  # noqa: BLE001
+                _sv_alloc_ok = False
+            if _sv_new_id > 0 and _sv_alloc_ok:
+                st.success(
+                    f"Overall plan '{_sv_plan_label}' saved for {person_scope}! "
+                    "Load it anytime under 'Load Overall Plan' to view targets and advice without recalculating."
+                )
+                st.rerun()
+            elif _sv_new_id > 0:
+                st.warning(
+                    f"Overall plan '{_sv_plan_label}' saved (advice + inputs), but target-allocation "
+                    "weights could not be persisted."
+                )
+                st.rerun()
+            else:
+                st.error("Failed to save overall plan. Please try again.")
+    with _sv_c3:
+        st.markdown("")
+        _sv_loaded = st.session_state.get("sec2_overall_plan_loaded")
+        if st.button(
+            "Clear saved plan & recalculate",
+            key="sec2_clear_overall_plan_btn",
+            use_container_width=True,
+            disabled=not (
+                st.session_state.get("sec2_step1_snapshot")
+                or st.session_state.get("sec2_step2_snapshot")
+                or _sv_loaded
+            ),
+            help="Drops the saved snapshot so the next render recomputes Step 1 / Step 2 from current data.",
+        ):
+            st.session_state.pop("sec2_step1_snapshot", None)
+            st.session_state.pop("sec2_step2_snapshot", None)
+            st.session_state.pop("sec2_overall_plan_loaded", None)
+            st.success("Saved plan cleared. Next render recalculates from current data.")
+            st.rerun()
 
     # ===================================================================
     # STAGE 2: Investor Profile & Context Inputs (MF-Only)
