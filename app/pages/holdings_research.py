@@ -5843,6 +5843,9 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                             st.session_state["mf_debt_range"] = _ov_ta["debt_range"]
                         if _ov_ta.get("within_eq_range"):
                             st.session_state["mf_within_eq_range"] = _ov_ta["within_eq_range"]
+                        # Remember selected persons so the init block doesn't pop
+                        # the just-restored ranges on rerun.
+                        st.session_state["mf_prev_selected_persons"] = _selected_persons
                         st.session_state["sec2_overall_plan_loaded"] = {
                             "id": _ov_pid,
                             "label": _ov_selected_label,
