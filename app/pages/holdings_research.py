@@ -4992,6 +4992,15 @@ def _build_tax_aware_rebalance_plan(
             sell_target = {b: float(sells_by_bucket.get(b, 0.0)) for b in equity_overweight}
             # Aggregate by scheme so each fund appears once with total one-time harvest
             harvest_agg: dict[str, dict] = {}
+            print(f"[harvest-debug] candidates count={len(candidates)} remaining_ltcg_start={remaining_ltcg_total:.0f}")
+            for lot in candidates[:20]:
+                print(f"[harvest-debug] candidate scheme={lot.get('scheme_name')} bucket={lot.get('bucket')} "
+                      f"nav={lot.get('nav')} units={lot.get('units')} gpu={lot.get('gain_per_unit')} "
+                      f"lot_gain={lot.get('gain_if_redeemed')} holding_years={lot.get('holding_years')}")
+            if len(candidates) > 20:
+                print(f"[harvest-debug] ... and {len(candidates) - 20} more candidates")
+            # Also print sell_target to see what drift amounts are
+            print(f"[harvest-debug] sell_target={ {k: round(v,2) for k,v in sell_target.items()} }")
             for lot in candidates:
                 b = lot["bucket"]
                 if sell_target.get(b, 0.0) <= 0 or remaining_ltcg_total <= 0:
@@ -5014,6 +5023,12 @@ def _build_tax_aware_rebalance_plan(
                     continue
                 proceeds = redeem_units * nav
                 gain = redeem_units * gpu
+                print(
+                    f"[harvest-debug] scheme={scheme} bucket={b} nav={nav:.2f} units={units:.4f} "
+                    f"gpu={gpu:.4f} lot_proceeds={lot_proceeds:.0f} lot_gain={lot_gain:.0f} "
+                    f"target_amt={target_amt:.0f} remaining_ltcg={remaining_ltcg_total:.0f} "
+                    f"redeem_units={redeem_units:.4f} proceeds={proceeds:.0f} gain={gain:.0f}"
+                )
                 sell_target[b] -= proceeds
                 remaining_ltcg_total -= gain
                 scheme = lot.get("scheme_name") or lot.get("scheme_code")
