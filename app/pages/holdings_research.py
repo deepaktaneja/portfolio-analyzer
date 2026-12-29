@@ -4990,11 +4990,6 @@ def _build_tax_aware_rebalance_plan(
             # compete for the same pool, lowest gain-per-unit first.
             remaining_ltcg_total = float(ltcg_exempt_limit)
             sell_target = {b: float(sells_by_bucket.get(b, 0.0)) for b in equity_overweight}
-            print(
-                f"[bucket-debug] equity_overweight={sorted(equity_overweight)} "
-                f"sell_target={ {k: round(v,2) for k,v in sell_target.items()} } "
-                f"ltcg_pool_total={remaining_ltcg_total:.2f}"
-            )
             # Aggregate by scheme so each fund appears once with total one-time harvest
             harvest_agg: dict[str, dict] = {}
             for lot in candidates:
@@ -5019,13 +5014,6 @@ def _build_tax_aware_rebalance_plan(
                     continue
                 proceeds = redeem_units * nav
                 gain = redeem_units * gpu
-                print(
-                    f"[lot-debug] scheme={scheme} bucket={b} units={redeem_units:.4f} "
-                    f"nav={nav:.2f} unit_cost={unit_cost:.2f} gpu={gpu:.2f} "
-                    f"proceeds={proceeds:.2f} gain={gain:.2f} "
-                    f"ltcg_pool_before={remaining_ltcg_total + gain:.2f} "
-                    f"sell_target_before={target_amt:.2f}"
-                )
                 sell_target[b] -= proceeds
                 remaining_ltcg_total -= gain
                 scheme = lot.get("scheme_name") or lot.get("scheme_code")
@@ -5044,11 +5032,6 @@ def _build_tax_aware_rebalance_plan(
                 h["Proceeds ₹"] = round(h["Proceeds ₹"] + proceeds, 0)
                 h["Gain ₹"] = round(h["Gain ₹"] + gain, 0)
             harvest_rows = list(harvest_agg.values())
-            if not harvest_rows and any(v > 0 for v in sells_by_bucket.values()):
-                print(
-                    f"[rebal-debug] all_lots={len(all_lots)} candidates={len(candidates)} "
-                    f"sells_by_bucket={sells_by_bucket} est_ltcg={est_ltcg_by_bucket}"
-                )
 
     # Fallback: if lot-level harvesting returned empty (e.g., exception or unmapped lots)
     # but bucket-level sells are non-zero, build bucket-level harvest rows so the
