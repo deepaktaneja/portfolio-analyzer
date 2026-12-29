@@ -5496,25 +5496,19 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         return None, ts
 
     _loaded_state = st.session_state.get("sec2_overall_plan_loaded") or {}
-    _saved_label = _loaded_state.get("label") or "Default"
-    # If no overall plan was loaded in this session, fall back to the most recently
-    # saved allocation plan for this person_scope so the slider inputs reflect it.
-    if _saved_label == "Default":
-        _recent_plans = list_allocation_plans(person_scope)
-        if _recent_plans:
-            _saved_label = _recent_plans[0]["plan_label"]
-    saved_weights, saved_updated_at = _parse_saved(
-        load_allocation_plan(person_scope, plan_label=_saved_label, nav_cache_mtime=_mnav_cache_mtime)
-    )
-    
-    # When auto-loading (no explicit "Apply Saved Overall Plan"), also load the
-    # full plan data from mf_saved_plan to recover the original target_allocation
-    # eq_range and within_eq_range.  Recomputing eq_range from bucket-level
-    # weights_json in mf_allocation_plan loses information because multiple
-    # (eq_range, within_eq) combinations can produce the same bucket ranges.
+    _saved_label = _loaded_state.get("label")
+    saved_weights = None
+    saved_updated_at = None
     _saved_ta_eq_range = None
     _saved_ta_within_eq_range = None
-    if _saved_label != "Default":
+    # Only load a saved plan when explicitly applied via "Apply Saved Overall Plan".
+    # On fresh page load, show current allocation (actual_exp_pct) instead.
+    if _loaded_state:
+        _saved_label = _loaded_state.get("label")
+        saved_weights, saved_updated_at = _parse_saved(
+            load_allocation_plan(person_scope, plan_label=_saved_label, nav_cache_mtime=_mnav_cache_mtime)
+        )
+        # Load full plan data from mf_saved_plan to recover original eq_range/within_eq_range
         _saved_plans = list_saved_plans(person_scope)
         for _sp in _saved_plans:
             if _sp.get("plan_label") == _saved_label:
@@ -5886,6 +5880,46 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                         st.rerun()
     else:
         st.caption("No saved overall plans yet. Run Step 1 / Step 2 (and Step 3), then save the plan below.")
+
+    # ===================================================================
+    # Delete Saved Plan
+    # ===================================================================
+    _del_saved_plans = [
+        p for p in list_saved_plans(person_scope) if str(p.get("plan_type", "")).lower() == "full"
+    ]
+    if _del_saved_plans:
+        _del_c1, _del_c2 = st.columns([0.6, 0.4])
+        with _del_c1:
+            _del_plan_options = {f"{p['plan_label']} ({p['id']})": p["id"] for p in _del_saved_plans}
+            _del_selected_label = st.selectbox(
+                "Delete saved plan",
+                ["— None —"] + list(_del_plan_options.keys()),
+                key="sec2_delete_overall_plan_select",
+                help="Select a saved plan to delete permanently.",
+            )
+        with _del_c2:
+            st.markdown("")
+            if st.button(
+                "Delete Saved Plan",
+                key="sec2_delete_overall_plan_btn",
+                use_container_width=True,
+                disabled=not _del_selected_label or _del_selected_label == "— None —",
+                type="secondary",
+            ):
+                _del_pid = _del_plan_options.get(_del_selected_label)
+                if _del_pid:
+                    delete_saved_plan(_del_pid)
+                    # If the deleted plan was the currently loaded one, clear it
+                    _ov_loaded = st.session_state.get("sec2_overall_plan_loaded")
+                    if _ov_loaded and _ov_loaded.get("id") == _del_pid:
+                        st.session_state.pop("sec2_overall_plan_loaded", None)
+                        st.session_state.pop("mf_eq_range", None)
+                        st.session_state.pop("mf_debt_range", None)
+                        st.session_state.pop("mf_within_eq_range", None)
+                        st.session_state.pop("mf_within_eq", None)
+                        st.session_state.pop("mf_prev_selected_persons", None)
+                    st.success(f"Saved plan '{_del_selected_label}' deleted.")
+                    st.rerun()
 
     # ===================================================================
     # STEP 1: Immediate Rebalance & Tax Harvesting (current drift only)
