@@ -4992,6 +4992,11 @@ def _build_tax_aware_rebalance_plan(
             sell_target = {b: float(sells_by_bucket.get(b, 0.0)) for b in equity_overweight}
             # Aggregate by scheme so each fund appears once with total one-time harvest
             harvest_agg: dict[str, dict] = {}
+            st.error(f"[DEBUG] candidates={len(candidates)}, sell_target={ {k: round(v,2) for k,v in sell_target.items()} }, remaining_ltcg_start={remaining_ltcg_total:.0f}")
+            for lot in candidates[:10]:
+                st.error(f"[DEBUG] cand: {lot.get('scheme_name')} bucket={lot.get('bucket')} nav={lot.get('nav')} units={lot.get('units')} gpu={lot.get('gain_per_unit')} lot_gain={lot.get('gain_if_redeemed')} holding_years={lot.get('holding_years')} tax_cat={lot.get('tax_category')}")
+            if len(candidates) > 10:
+                st.error(f"[DEBUG] ... and {len(candidates) - 10} more candidates")
             print(f"[harvest-debug] candidates count={len(candidates)} remaining_ltcg_start={remaining_ltcg_total:.0f}")
             for lot in candidates[:20]:
                 print(f"[harvest-debug] candidate scheme={lot.get('scheme_name')} bucket={lot.get('bucket')} "
