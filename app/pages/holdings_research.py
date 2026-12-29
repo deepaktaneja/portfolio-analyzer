@@ -4804,13 +4804,13 @@ def _build_tax_aware_rebalance_plan(
     end_date: date | None = None,
     use_projected: bool = True,
 ) -> tuple[list[dict], dict[str, float], list[dict]]:
-    """Compute a buy-biased, LTCG-capped (₹1.25L) rebalancing plan across EXPOSURE_BUCKETS.
+    """Compute a buy-biased, LTCG-capped (₹1L) rebalancing plan across EXPOSURE_BUCKETS.
 
     Engine 1 — Immediate Tax Harvesting (current drift only) when ``use_projected`` is
     ``False`` (default): drift and actions are computed against ``actual_exp_mv`` only;
     ``projected_exp_mv`` and STP flows are ignored.  Overweight buckets sell only up to
     the amount whose proportional unrealized gain stays within ``ltcg_exempt_limit``
-    (₹1.25L); underweight buckets are topped up via harvested proceeds + fresh capital.
+    (₹1L); underweight buckets are topped up via harvested proceeds + fresh capital.
 
     When ``use_projected`` is ``True`` and ``projected_exp_mv`` is supplied, drift and
     targets are computed against the projected 12-month position (current + SIP/STP flows).
@@ -4938,16 +4938,13 @@ def _build_tax_aware_rebalance_plan(
             "Target ₹": round(tgt, 0),
             "Drift ₹ (vs Target)": round(drift, 0),
             "Action": action,
-            "Tax-Free Sell ₹": round(sell_amt, 0),
-            "Buy via Harvest ₹": round(buy_harvest, 0),
-            "Fresh Buy / SIP ₹": round(fresh_buy, 0),
             "Monthly STP ₹": round(float((stp_flow_by_bucket or {}).get(b, 0.0)), 0),
             "Yearly STP ₹": round(float((stp_flow_by_bucket or {}).get(b, 0.0)) * 12, 0),
         })
 
     summary = {
         "total_tax_free_sell": round(total_harvested, 0),
-        "total_fresh_buy": round(sum(r["Fresh Buy / SIP ₹"] for r in table_rows), 0),
+        "total_fresh_buy": 0.0,
         "ltcg_limit": ltcg_exempt_limit,
     }
 
@@ -5125,7 +5122,7 @@ def _build_tax_aware_rebalance_plan(
                 # No eligible tax-free / harvestable lots in this overweight bucket.
                 action = "Hold (No Tax-Free Lot)"
             elif held_amt < 1.0:
-                action = "Sell (Within ₹1.25L LTCG)"
+                action = "Sell (Within ₹1L LTCG)"
             else:
                 action = "Partial Sell + Hold Excess (Tax Cap)"
             buy_harvest = 0.0
@@ -5148,9 +5145,6 @@ def _build_tax_aware_rebalance_plan(
             "Target ₹": round(tgt, 0),
             "Drift ₹ (vs Target)": round(drift, 0),
             "Action": action,
-            "Tax-Free Sell ₹": round(sell_amt, 0),
-            "Buy via Harvest ₹": round(buy_harvest, 0),
-            "Fresh Buy / SIP ₹": round(fresh_buy, 0),
         })
 
     summary = {
@@ -5159,7 +5153,7 @@ def _build_tax_aware_rebalance_plan(
             sum(float(r.get("Gain ₹") or 0) for r in harvest_rows) if harvest_rows else 0.0,
             0,
         ),
-        "total_fresh_buy": round(sum(r["Fresh Buy / SIP ₹"] for r in table_rows), 0),
+        "total_fresh_buy": 0.0,
         "ltcg_limit": ltcg_exempt_limit,
     }
 
@@ -6055,7 +6049,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 actual_exp_mv,
                 existing_plan_pct,
                 total_mf,
-                ltcg_exempt_limit=1_25_000.0,
+                ltcg_exempt_limit=1_00_000.0,
                 projected_exp_mv=projected_exp_mv,
                 sip_stp_flow=monthly_flow_by_bucket,
                 stp_flow_by_bucket=stp_flow_by_bucket,
@@ -6086,7 +6080,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             "total_tax_free_sell": round(sum(float(r.get("Tax-Free Sell ₹", 0) or 0) for r in rebal_rows), 0),
             "total_est_ltcg": round(sum(float(r.get("Est. LTCG ₹", 0) or 0) for r in rebal_rows), 0),
             "total_fresh_buy": round(sum(float(r.get("Fresh Buy / SIP ₹", 0) or 0) for r in rebal_rows), 0),
-            "ltcg_limit": 1_25_000.0,
+            "ltcg_limit": 1_00_000.0,
         }
         st.markdown("###### Step 1 · Immediate Rebalance & Tax Harvesting (Current Drift Only)")
         st.caption(
@@ -6096,7 +6090,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         )
         r1, r2, r3 = st.columns(3)
         r1.metric("Tax-Free Sell (LTCG Harvest)", _fmt_inr_l_cr(rebal_sum["total_tax_free_sell"]))
-        r2.metric("Est. Realized LTCG (Cap ₹1.25L)", f"₹{rebal_sum['total_est_ltcg']:,.0f}")
+        r2.metric("Est. Realized LTCG (Cap ₹1L)", f"₹{rebal_sum['total_est_ltcg']:,.0f}")
         r3.metric("Fresh Buy / SIP Required", _fmt_inr_l_cr(rebal_sum["total_fresh_buy"]))
         ui.safe_dataframe(pd.DataFrame(rebal_rows), empty_message="No rebalancing actions needed.")
 
