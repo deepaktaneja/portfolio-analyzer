@@ -5028,15 +5028,15 @@ def _build_tax_aware_rebalance_plan(
                     continue
                 proceeds = redeem_units * nav
                 gain = redeem_units * gpu
+                sell_target[b] -= proceeds
+                remaining_ltcg_total -= gain
+                scheme = lot.get("scheme_name") or lot.get("scheme_code")
                 print(
                     f"[harvest-debug] scheme={scheme} bucket={b} nav={nav:.2f} units={units:.4f} "
                     f"gpu={gpu:.4f} lot_proceeds={lot_proceeds:.0f} lot_gain={lot_gain:.0f} "
                     f"target_amt={target_amt:.0f} remaining_ltcg={remaining_ltcg_total:.0f} "
                     f"redeem_units={redeem_units:.4f} proceeds={proceeds:.0f} gain={gain:.0f}"
                 )
-                sell_target[b] -= proceeds
-                remaining_ltcg_total -= gain
-                scheme = lot.get("scheme_name") or lot.get("scheme_code")
                 if scheme not in harvest_agg:
                     harvest_agg[scheme] = {
                         "Scheme": scheme,
