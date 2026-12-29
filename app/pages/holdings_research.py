@@ -5518,6 +5518,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                     _saved_ta_eq_range = _sp_ta.get("eq_range")
                     _saved_ta_within_eq_range = _sp_ta.get("within_eq_range")
                 break
+                break
     family_weights: dict[str, float] | None = None
     if person_scope != "All people":
         family_weights, _ = _parse_saved(
@@ -5531,7 +5532,33 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     if saved_weights:
         suffix = f" (updated {saved_updated_at})" if saved_updated_at else ""
         st.success(f"Loaded saved MF exposure plan for **{person_scope}**{suffix}.")
-        base_overall = {b: saved_weights.get(b, 0.0) for b in EXPOSURE_BUCKETS}
+        # When a saved plan is loaded, use the exact target_allocation.eq_range
+        # and within_eq_range from mf_saved_plan (saved at plan creation time).
+        # Recomputing eq_range from bucket-level weights_json loses information:
+        # multiple (eq_range, within_eq) combinations can produce the same bucket
+        # ranges, so summing bucket mins/maxs (e.g. 65.1-82.4%) does NOT equal the
+        # user-set equity range (e.g. 70-75%).
+        if _saved_ta_eq_range and _saved_ta_within_eq_range:
+            st.session_state["mf_eq_range"] = _saved_ta_eq_range
+            st.session_state["mf_debt_range"] = {
+                "min": round(100.0 - _saved_ta_eq_range["max"], 1),
+                "max": round(100.0 - _saved_ta_eq_range["min"], 1),
+            }
+            st.session_state["mf_within_eq_range"] = _saved_ta_within_eq_range
+            # Reconstruct base_overall from saved within-equity ranges so Stage 1
+            # table shows correct values
+            base_overall = {}
+            for bk in EXPOSURE_BUCKETS:
+                if bk in eq_buckets:
+                    base_overall[bk] = _saved_ta_within_eq_range.get(bk, {"min": 0.0, "max": 0.0})
+                elif bk == "Debt & Arbitrage":
+                    base_overall[bk] = st.session_state["mf_debt_range"]
+                elif bk == "Gold":
+                    base_overall[bk] = st.session_state.get(
+                        "mf_gold_range", {"min": 0.0, "max": 15.0}
+                    )
+        else:
+            base_overall = {b: saved_weights.get(b, 0.0) for b in EXPOSURE_BUCKETS}
     else:
         # Only show "No saved plan" message for single person or "All people";
         # for combined multi-person selections, silently use actuals.
