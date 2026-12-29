@@ -5889,6 +5889,8 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                             st.session_state["mf_eq_range"] = _ov_ta["eq_range"]
                         if _ov_ta.get("debt_range"):
                             st.session_state["mf_debt_range"] = _ov_ta["debt_range"]
+                        if _ov_ta.get("gold_range"):
+                            st.session_state["mf_gold_range"] = _ov_ta["gold_range"]
                         if _ov_ta.get("within_eq_range"):
                             st.session_state["mf_within_eq_range"] = _ov_ta["within_eq_range"]
                         # Remember selected persons so the init block doesn't pop
@@ -7153,6 +7155,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 "target_allocation": {
                     "eq_range": st.session_state.get("mf_eq_range"),
                     "debt_range": st.session_state.get("mf_debt_range"),
+                    "gold_range": st.session_state.get("mf_gold_range"),
                     "within_eq_range": st.session_state.get("mf_within_eq_range"),
                     "existing_plan_pct": existing_plan_pct,
                     "existing_plan_pct_mid": existing_plan_pct_mid,
