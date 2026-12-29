@@ -5755,7 +5755,9 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                 )
                 st.session_state["mf_target_exposure_plan"] = dict(existing_plan_pct)
                 st.success("Existing plan mapped and set as active target for Tab 4 Rebalancing!")
-                st.rerun()
+                # No st.rerun() — avoids re-running expensive page computations
+                # (lookthrough, donut charts, etc.). Session state is already set;
+                # navigate to Tab 4 to see the mapped target allocation.
 
     # Drift Table — Equity sleeve only (within-equity %, equity = 100%).
     # Debt & Arbitrage is intentionally excluded so the table stays focused on
@@ -5931,7 +5933,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     # STEP 1: Immediate Rebalance & Tax Harvesting (current drift only)
     # ===================================================================
     if st.button(
-        "Step 1 · Immediate Rebalance & Tax Harvesting (₹1.25L LTCG Cap)",
+        "Step 1 · Immediate Rebalance & Tax Harvesting (₹1L LTCG Cap)",
         key="sec2_step1_btn",
         type="primary",
         use_container_width=True,
