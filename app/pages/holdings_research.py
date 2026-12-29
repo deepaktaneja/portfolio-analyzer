@@ -137,6 +137,21 @@ def _ranges_sum_max(ranges: dict[str, float | RangeDict]) -> float:
     return round(sum(_as_range(v)["max"] for v in ranges.values()), 1)
 
 
+def _normalize_person_scope(scope: str | None) -> str:
+    """Normalise a person_scope string so saves and loads use the same key.
+
+    Splits on common separators, sorts names alphabetically, and joins with
+    ``" + "``.  This ensures ``"deepak"``, ``"Deepak + Reema"``, and
+    ``"Reema + Deepak"`` all normalise to the same key.
+    """
+    if not scope or str(scope).strip().lower() in ("", "all people", "all"):
+        return "All people"
+    parts = re.split(r"\s*\+\s*|\s*,\s*|\s+", str(scope).strip())
+    parts = [p for p in parts if p]
+    parts.sort(key=str.lower)
+    return " + ".join(parts)
+
+
 def _mf_folder(ctx: AppContext) -> str:
     """Person-scoped MF statement folder (mirrors app/pages/portfolio.py)."""
     person = resolve_person_name(
@@ -289,21 +304,47 @@ def _allocation_plan_table(conn) -> None:
 
 
 def _load_allocation_plan_uncached(person_scope: str, plan_label: str = "Default") -> dict | None:
-    """Return saved allocation plan metadata/weights for ``person_scope``/``plan_label``, or None."""
+    """Return saved allocation plan metadata/weights for ``person_scope``/``plan_label``, or None.
+
+    Tries the exact scope first, then normalised scope, then reversed-name scope
+    as fallbacks, since historic rows may have been saved with inconsistent
+    person_scope formatting (e.g. ``"deepak"`` vs ``"Deepak + Reema"``).
+    """
     try:
         engine = get_mf_analytics_engine()
         with engine.begin() as conn:
             _allocation_plan_table(conn)
+            # Try exact scope first
             row = conn.execute(
                 sql_text(
                     "SELECT weights_json, updated_at FROM mf_allocation_plan "
                     "WHERE person_scope = :scope AND plan_label = :label"
                 ),
-                {
-                    "scope": str(person_scope or "All people"),
-                    "label": plan_label,
-                },
+                {"scope": str(person_scope or "All people"), "label": plan_label},
             ).fetchone()
+            if not row:
+                # Fallback: try normalised scope
+                norm_scope = _normalize_person_scope(person_scope)
+                if norm_scope != str(person_scope or "All people"):
+                    row = conn.execute(
+                        sql_text(
+                            "SELECT weights_json, updated_at FROM mf_allocation_plan "
+                            "WHERE person_scope = :scope AND plan_label = :label"
+                        ),
+                        {"scope": norm_scope, "label": plan_label},
+                    ).fetchone()
+            if not row:
+                # Fallback: try reversed name order (e.g. "Reema + Deepak" vs "Deepak + Reema")
+                parts = [p.strip() for p in str(person_scope or "").split(" + ") if p.strip()]
+                if len(parts) == 2:
+                    reversed_scope = " + ".join(reversed(parts))
+                    row = conn.execute(
+                        sql_text(
+                            "SELECT weights_json, updated_at FROM mf_allocation_plan "
+                            "WHERE person_scope = :scope AND plan_label = :label"
+                        ),
+                        {"scope": reversed_scope, "label": plan_label},
+                    ).fetchone()
         if not row:
             return None
         return {"weights_json": row[0], "updated_at": row[1]}
@@ -327,7 +368,11 @@ def load_allocation_plan(
 
 
 def list_allocation_plans(person_scope: str) -> list[dict]:
-    """Return list of {plan_label, updated_at} for all saved plans of ``person_scope``."""
+    """Return list of {plan_label, updated_at} for all saved plans of ``person_scope``.
+
+    Falls back to normalised and reversed scope if exact match yields no rows,
+    since historic rows may have inconsistent person_scope formatting.
+    """
     try:
         engine = get_mf_analytics_engine()
         with engine.begin() as conn:
@@ -339,6 +384,33 @@ def list_allocation_plans(person_scope: str) -> list[dict]:
                 ),
                 {"scope": str(person_scope or "All people")},
             ).fetchall()
+        if not rows:
+            # Fallback: try normalised scope
+            norm_scope = _normalize_person_scope(person_scope)
+            if norm_scope != str(person_scope or "All people"):
+                with engine.begin() as conn:
+                    _allocation_plan_table(conn)
+                    rows = conn.execute(
+                        sql_text(
+                            "SELECT plan_label, updated_at FROM mf_allocation_plan "
+                            "WHERE person_scope = :scope ORDER BY updated_at DESC"
+                        ),
+                        {"scope": norm_scope},
+                    ).fetchall()
+        if not rows:
+            # Fallback: try reversed name order
+            parts = [p.strip() for p in str(person_scope or "").split(" + ") if p.strip()]
+            if len(parts) == 2:
+                reversed_scope = " + ".join(reversed(parts))
+                with engine.begin() as conn:
+                    _allocation_plan_table(conn)
+                    rows = conn.execute(
+                        sql_text(
+                            "SELECT plan_label, updated_at FROM mf_allocation_plan "
+                            "WHERE person_scope = :scope ORDER BY updated_at DESC"
+                        ),
+                        {"scope": reversed_scope},
+                    ).fetchall()
         return [{"plan_label": r[0], "updated_at": r[1]} for r in rows]
     except Exception:  # noqa: BLE001
         return []
@@ -356,6 +428,7 @@ def save_allocation_plan(
     as-is (they are already JSON-serialisable dicts).
     """
     try:
+        person_scope = _normalize_person_scope(person_scope)
         engine = get_mf_analytics_engine()
         ts = updated_at or datetime.now(UTC).isoformat()
         serialisable = {}
@@ -380,6 +453,7 @@ def save_allocation_plan(
                     "updated_at": ts,
                 },
             )
+        load_allocation_plan.clear()  # Invalidate Streamlit cache so next read gets fresh weights
     except Exception:  # noqa: BLE001
         pass
 
@@ -387,6 +461,7 @@ def save_allocation_plan(
 def delete_allocation_plan(person_scope: str, plan_label: str = "Default") -> None:
     """Remove saved allocation plan for ``person_scope``/``plan_label``."""
     try:
+        person_scope = _normalize_person_scope(person_scope)
         engine = get_mf_analytics_engine()
         with engine.begin() as conn:
             _allocation_plan_table(conn)
@@ -399,6 +474,7 @@ def delete_allocation_plan(person_scope: str, plan_label: str = "Default") -> No
                     "label": plan_label,
                 },
             )
+        load_allocation_plan.clear()  # Invalidate Streamlit cache so next read gets fresh weights
     except Exception:  # noqa: BLE001
         pass
 
@@ -487,6 +563,7 @@ def save_saved_plan(
     Returns the new/updated row id, or -1 on failure.
     """
     try:
+        person_scope = _normalize_person_scope(person_scope)
         engine = get_mf_analytics_engine()
         ts = updated_at or datetime.now(UTC).isoformat()
         with engine.begin() as conn:
@@ -520,6 +597,7 @@ def save_saved_plan(
 def list_saved_plans(person_scope: str) -> list[dict]:
     """Return list of saved plans for ``person_scope``."""
     try:
+        person_scope = _normalize_person_scope(person_scope)
         engine = get_mf_analytics_engine()
         with engine.begin() as conn:
             _saved_plan_table(conn)
@@ -600,6 +678,7 @@ def save_lumpsum_deployment(
 ) -> int:
     """Record an actual/planned lumpsum deployment for audit history."""
     try:
+        person_scope = _normalize_person_scope(person_scope)
         engine = get_mf_analytics_engine()
         ts = datetime.now(UTC).isoformat()
         with engine.begin() as conn:
@@ -632,6 +711,7 @@ def save_lumpsum_deployment(
 def load_lumpsum_deployments(person_scope: str, days: int = 365) -> list[dict]:
     """Return lumpsum deployments for ``person_scope`` within the last ``days`` days."""
     try:
+        person_scope = _normalize_person_scope(person_scope)
         engine = get_mf_analytics_engine()
         with engine.begin() as conn:
             _lumpsum_deployment_table(conn)
@@ -3517,12 +3597,12 @@ def _overall_to_two_tier(overall_weights: dict[str, float | RangeDict]) -> tuple
         within_eq: dict[str, RangeDict] = {}
         for b in eq_buckets:
             r = _as_range(overall_weights.get(b, 0.0))
-            if eq_max > 0:
-                wmin = round(r["min"] / eq_max * 100.0, 1)
+            if eq_min > 0:
+                wmin = round(r["min"] / eq_min * 100.0, 1)
             else:
                 wmin = 0.0
-            if eq_min > 0:
-                wmax = round(r["max"] / eq_min * 100.0, 1)
+            if eq_max > 0:
+                wmax = round(r["max"] / eq_max * 100.0, 1)
             else:
                 wmax = 0.0
             within_eq[b] = {"min": max(0.0, min(100.0, wmin)), "max": max(0.0, min(100.0, wmax))}
@@ -3586,16 +3666,18 @@ def _two_tier_to_overall(target_eq_pct: float | RangeDict, within_eq_pct: dict[s
 def _three_tier_to_overall(
     target_eq_range: dict[str, float],
     target_debt_range: dict[str, float],
+    target_gold_range: dict[str, float],
     within_eq_pct: dict[str, float | RangeDict],
 ) -> dict[str, RangeDict]:
-    """Combine (equity range, debt range, within-equity 100%) into overall EXPOSURE_BUCKETS weights/ranges.
+    """Combine (equity range, debt range, gold range, within-equity 100%) into overall EXPOSURE_BUCKETS weights/ranges.
 
-    Produces a 3-way asset-class split: Equity (split across Large/Mid/Small/International
-    via within_eq), Debt & Arbitrage, and Gold (the remainder after Equity + Debt).
+    Produces a 4-way asset-class split: Equity (split across Large/Mid/Small/International
+    via within_eq), Debt & Arbitrage, and Gold — each as independent user-set ranges.
 
     Args:
         target_eq_range: {"min": x, "max": y} equity % of portfolio
         target_debt_range: {"min": x, "max": y} debt % of portfolio
+        target_gold_range: {"min": x, "max": y} gold % of portfolio
         within_eq_pct: {bucket: value-or-range} within-equity splits summing to 100%
 
     Returns:
@@ -3607,10 +3689,7 @@ def _three_tier_to_overall(
 
     eq_r = _as_range(target_eq_range)
     debt_r = _as_range(target_debt_range)
-
-    # Gold = remainder after Equity + Debt
-    gold_min = round(max(0.0, 100.0 - eq_r["max"] - debt_r["max"]), 1)
-    gold_max = round(max(0.0, 100.0 - eq_r["min"] - debt_r["min"]), 1)
+    gold_r = _as_range(target_gold_range)
 
     overall: dict[str, RangeDict] = {}
     for b in eq_buckets:
@@ -3624,8 +3703,8 @@ def _three_tier_to_overall(
         "max": round(debt_r["max"], 1),
     }
     overall["Gold"] = {
-        "min": round(gold_min, 1),
-        "max": round(gold_max, 1),
+        "min": round(gold_r["min"], 1),
+        "max": round(gold_r["max"], 1),
     }
     return overall
 
@@ -4716,7 +4795,7 @@ def _build_tax_aware_rebalance_plan(
     actual_exp_mv: dict[str, float],
     target_exp_pct: dict[str, float | RangeDict],
     total_mf: float,
-    ltcg_exempt_limit: float = 1_25_000.0,
+    ltcg_exempt_limit: float = 1_00_000.0,
     projected_exp_mv: dict[str, float] | None = None,
     sip_stp_flow: dict[str, float] | None = None,
     stp_flow_by_bucket: dict[str, float] | None = None,
@@ -4766,14 +4845,7 @@ def _build_tax_aware_rebalance_plan(
             bucket_mv_sum["Gold"] += mv
             bucket_gain_sum["Gold"] += gain
 
-    gain_ratio = {
-        b: (bucket_gain_sum[b] / bucket_mv_sum[b]) if bucket_mv_sum[b] > 0 else 0.15
-        for b in EXPOSURE_BUCKETS
-    }
-
-    remaining_ltcg_budget = float(ltcg_exempt_limit)
     sells_by_bucket = {b: 0.0 for b in EXPOSURE_BUCKETS}
-    est_ltcg_by_bucket = {b: 0.0 for b in EXPOSURE_BUCKETS}
     drifts = {}
     target_mvs = {}
 
@@ -4812,21 +4884,12 @@ def _build_tax_aware_rebalance_plan(
     # latter has a lower gain ratio.
     overweight_buckets = sorted(
         [b for b in EXPOSURE_BUCKETS if drifts[b] < -1.0],
-        key=lambda k: (drifts[k], gain_ratio[k]),
+        key=lambda k: drifts[k],
     )
+    # No bucket-level LTCG capping — sell targets are full drift amounts;
+    # actual LTCG-capped redemption is decided at fund level below.
     for b in overweight_buckets:
-        overweight_amt = abs(drifts[b])
-        gr = gain_ratio[b]
-        if gr <= 0.001:
-            sell_amt = overweight_amt
-            ltcg_used = 0.0
-        else:
-            max_tax_free_sell = remaining_ltcg_budget / gr
-            sell_amt = min(overweight_amt, max_tax_free_sell)
-            ltcg_used = sell_amt * gr
-        sells_by_bucket[b] = round(sell_amt, 0)
-        est_ltcg_by_bucket[b] = round(ltcg_used, 0)
-        remaining_ltcg_budget = max(0.0, remaining_ltcg_budget - ltcg_used)
+        sells_by_bucket[b] = round(abs(drifts[b]), 0)
 
     total_harvested = sum(sells_by_bucket.values())
     underweight_buckets = [b for b in EXPOSURE_BUCKETS if drifts[b] > 1.0]
@@ -4853,14 +4916,9 @@ def _build_tax_aware_rebalance_plan(
             action = "Within Range (No Trade)"
         elif drift < -1.0:
             sell_amt = sells_by_bucket[b]
-            held_amt = max(0.0, abs(drift) - sell_amt)
-            action = (
-                "Sell (Within ₹1.25L LTCG)"
-                if held_amt < 1.0
-                else "Partial Sell + Hold Excess (Tax Cap)"
-            )
             buy_harvest = 0.0
             fresh_buy = 0.0
+            action = "Sell (Within ₹1L LTCG)"
         elif drift > 1.0:
             share = (drift / total_underweight) if total_underweight > 0 else 0.0
             buy_harvest = min(drift, total_harvested * share)
@@ -4881,7 +4939,6 @@ def _build_tax_aware_rebalance_plan(
             "Drift ₹ (vs Target)": round(drift, 0),
             "Action": action,
             "Tax-Free Sell ₹": round(sell_amt, 0),
-            "Est. LTCG ₹": round(est_ltcg_by_bucket[b], 0),
             "Buy via Harvest ₹": round(buy_harvest, 0),
             "Fresh Buy / SIP ₹": round(fresh_buy, 0),
             "Monthly STP ₹": round(float((stp_flow_by_bucket or {}).get(b, 0.0)), 0),
@@ -4890,7 +4947,6 @@ def _build_tax_aware_rebalance_plan(
 
     summary = {
         "total_tax_free_sell": round(total_harvested, 0),
-        "total_est_ltcg": round(sum(est_ltcg_by_bucket.values()), 0),
         "total_fresh_buy": round(sum(r["Fresh Buy / SIP ₹"] for r in table_rows), 0),
         "ltcg_limit": ltcg_exempt_limit,
     }
@@ -4933,13 +4989,20 @@ def _build_tax_aware_rebalance_plan(
                 candidates.append(lot_copy)
             # Harvest lowest gain-per-unit lots first → more units per ₹ of exemption
             candidates.sort(key=lambda l: float(l.get("gain_per_unit") or 0))
-            remaining_ltcg = {b: float(est_ltcg_by_bucket.get(b, 0.0)) for b in equity_overweight}
+            # Single LTCG pool of ₹1L across all equity buckets — lots from all buckets
+            # compete for the same pool, lowest gain-per-unit first.
+            remaining_ltcg_total = float(ltcg_exempt_limit)
             sell_target = {b: float(sells_by_bucket.get(b, 0.0)) for b in equity_overweight}
+            print(
+                f"[bucket-debug] equity_overweight={sorted(equity_overweight)} "
+                f"sell_target={ {k: round(v,2) for k,v in sell_target.items()} } "
+                f"ltcg_pool_total={remaining_ltcg_total:.2f}"
+            )
             # Aggregate by scheme so each fund appears once with total one-time harvest
             harvest_agg: dict[str, dict] = {}
             for lot in candidates:
                 b = lot["bucket"]
-                if sell_target.get(b, 0.0) <= 0 or remaining_ltcg.get(b, 0.0) <= 0:
+                if sell_target.get(b, 0.0) <= 0 or remaining_ltcg_total <= 0:
                     continue
                 nav = float(lot.get("nav") or 0)
                 units = float(lot.get("units") or 0)
@@ -4947,21 +5010,27 @@ def _build_tax_aware_rebalance_plan(
                 if nav <= 0 or units <= 0:
                     continue
                 target_amt = sell_target[b]
-                ltcg_space = remaining_ltcg[b]
                 lot_proceeds = units * nav
                 lot_gain = units * gpu
-                if lot_proceeds <= target_amt and lot_gain <= ltcg_space:
+                if lot_proceeds <= target_amt and lot_gain <= remaining_ltcg_total:
                     redeem_units = units
                 else:
-                    units_by_ltcg = ltcg_space / gpu if gpu > 0 else 0.0
+                    units_by_ltcg = remaining_ltcg_total / gpu if gpu > 0 else 0.0
                     units_by_target = target_amt / nav if nav > 0 else 0.0
                     redeem_units = min(units_by_ltcg, units_by_target, units)
                 if redeem_units <= 0:
                     continue
                 proceeds = redeem_units * nav
                 gain = redeem_units * gpu
+                print(
+                    f"[lot-debug] scheme={scheme} bucket={b} units={redeem_units:.4f} "
+                    f"nav={nav:.2f} unit_cost={unit_cost:.2f} gpu={gpu:.2f} "
+                    f"proceeds={proceeds:.2f} gain={gain:.2f} "
+                    f"ltcg_pool_before={remaining_ltcg_total + gain:.2f} "
+                    f"sell_target_before={target_amt:.2f}"
+                )
                 sell_target[b] -= proceeds
-                remaining_ltcg[b] -= gain
+                remaining_ltcg_total -= gain
                 scheme = lot.get("scheme_name") or lot.get("scheme_code")
                 if scheme not in harvest_agg:
                     harvest_agg[scheme] = {
@@ -5011,7 +5080,7 @@ def _build_tax_aware_rebalance_plan(
                 "Units to redeem": 0.0,
                 "NAV ₹": 0.0,
                 "Proceeds ₹": round(amt_val, 0),
-                "Gain ₹": round(float(est_ltcg_by_bucket.get(b_sell, 0.0)), 0),
+                "Gain ₹": 0.0,
                 "Tax ₹ (within exemption)": 0.0,
                 "Note": "Bucket-level harvest (lot-level match empty)",
             })
@@ -5080,19 +5149,14 @@ def _build_tax_aware_rebalance_plan(
             "Drift ₹ (vs Target)": round(drift, 0),
             "Action": action,
             "Tax-Free Sell ₹": round(sell_amt, 0),
-            "Est. LTCG ₹": round(est_ltcg_by_bucket[b], 0),
             "Buy via Harvest ₹": round(buy_harvest, 0),
             "Fresh Buy / SIP ₹": round(fresh_buy, 0),
         })
 
     summary = {
         "total_tax_free_sell": round(total_harvested, 0),
-        # Est. LTCG ₹ comes from the summed redemption (harvest) rows when fund-level
-        # lots are available, so it never reflects a disconnected/stale theoretical
-        # figure.  Falls back to the bucket-level estimate otherwise.
         "total_est_ltcg": round(
-            sum(float(r.get("Gain ₹") or 0) for r in harvest_rows) if harvest_rows
-            else sum(est_ltcg_by_bucket.values()),
+            sum(float(r.get("Gain ₹") or 0) for r in harvest_rows) if harvest_rows else 0.0,
             0,
         ),
         "total_fresh_buy": round(sum(r["Fresh Buy / SIP ₹"] for r in table_rows), 0),
@@ -5274,10 +5338,11 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     if not _selected_persons:
         _selected_persons = ["Deepak", "Reema"]
 
-    person_scope = st.session_state.get("mf_person_scope_name")
+    person_scope = _normalize_person_scope(st.session_state.get("mf_person_scope_name"))
     if not person_scope:
         _sorted_persons = sorted(_selected_persons)
         person_scope = _sorted_persons[0] if len(_sorted_persons) == 1 else " + ".join(_sorted_persons)
+        person_scope = _normalize_person_scope(person_scope)
 
     # Build person name -> person_id map from people list for creating
     # person-scoped contexts when aggregating multi-person data.
@@ -5430,13 +5495,21 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             return _migrate_to_exposure_buckets(raw_plan), ts
         return None, ts
 
+    _loaded_state = st.session_state.get("sec2_overall_plan_loaded") or {}
+    _saved_label = _loaded_state.get("label") or "Default"
+    # If no overall plan was loaded in this session, fall back to the most recently
+    # saved allocation plan for this person_scope so the slider inputs reflect it.
+    if _saved_label == "Default":
+        _recent_plans = list_allocation_plans(person_scope)
+        if _recent_plans:
+            _saved_label = _recent_plans[0]["plan_label"]
     saved_weights, saved_updated_at = _parse_saved(
-        load_allocation_plan(person_scope, plan_label="Default", nav_cache_mtime=_mnav_cache_mtime)
+        load_allocation_plan(person_scope, plan_label=_saved_label, nav_cache_mtime=_mnav_cache_mtime)
     )
     family_weights: dict[str, float] | None = None
     if person_scope != "All people":
         family_weights, _ = _parse_saved(
-            load_allocation_plan("All people", plan_label="Default", nav_cache_mtime=_mnav_cache_mtime)
+            load_allocation_plan("All people", plan_label=_saved_label, nav_cache_mtime=_mnav_cache_mtime)
         )
 
     # ===================================================================
@@ -5492,9 +5565,13 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         beq = _as_range(base_eq_pct) if isinstance(base_eq_pct, dict) else {"min": float(base_eq_pct), "max": float(base_eq_pct)}
         st.session_state["mf_eq_range"] = beq
     if "mf_debt_range" not in st.session_state:
-        # Default Debt range: 25–35% (leaving 30–50% for Gold)
+        # Default Debt range: 25–35%
         bdebt = {"min": 25.0, "max": 35.0}
         st.session_state["mf_debt_range"] = bdebt
+    if "mf_gold_range" not in st.session_state:
+        # Default Gold range: 0–15% (per portfolio config target max 15%)
+        bgold = {"min": 0.0, "max": 15.0}
+        st.session_state["mf_gold_range"] = bgold
     if "mf_within_eq_range" not in st.session_state:
         st.session_state["mf_within_eq_range"] = {}
         for b in eq_buckets:
@@ -5548,26 +5625,41 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             step=1.0,
             key=f"mf_tier1_debt_max_{slug}",
         )
-    planned_eq_range = {"min": round(eq_min, 1), "max": round(eq_max, 1)}
-    planned_debt_range = {"min": round(debt_min, 1), "max": round(debt_max, 1)}
-    st.session_state["mf_eq_range"] = planned_eq_range
-    st.session_state["mf_debt_range"] = planned_debt_range
-    # Gold is the remainder: 100 − Equity − Debt
-    gold_min = round(max(0.0, 100.0 - planned_eq_range["max"] - planned_debt_range["max"]), 1)
-    gold_max = round(max(0.0, 100.0 - planned_eq_range["min"] - planned_debt_range["min"]), 1)
     with t1_c3:
-        st.metric("Target Debt (% range)", f"{planned_debt_range['min']:.1f}–{planned_debt_range['max']:.1f}%")
-        st.metric("Target Gold (% range)", f"{gold_min:.1f}–{gold_max:.1f}%")
+        st.markdown("**Gold Range (% of portfolio)**")
+        gold_min = st.number_input(
+            "Gold Min %",
+            min_value=0.0,
+            max_value=100.0,
+            value=float(st.session_state.get("mf_gold_range", {"min": 0.0, "max": 15.0})["min"]),
+            step=1.0,
+            key=f"mf_tier1_gold_min_{slug}",
+        )
+        gold_max = st.number_input(
+            "Gold Max %",
+            min_value=0.0,
+            max_value=100.0,
+            value=float(st.session_state.get("mf_gold_range", {"min": 0.0, "max": 15.0})["max"]),
+            step=1.0,
+            key=f"mf_tier1_gold_max_{slug}",
+        )
     with t1_c4:
         st.metric("MF Corpus (Scope)", _fmt_inr_l_cr(total_mf))
 
-    # Validation: mins must sum ≤ 100, maxes must sum ≤ 100 (so Gold ≥ 0)
-    mins_sum = planned_eq_range["min"] + planned_debt_range["min"]
-    maxs_sum = planned_eq_range["max"] + planned_debt_range["max"]
+    planned_eq_range = {"min": round(eq_min, 1), "max": round(eq_max, 1)}
+    planned_debt_range = {"min": round(debt_min, 1), "max": round(debt_max, 1)}
+    planned_gold_range = {"min": round(gold_min, 1), "max": round(gold_max, 1)}
+    st.session_state["mf_eq_range"] = planned_eq_range
+    st.session_state["mf_debt_range"] = planned_debt_range
+    st.session_state["mf_gold_range"] = planned_gold_range
+
+    # Validation: mins must sum ≤ 100 and maxs must sum ≥ 100 (brackets 100%)
+    mins_sum = planned_eq_range["min"] + planned_debt_range["min"] + planned_gold_range["min"]
+    maxs_sum = planned_eq_range["max"] + planned_debt_range["max"] + planned_gold_range["max"]
     if mins_sum > 100.0:
-        st.error(f"Equity Min + Debt Min = {mins_sum:.1f}% exceeds 100%. Reduce one or both.")
-    elif maxs_sum > 100.0:
-        st.error(f"Equity Max + Debt Max = {maxs_sum:.1f}% exceeds 100%. Reduce one or both.")
+        st.error(f"Equity + Debt + Gold Min = {mins_sum:.1f}% exceeds 100%. Reduce one or more.")
+    elif maxs_sum < 100.0:
+        st.error(f"Equity + Debt + Gold Max = {maxs_sum:.1f}% is below 100%. Increase one or more.")
 
     # Tier 2: Within-Equity Cap & International Split (Equity Sleeve = 100%) — now ranges
     st.markdown("**Step B — Within-Equity Allocation (Equity Sleeve = 100%)**")
@@ -5603,7 +5695,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     within_eq_min_sum = _ranges_sum_min(planned_within_eq_range)
     within_eq_max_sum = _ranges_sum_max(planned_within_eq_range)
     is_valid_plan = (within_eq_min_sum <= 100.0 <= within_eq_max_sum)
-    existing_plan_pct = _three_tier_to_overall(planned_eq_range, planned_debt_range, planned_within_eq_range)
+    existing_plan_pct = _three_tier_to_overall(planned_eq_range, planned_debt_range, planned_gold_range, planned_within_eq_range)
     # Normalize plan midpoints to sum to exactly 100% (Large Cap first, then Mid Cap)
     existing_plan_pct_mid = _normalize_plan_midpoints(existing_plan_pct)
 
@@ -6869,72 +6961,6 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             else:
                 st.info("No fund-level STP suggestions available (no excess STP pool or all eligible funds excluded).")
 
-            # --- Save Plan Section ---
-            st.markdown("---")
-            st.markdown("#### 💾 Save This Plan for Future Reference")
-            _sv_c1, _sv_c2, _sv_c3 = st.columns([0.35, 0.35, 0.30])
-            with _sv_c1:
-                _save_plan_label = st.text_input(
-                    "Plan name",
-                    value="Default",
-                    key=f"sec2_save_plan_label_input_{_ls_person or 'all'}",
-                    help="Name to identify this saved plan",
-                )
-            with _sv_c2:
-                _save_plan_type = st.selectbox(
-                    "Plan type",
-                    ["full", "allocation", "stp", "lumpsum"],
-                    index=0,
-                    key=f"sec2_save_plan_type_{_ls_person}",
-                    help="What this plan captures",
-                )
-            with _sv_c3:
-                st.markdown("")
-                if st.button(
-                    "Save Plan",
-                    key=f"sec2_save_plan_btn_{_ls_person or 'all'}",
-                    use_container_width=True,
-                    type="primary",
-                ):
-                    _plan_data = {
-                        "inputs": {
-                            "person": _ls_person or "all",
-                            "lumpsum_amount": _ls_amt,
-                            "stp_duration_months": _ls_dur,
-                            "excluded_funds": list(_excluded_stp_set),
-                        },
-                        "outputs": {
-                            "retained_debt_lumpsum": _retained_debt_lumpsum,
-                            "excess_stp_pool_dur": _excess_stp_pool_dur,
-                            "stp_pool_mo": _stp_pool_mo,
-                            "park_rows": _park_rows,
-                            "eq_targets": _eq_targets,
-                            "c3_rows": _c3_rows,
-                            "stp_fund_rows": _stp_fund_rows,
-                            "unallocated_excess": _unallocated_excess,
-                        },
-                        "context": {
-                            "total_mf": total_mf,
-                            "actual_exp_mv": actual_exp_mv,
-                            "existing_plan_pct": existing_plan_pct,
-                        },
-                    }
-                    # Determine which persons to save against:
-                    # - If a single person is selected in Step 3, save for that person only
-                    # - If "All people" / no specific person, save for every person in _available_persons
-                    _save_persons = [_ls_person] if _ls_person else list(_available_persons)
-                    _saved_ids = []
-                    for _sp in _save_persons:
-                        _new_id = save_saved_plan(
-                            _sp, _save_plan_label, _save_plan_type, _plan_data
-                        )
-                        _saved_ids.append(_new_id)
-                    if any(_i > 0 for _i in _saved_ids):
-                        _who = _ls_person if _ls_person else "all people"
-                        st.success(f"Plan '{_save_plan_label}' saved for {_who}!")
-                    else:
-                        st.error("Failed to save plan. Please try again.")
-
             # --- Record Deployment Section ---
             st.markdown("#### 📝 Record Lumpsum Deployment")
             _rec_c1, _rec_c2, _rec_c3, _rec_c4 = st.columns([0.25, 0.20, 0.25, 0.30])
@@ -7115,8 +7141,6 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             # store so "Use Existing Plan for Rebalancing" keeps working with this label.
             _sv_alloc_ok = True
             try:
-                save_allocation_plan(person_scope, _sv_plan_label, existing_plan_pct)
-            except TypeError:
                 save_allocation_plan(person_scope, _sv_plan_label, existing_plan_pct)
             except Exception:  # noqa: BLE001
                 _sv_alloc_ok = False
@@ -8104,6 +8128,7 @@ def render(ctx: AppContext) -> None:
         _mf_selected_person_name = "All people"
     else:
         _mf_selected_person_name = " + ".join(_sorted_persons)
+    _mf_selected_person_name = _normalize_person_scope(_mf_selected_person_name)
     st.session_state["mf_person_scope_name"] = _mf_selected_person_name
 
     # Single person → scoped ctx; multiple → aggregation of selected persons
