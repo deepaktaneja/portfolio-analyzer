@@ -5538,6 +5538,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         # multiple (eq_range, within_eq) combinations can produce the same bucket
         # ranges, so summing bucket mins/maxs (e.g. 65.1-82.4%) does NOT equal the
         # user-set equity range (e.g. 70-75%).
+        eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
         if _saved_ta_eq_range and _saved_ta_within_eq_range:
             st.session_state["mf_eq_range"] = _saved_ta_eq_range
             st.session_state["mf_debt_range"] = {
@@ -5578,7 +5579,6 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
 
     base_eq_pct, base_within_eq = _overall_to_two_tier(base_overall)
     slug = re.sub(r"[^a-z0-9]+", "_", person_scope.lower()).strip("_") or "all"
-    eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
 
     # --- Persist within-equity values in session state so they are captured
     # even when the user clicks "Use Existing Plan" without first committing
