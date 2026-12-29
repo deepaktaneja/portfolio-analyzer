@@ -4985,27 +4985,14 @@ def _build_tax_aware_rebalance_plan(
                 lot_copy["bucket"] = b_lot
                 candidates.append(lot_copy)
             # Harvest lowest gain-per-unit lots first → more units per ₹ of exemption
-            candidates.sort(key=lambda l: float(l.get("gain_per_unit") or 0))
+            # FIFO: earliest purchased lots are deemed sold first per Indian tax rules
+            candidates.sort(key=lambda l: l.get("lot_date") or "")
             # Single LTCG pool of ₹1L across all equity buckets — lots from all buckets
-            # compete for the same pool, lowest gain-per-unit first.
+            # compete for the same pool, FIFO (earliest purchased lots sold first).
             remaining_ltcg_total = float(ltcg_exempt_limit)
             sell_target = {b: float(sells_by_bucket.get(b, 0.0)) for b in equity_overweight}
             # Aggregate by scheme so each fund appears once with total one-time harvest
             harvest_agg: dict[str, dict] = {}
-            st.error(f"[DEBUG] candidates={len(candidates)}, sell_target={ {k: round(v,2) for k,v in sell_target.items()} }, remaining_ltcg_start={remaining_ltcg_total:.0f}")
-            for lot in candidates[:10]:
-                st.error(f"[DEBUG] cand: {lot.get('scheme_name')} bucket={lot.get('bucket')} nav={lot.get('nav')} units={lot.get('units')} gpu={lot.get('gain_per_unit')} lot_gain={lot.get('gain_if_redeemed')} holding_years={lot.get('holding_years')} tax_cat={lot.get('tax_category')}")
-            if len(candidates) > 10:
-                st.error(f"[DEBUG] ... and {len(candidates) - 10} more candidates")
-            print(f"[harvest-debug] candidates count={len(candidates)} remaining_ltcg_start={remaining_ltcg_total:.0f}")
-            for lot in candidates[:20]:
-                print(f"[harvest-debug] candidate scheme={lot.get('scheme_name')} bucket={lot.get('bucket')} "
-                      f"nav={lot.get('nav')} units={lot.get('units')} gpu={lot.get('gain_per_unit')} "
-                      f"lot_gain={lot.get('gain_if_redeemed')} holding_years={lot.get('holding_years')}")
-            if len(candidates) > 20:
-                print(f"[harvest-debug] ... and {len(candidates) - 20} more candidates")
-            # Also print sell_target to see what drift amounts are
-            print(f"[harvest-debug] sell_target={ {k: round(v,2) for k,v in sell_target.items()} }")
             for lot in candidates:
                 b = lot["bucket"]
                 if sell_target.get(b, 0.0) <= 0 or remaining_ltcg_total <= 0:
@@ -5031,12 +5018,6 @@ def _build_tax_aware_rebalance_plan(
                 sell_target[b] -= proceeds
                 remaining_ltcg_total -= gain
                 scheme = lot.get("scheme_name") or lot.get("scheme_code")
-                print(
-                    f"[harvest-debug] scheme={scheme} bucket={b} nav={nav:.2f} units={units:.4f} "
-                    f"gpu={gpu:.4f} lot_proceeds={lot_proceeds:.0f} lot_gain={lot_gain:.0f} "
-                    f"target_amt={target_amt:.0f} remaining_ltcg={remaining_ltcg_total:.0f} "
-                    f"redeem_units={redeem_units:.4f} proceeds={proceeds:.0f} gain={gain:.0f}"
-                )
                 if scheme not in harvest_agg:
                     harvest_agg[scheme] = {
                         "Scheme": scheme,
@@ -7937,7 +7918,8 @@ def _render_section4_tax_plan(ctx: AppContext) -> None:
         candidates = [lot for lot in _lot_tax_rows(ctx, rows, mf_txs, end_date)
                       if lot["bucket"] in overweight_buckets
                       and lot["tax_category"].startswith("Equity LTCG")]
-        candidates.sort(key=lambda l: l["gain_per_unit"])
+        # FIFO: earliest purchased lots are deemed sold first per Indian tax rules
+        candidates.sort(key=lambda l: l.get("lot_date") or "")
         headroom = LTCG_EXEMPTION
         plan_b = []
         used = 0.0
