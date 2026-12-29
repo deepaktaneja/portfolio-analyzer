@@ -5523,6 +5523,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     # STAGE 1: Two-Tier Existing Allocation Plan
     # ===================================================================
     st.markdown("##### Stage 1: Existing Allocation Plan (Two-Tier: Equity:Debt + Within-Equity = 100%)")
+    eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
     if saved_weights:
         suffix = f" (updated {saved_updated_at})" if saved_updated_at else ""
         st.success(f"Loaded saved MF exposure plan for **{person_scope}**{suffix}.")
@@ -5532,7 +5533,6 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         # multiple (eq_range, within_eq) combinations can produce the same bucket
         # ranges, so summing bucket mins/maxs (e.g. 65.1-82.4%) does NOT equal the
         # user-set equity range (e.g. 70-75%).
-        eq_buckets = ["Large Cap", "Mid Cap", "Small Cap", "International"]
         if _saved_ta_eq_range and _saved_ta_within_eq_range:
             st.session_state["mf_eq_range"] = _saved_ta_eq_range
             st.session_state["mf_debt_range"] = {
