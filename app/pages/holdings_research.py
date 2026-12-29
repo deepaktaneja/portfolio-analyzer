@@ -5998,37 +5998,6 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     st.session_state["sec2_lumpsum_person"] = _lumpsum_person
     st.session_state["sec2_lumpsum_duration_mo"] = _lumpsum_duration
 
-    # --- Load Saved Plan dropdown (after person is known) ---
-    _saved_plans = list_saved_plans(_lumpsum_person)
-    if _saved_plans:
-        _load_plan_c1, _load_plan_c2 = st.columns([0.6, 0.4])
-        with _load_plan_c1:
-            _plan_options = {p["plan_label"]: p["id"] for p in _saved_plans}
-            _selected_plan_label = st.selectbox(
-                "Load saved plan (optional)",
-                ["— None —"] + list(_plan_options.keys()),
-                key="sec2_load_plan_select",
-                help="Select a previously saved plan to pre-fill inputs",
-            )
-        with _load_plan_c2:
-            st.markdown("")
-            if st.button(
-                "Apply Saved Plan",
-                key="sec2_apply_saved_plan_btn",
-                use_container_width=True,
-                disabled=not _selected_plan_label or _selected_plan_label == "— None —",
-            ):
-                _pid = _plan_options.get(_selected_plan_label)
-                if _pid:
-                    _saved = load_saved_plan(_pid)
-                    if _saved:
-                        _inp = _saved.get("plan_data", {}).get("inputs", {})
-                        st.session_state["sec2_lumpsum_amount"] = float(_inp.get("lumpsum_amount", 0.0) or 0.0)
-                        st.session_state["sec2_lumpsum_person"] = str(_inp.get("person", "") or "").lower()
-                        st.session_state["sec2_lumpsum_duration_mo"] = int(_inp.get("stp_duration_months", 12) or 12)
-                        st.success(f"Plan '{_selected_plan_label}' loaded. Review inputs below and click Deploy.")
-                        st.rerun()
-
     if st.button(
         "Step 3 · Deploy Lumpsum",
         key="sec2_step3_btn",
