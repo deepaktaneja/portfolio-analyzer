@@ -8123,9 +8123,10 @@ def render(ctx: AppContext) -> None:
     if not _mf_all_persons:
         _mf_all_persons = ["Deepak", "Reema"]
 
-    # Initialize session state on first load
+    # Initialize session state on first load — select ALL persons so that
+    # multi-person saved plans (scope "Deepak + Reema") match correctly.
     if "mf_selected_persons" not in st.session_state:
-        st.session_state["mf_selected_persons"] = _mf_all_persons[:1]
+        st.session_state["mf_selected_persons"] = list(_mf_all_persons)
 
     _default_selected = [
         p for p in st.session_state["mf_selected_persons"] if p in _mf_all_persons
