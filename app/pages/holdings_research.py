@@ -5506,6 +5506,24 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     saved_weights, saved_updated_at = _parse_saved(
         load_allocation_plan(person_scope, plan_label=_saved_label, nav_cache_mtime=_mnav_cache_mtime)
     )
+    
+    # When auto-loading (no explicit "Apply Saved Overall Plan"), also load the
+    # full plan data from mf_saved_plan to recover the original target_allocation
+    # eq_range and within_eq_range.  Recomputing eq_range from bucket-level
+    # weights_json in mf_allocation_plan loses information because multiple
+    # (eq_range, within_eq) combinations can produce the same bucket ranges.
+    _saved_ta_eq_range = None
+    _saved_ta_within_eq_range = None
+    if _saved_label != "Default":
+        _saved_plans = list_saved_plans(person_scope)
+        for _sp in _saved_plans:
+            if _sp.get("plan_label") == _saved_label:
+                _sp_full = load_saved_plan(_sp["id"])
+                if _sp_full:
+                    _sp_ta = _sp_full.get("plan_data", {}).get("target_allocation", {}) or {}
+                    _saved_ta_eq_range = _sp_ta.get("eq_range")
+                    _saved_ta_within_eq_range = _sp_ta.get("within_eq_range")
+                break
     family_weights: dict[str, float] | None = None
     if person_scope != "All people":
         family_weights, _ = _parse_saved(
@@ -5561,9 +5579,14 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         st.session_state.pop("mf_within_eq_range", None)
         st.session_state.pop("mf_within_eq", None)
     if "mf_eq_range" not in st.session_state:
-        # base_eq_pct can be float or RangeDict; base_within_eq values can be float or RangeDict
-        beq = _as_range(base_eq_pct) if isinstance(base_eq_pct, dict) else {"min": float(base_eq_pct), "max": float(base_eq_pct)}
-        st.session_state["mf_eq_range"] = beq
+        # Use saved target_allocation.eq_range if available (exact user-set values),
+        # otherwise recompute from bucket-level weights_json.
+        if _saved_ta_eq_range:
+            st.session_state["mf_eq_range"] = _saved_ta_eq_range
+        else:
+            # base_eq_pct can be float or RangeDict; base_within_eq values can be float or RangeDict
+            beq = _as_range(base_eq_pct) if isinstance(base_eq_pct, dict) else {"min": float(base_eq_pct), "max": float(base_eq_pct)}
+            st.session_state["mf_eq_range"] = beq
     if "mf_debt_range" not in st.session_state:
         # Default Debt range: 25–35%
         bdebt = {"min": 25.0, "max": 35.0}
@@ -5575,7 +5598,11 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
     if "mf_within_eq_range" not in st.session_state:
         st.session_state["mf_within_eq_range"] = {}
         for b in eq_buckets:
-            bw = base_within_eq.get(b, 0.0)
+            # Use saved target_allocation.within_eq_range if available
+            if _saved_ta_within_eq_range and b in _saved_ta_within_eq_range:
+                bw = _saved_ta_within_eq_range[b]
+            else:
+                bw = base_within_eq.get(b, 0.0)
             st.session_state["mf_within_eq_range"][b] = (
                 _as_range(bw) if isinstance(bw, dict) else {"min": float(bw), "max": float(bw)}
             )
