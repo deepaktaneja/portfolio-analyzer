@@ -5021,6 +5021,7 @@ def _build_tax_aware_rebalance_plan(
                         continue
                     proceeds = redeem_units * nav
                     gain = redeem_units * gpu
+                    scheme = lot.get("scheme_name") or lot.get("scheme_code")
                     print(
                         f"[FIFO-SELL] bucket={b} scheme={scheme} lot_date={lot.get('lot_date')} "
                         f"nav={nav:.2f} units_redeem={redeem_units:.4f} proceeds={proceeds:.0f} "
@@ -5028,7 +5029,6 @@ def _build_tax_aware_rebalance_plan(
                     )
                     bucket_sell_target -= proceeds
                     remaining_ltcg_total -= gain
-                    scheme = lot.get("scheme_name") or lot.get("scheme_code")
                     if scheme not in harvest_agg:
                         harvest_agg[scheme] = {
                             "Scheme": scheme,
