@@ -4984,54 +4984,60 @@ def _build_tax_aware_rebalance_plan(
                 lot_copy = dict(l)
                 lot_copy["bucket"] = b_lot
                 candidates.append(lot_copy)
-            # Harvest lowest gain-per-unit lots first → more units per ₹ of exemption
             # FIFO: earliest purchased lots are deemed sold first per Indian tax rules
             candidates.sort(key=lambda l: l.get("lot_date") or "")
-            # Single LTCG pool of ₹1L across all equity buckets — lots from all buckets
-            # compete for the same pool, FIFO (earliest purchased lots sold first).
+            # Process buckets in drift order — most overweight bucket gets first
+            # dibs on the LTCG exemption pool. Within each bucket, lots are sold
+            # FIFO (earliest purchased first) per Indian tax rules.
             remaining_ltcg_total = float(ltcg_exempt_limit)
             sell_target = {b: float(sells_by_bucket.get(b, 0.0)) for b in equity_overweight}
+            sorted_overweight = sorted(equity_overweight, key=lambda b: drifts.get(b, 0.0))
             # Aggregate by scheme so each fund appears once with total one-time harvest
             harvest_agg: dict[str, dict] = {}
-            for lot in candidates:
-                b = lot["bucket"]
-                if sell_target.get(b, 0.0) <= 0 or remaining_ltcg_total <= 0:
-                    continue
-                nav = float(lot.get("nav") or 0)
-                units = float(lot.get("units") or 0)
-                gpu = float(lot.get("gain_per_unit") or 0)
-                if nav <= 0 or units <= 0:
-                    continue
-                target_amt = sell_target[b]
-                lot_proceeds = units * nav
-                lot_gain = units * gpu
-                if lot_proceeds <= target_amt and lot_gain <= remaining_ltcg_total:
-                    redeem_units = units
-                else:
-                    units_by_ltcg = remaining_ltcg_total / gpu if gpu > 0 else 0.0
-                    units_by_target = target_amt / nav if nav > 0 else 0.0
-                    redeem_units = min(units_by_ltcg, units_by_target, units)
-                if redeem_units <= 0:
-                    continue
-                proceeds = redeem_units * nav
-                gain = redeem_units * gpu
-                sell_target[b] -= proceeds
-                remaining_ltcg_total -= gain
-                scheme = lot.get("scheme_name") or lot.get("scheme_code")
-                if scheme not in harvest_agg:
-                    harvest_agg[scheme] = {
-                        "Scheme": scheme,
-                        "Bucket": b,
-                        "Units to redeem": 0.0,
-                        "NAV ₹": round(nav, 2),
-                        "Proceeds ₹": 0.0,
-                        "Gain ₹": 0.0,
-                        "Tax ₹ (within exemption)": 0.0,
-                    }
-                h = harvest_agg[scheme]
-                h["Units to redeem"] = round(h["Units to redeem"] + redeem_units, 4)
-                h["Proceeds ₹"] = round(h["Proceeds ₹"] + proceeds, 0)
-                h["Gain ₹"] = round(h["Gain ₹"] + gain, 0)
+            for b in sorted_overweight:
+                if remaining_ltcg_total <= 0:
+                    break
+                bucket_candidates = [l for l in candidates if l["bucket"] == b]
+                bucket_candidates.sort(key=lambda l: l.get("lot_date") or "")
+                bucket_sell_target = sell_target.get(b, 0.0)
+                for lot in bucket_candidates:
+                    if bucket_sell_target <= 0 or remaining_ltcg_total <= 0:
+                        break
+                    nav = float(lot.get("nav") or 0)
+                    units = float(lot.get("units") or 0)
+                    gpu = float(lot.get("gain_per_unit") or 0)
+                    if nav <= 0 or units <= 0:
+                        continue
+                    target_amt = bucket_sell_target
+                    lot_proceeds = units * nav
+                    lot_gain = units * gpu
+                    if lot_proceeds <= target_amt and lot_gain <= remaining_ltcg_total:
+                        redeem_units = units
+                    else:
+                        units_by_ltcg = remaining_ltcg_total / gpu if gpu > 0 else 0.0
+                        units_by_target = target_amt / nav if nav > 0 else 0.0
+                        redeem_units = min(units_by_ltcg, units_by_target, units)
+                    if redeem_units <= 0:
+                        continue
+                    proceeds = redeem_units * nav
+                    gain = redeem_units * gpu
+                    bucket_sell_target -= proceeds
+                    remaining_ltcg_total -= gain
+                    scheme = lot.get("scheme_name") or lot.get("scheme_code")
+                    if scheme not in harvest_agg:
+                        harvest_agg[scheme] = {
+                            "Scheme": scheme,
+                            "Bucket": b,
+                            "Units to redeem": 0.0,
+                            "NAV ₹": round(nav, 2),
+                            "Proceeds ₹": 0.0,
+                            "Gain ₹": 0.0,
+                            "Tax ₹ (within exemption)": 0.0,
+                        }
+                    h = harvest_agg[scheme]
+                    h["Units to redeem"] = round(h["Units to redeem"] + redeem_units, 4)
+                    h["Proceeds ₹"] = round(h["Proceeds ₹"] + proceeds, 0)
+                    h["Gain ₹"] = round(h["Gain ₹"] + gain, 0)
             harvest_rows = list(harvest_agg.values())
 
     # Fallback: if lot-level harvesting returned empty (e.g., exception or unmapped lots)
@@ -7918,39 +7924,47 @@ def _render_section4_tax_plan(ctx: AppContext) -> None:
         candidates = [lot for lot in _lot_tax_rows(ctx, rows, mf_txs, end_date)
                       if lot["bucket"] in overweight_buckets
                       and lot["tax_category"].startswith("Equity LTCG")]
-        # FIFO: earliest purchased lots are deemed sold first per Indian tax rules
-        candidates.sort(key=lambda l: l.get("lot_date") or "")
+        # Process buckets in drift order — most overweight bucket gets first
+        # dibs on the LTCG exemption pool. Within each bucket, lots are sold
+        # FIFO (earliest purchased first) per Indian tax rules.
+        sorted_overweight = sorted(overweight_buckets, key=lambda b: cur_bucket_pct[b] - float(alloc.get(b, 0)), reverse=True)
         headroom = LTCG_EXEMPTION
         plan_b = []
-        used = 0.0
-        for lot in candidates:
-            if used >= headroom:
+        for b in sorted_overweight:
+            if headroom <= 0:
                 break
-            gain = lot["gain_if_redeemed"]
-            if gain <= 0:
-                continue
-            space = headroom - used
-            if gain <= space:
-                units = lot["units"]
-                used += gain
-            else:
-                units = round(lot["units"] * space / gain, 4) if gain > 0 else 0.0
-                used = headroom
-            if units <= 0:
-                continue
-            proceeds = round(units * lot["nav"], 0)
-            gain_r = round(units * lot["gain_per_unit"], 2)
-            plan_b.append({
-                "Scheme": lot["scheme_name"],
-                "Bucket": lot["bucket"],
-                "Lot acquired": lot["lot_date"],
-                "Units to redeem": units,
-                "Unit cost ₹": lot["unit_cost"],
-                "NAV ₹": lot["nav"],
-                "Proceeds ₹": proceeds,
-                "Gain ₹": gain_r,
-                "Tax ₹ (within exemption)": 0.0,
-            })
+            bucket_candidates = [l for l in candidates if l["bucket"] == b]
+            bucket_candidates.sort(key=lambda l: l.get("lot_date") or "")
+            bucket_used = 0.0
+            for lot in bucket_candidates:
+                if bucket_used >= headroom:
+                    break
+                gain = lot["gain_if_redeemed"]
+                if gain <= 0:
+                    continue
+                space = headroom - bucket_used
+                if gain <= space:
+                    units = lot["units"]
+                    bucket_used += gain
+                else:
+                    units = round(lot["units"] * space / gain, 4) if gain > 0 else 0.0
+                    bucket_used = headroom
+                if units <= 0:
+                    continue
+                proceeds = round(units * lot["nav"], 0)
+                gain_r = round(units * lot["gain_per_unit"], 2)
+                plan_b.append({
+                    "Scheme": lot["scheme_name"],
+                    "Bucket": lot["bucket"],
+                    "Lot acquired": lot["lot_date"],
+                    "Units to redeem": units,
+                    "Unit cost ₹": lot["unit_cost"],
+                    "NAV ₹": lot["nav"],
+                    "Proceeds ₹": proceeds,
+                    "Gain ₹": gain_r,
+                    "Tax ₹ (within exemption)": 0.0,
+                })
+            headroom -= bucket_used
         ui.safe_dataframe(pd.DataFrame(plan_b), empty_message="No LTCG headroom / no overweight equity lots.")
         if plan_b:
             st.success(f"Step B redeems up to ₹{sum(r['Proceeds ₹'] for r in plan_b):,.0f} "
