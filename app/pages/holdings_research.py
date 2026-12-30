@@ -4994,6 +4994,24 @@ def _build_tax_aware_rebalance_plan(
             sorted_overweight = sorted(equity_overweight, key=lambda b: drifts.get(b, 0.0))
             # Aggregate by scheme so each fund appears once with total one-time harvest
             harvest_agg: dict[str, dict] = {}
+            # DEBUG: Print all candidates in FIFO order per bucket
+            print(f"\n{'='*70}")
+            print(f"FIFO HARVEST DEBUG - person_scope={person_scope}")
+            print(f"{'='*70}")
+            print(f"LTCG exempt limit: ₹{ltcg_exempt_limit:,.0f}")
+            print(f"sell_target: { {k: round(v,2) for k,v in sell_target.items()} }")
+            print(f"sorted_overweight: {sorted_overweight}")
+            print(f"\n{'Bucket':<15} {'Scheme':<40} {'Lot Date':<12} {'Units':>10} {'NAV':>8} {'GPU':>8} {'Gain':>12}")
+            print(f"{'-'*15} {'-'*40} {'-'*12} {'-'*10} {'-'*8} {'-'*8} {'-'*12}")
+            for b in sorted_overweight:
+                bucket_candidates = [l for l in candidates if l["bucket"] == b]
+                bucket_candidates.sort(key=lambda l: l.get("lot_date") or "")
+                for lot in bucket_candidates[:15]:
+                    ld = lot.get("lot_date") or ""
+                    print(f"{b:<15} {str(lot.get('scheme_name',''))[:38]:<40} {str(ld)[:12]:<12} {float(lot.get('units',0)):>10,.2f} {float(lot.get('nav',0)):>8.2f} {float(lot.get('gain_per_unit',0)):>8.2f} {float(lot.get('gain_if_redeemed',0)):>12,.0f}")
+                if len(bucket_candidates) > 15:
+                    print(f"{b:<15} ... and {len(bucket_candidates) - 15} more lots")
+            print(f"{'='*70}\n")
             for b in sorted_overweight:
                 if remaining_ltcg_total <= 0:
                     break
@@ -5021,6 +5039,11 @@ def _build_tax_aware_rebalance_plan(
                         continue
                     proceeds = redeem_units * nav
                     gain = redeem_units * gpu
+                    print(
+                        f"[FIFO-SELL] bucket={b} scheme={scheme} lot_date={lot.get('lot_date')} "
+                        f"nav={nav:.2f} units_redeem={redeem_units:.4f} proceeds={proceeds:.0f} "
+                        f"gain={gain:.0f} remaining_ltcg={remaining_ltcg_total-gain:.0f}"
+                    )
                     bucket_sell_target -= proceeds
                     remaining_ltcg_total -= gain
                     scheme = lot.get("scheme_name") or lot.get("scheme_code")
@@ -5944,7 +5967,7 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         key="sec2_step1_btn",
         type="primary",
         use_container_width=True,
-        help="Current-drift only (no STP projections). Sells overweight funds within the ₹1.25L LTCG cap and buys underweight buckets using harvest proceeds + fresh capital. Same-person sell→buy deployment table below.",
+        help="Current-drift only (no STP projections). Sells overweight funds within the ₹1L LTCG cap and buys underweight buckets using harvest proceeds + fresh capital. Same-person sell→buy deployment table below.",
     ):
         if not is_valid_plan:
             st.warning(
