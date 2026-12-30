@@ -6189,27 +6189,31 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
         ui.safe_dataframe(proj_summary_rows_with_total, empty_message="No projected exposure data.")
 
         # ---- STP adjustment recommendations ----
-        _s2_saved = st.session_state.get("sec2_step2_snapshot")
-        if _s2_saved:
-            # --- Render from saved snapshot (no recalculation) ---
-            stp_adj = list(_s2_saved["stp_adj"])
+        if st.session_state.get("sec2_show_step2"):
+            _s2_saved = st.session_state.get("sec2_step2_snapshot")
+            if _s2_saved:
+                # --- Render from saved snapshot (no recalculation) ---
+                stp_adj = list(_s2_saved["stp_adj"])
+            else:
+                # --- Live computation ---
+                stp_adj = _compute_stp_adjustments(
+                    rows,
+                    stp_entries,
+                    _db_projected_exp_pct if _saved_stp_overrides else projected_exp_pct,
+                    existing_plan_pct,
+                    _db_denom if _saved_stp_overrides else _proj_total,
+                    stp_overrides=_saved_stp_overrides,  # Engine 2: overrides drive current STP
+                )
+                st.session_state["sec2_step2_snapshot"] = {
+                    "stp_adj": stp_adj,
+                    "saved_at": datetime.now(UTC).isoformat(),
+                }
         else:
-            # --- Live computation ---
-            stp_adj = _compute_stp_adjustments(
-                rows,
-                stp_entries,
-                _db_projected_exp_pct if _saved_stp_overrides else projected_exp_pct,
-                existing_plan_pct,
-                _db_denom if _saved_stp_overrides else _proj_total,
-                stp_overrides=_saved_stp_overrides,  # Engine 2: overrides drive current STP
+            stp_adj = []
+        if st.session_state.get("sec2_show_step2"):
+            st.markdown(
+                f"###### STP Adjustment Recommendations (to land inside target range in 12 months) — {person_scope}"
             )
-            st.session_state["sec2_step2_snapshot"] = {
-                "stp_adj": stp_adj,
-                "saved_at": datetime.now(UTC).isoformat(),
-            }
-        st.markdown(
-            f"###### STP Adjustment Recommendations (to land inside target range in 12 months) — {person_scope}"
-        )
         if stp_adj:
             st.caption(
                 "Adjust the STP amount into each source→destination pair so your projected 12-month "
@@ -6455,11 +6459,12 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             # ------------------------------------------------------------------
             # RENDER Table 1 first (bucket-level Allocation table)
             # ------------------------------------------------------------------
-            st.markdown(f"###### Projected 12-Month Allocation AFTER Recommended STP Changes — {person_scope}")
-            if isinstance(_t3_df, pd.DataFrame) and not _t3_df.empty:
-                ui.safe_dataframe(_t3_df, empty_message="No post-adjustment projection.")
-            else:
-                ui.safe_dataframe(pd.DataFrame(), empty_message="No post-adjustment projection.")
+            if st.session_state.get("sec2_show_step2"):
+                st.markdown(f"###### Projected 12-Month Allocation AFTER Recommended STP Changes — {person_scope}")
+                if isinstance(_t3_df, pd.DataFrame) and not _t3_df.empty:
+                    ui.safe_dataframe(_t3_df, empty_message="No post-adjustment projection.")
+                else:
+                    ui.safe_dataframe(pd.DataFrame(), empty_message="No post-adjustment projection.")
 
             # Breach note when Small Cap stays above Target Max even after zeroing STP.
             if isinstance(_t3_df, pd.DataFrame) and not _t3_df.empty and "Bucket" in _t3_df.columns:
@@ -6469,10 +6474,11 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
                     _sc_pct = float(_sc_row.get("After 12m %", 0.0) or 0.0)
                     _sc_max = float(_sc_row.get("Target Max %", 11.2) or 11.2)
                     if _sc_pct > _sc_max + 0.5:
-                        st.caption(
-                            "Note: Small Cap remains above its Target Max even with STP stopped; "
-                            "SWP or rebalancing is required."
-                        )
+                        if st.session_state.get("sec2_show_step2"):
+                            st.caption(
+                                "Note: Small Cap remains above its Target Max even with STP stopped; "
+                                "SWP or rebalancing is required."
+                            )
             # ------------------------------------------------------------------
             # Constrain fund-level STP legs to bucket budgets (post-clamp, post-rounding)
             # sum(fund Recommended STP ₹/yr per bucket) == bucket Adjusted 12m STP ₹
@@ -6560,7 +6566,8 @@ def _render_section2_ai_target(ctx: AppContext) -> None:
             # ------------------------------------------------------------------
             # Fund-level STP Adjustment Recommendations — rendered AFTER Table 1
             # ------------------------------------------------------------------
-            ui.safe_dataframe(_t2_df, empty_message="No STP adjustments needed.")
+            if st.session_state.get("sec2_show_step2"):
+                ui.safe_dataframe(_t2_df, empty_message="No STP adjustments needed.")
 
 
 
