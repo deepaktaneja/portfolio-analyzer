@@ -24,6 +24,7 @@ import math
 import re
 import json
 import sqlite3
+from collections import Counter
 from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime
@@ -850,7 +851,9 @@ def classify_bucket(
         if "conservative" in text:
             return "Debt", "metadata"
         return "Hybrid", "metadata"
-    if any(k in cat_l for k in ("large cap", "mid cap", "small cap")):
+    if any(k in cat_l for k in ("large cap", "mid cap", "small cap", "multi cap")):
+        if "multi cap" in cat_l:
+            return "Large Cap", "metadata"
         if "large cap" in cat_l:
             return "Large Cap", "metadata"
         if "mid cap" in cat_l:
@@ -863,7 +866,7 @@ def classify_bucket(
                                "medium term", "low duration", "mip")):
         return "Debt", "metadata"
     if any(k in text for k in ("large cap", "flexi cap", "focused", "dividend yield",
-                               "value fund", "contra",
+                               "value fund", "contra", "multi cap",
                                "nifty 50", "nifty 100", "nifty 200", "nifty 500")):
         return "Large Cap", "metadata"
     if "mid cap" in text:
@@ -1782,12 +1785,18 @@ def _donut_fund_allocations(
             )
         )
         scheme_is_debt = scheme_bucket.lower() in {"debt", "arbitrage"}
+        scheme_is_gold = scheme_bucket.lower() == "gold"
 
         try:
             debt_pct = float(fund.get("debt_pct") or 0.0)
         except (TypeError, ValueError):
             debt_pct = 0.0
-        if scheme_is_debt:
+        gold_pct = 0.0
+        if scheme_is_gold:
+            # Gold is a standalone asset class: never count it as debt or equity.
+            debt_pct = 0.0
+            gold_pct = 100.0
+        elif scheme_is_debt:
             debt_pct = 100.0
         elif fund.get("source") == lt_mod.SOURCE_API and holdings:
             debt_pct = sum(
@@ -1797,8 +1806,10 @@ def _donut_fund_allocations(
             )
         if is_pure_nasdaq:
             debt_pct = 0.0
+            gold_pct = 0.0
         debt_pct = min(100.0, max(0.0, debt_pct))
-        equity_pct = 100.0 - debt_pct
+        gold_pct = min(100.0, max(0.0, gold_pct))
+        equity_pct = 100.0 - debt_pct - gold_pct
 
         caps = {
             "Large Cap": 0.0,
@@ -1833,6 +1844,7 @@ def _donut_fund_allocations(
             "scheme_code": code,
             "equity_pct": equity_pct,
             "debt_pct": debt_pct,
+            "gold_pct": gold_pct,
             "cash_other_pct": 0.0,
             "large_cap_pct": caps["Large Cap"],
             "mid_cap_pct": caps["Mid Cap"],
@@ -2646,23 +2658,32 @@ def _active_stp_sip_entries(
     bucket_by_code: dict[str, str],
     lookback_days: int = 180,
 ) -> tuple[list[dict], list[dict]]:
-    """Infer active SIPs and STPs into equity & hybrid funds from transaction history.
+    """Infer active SIPs and STPs from transaction history.
 
-    Only schemes whose bucket is equity (Large/Mid/Small/International) or
-    Hybrid are included — Arbitrage and Debt buckets are ignored.  There is
-    no explicit STP/SIP registry, so "active" is inferred from recent
-    systematic transactions:
+    STP *destinations* are equity/hybrid schemes only (money is transferred
+    into equity).  SIPs are inferred for every classified bucket (equity,
+    hybrid, debt and gold) so systematic investments into any asset class are
+    visible.  There is no explicit STP/SIP registry, so "active" is inferred
+    from recent systematic transactions:
 
-    - **SIP**: schemes with >= 2 SIP transactions, most recent within
-      ``lookback_days``.
+    - **SIP**: schemes with >= 2 systematic-investment transactions, most recent
+      within ``lookback_days``.
     - **STP**: source→destination scheme pairs where an outflow (REDEMPTION /
       SWITCH_OUT / STP_OUT) from a non-equity source (Debt / Arbitrage) matches
       an inflow (PURCHASE / SWITCH_IN / STP_IN) to an equity/hybrid destination
       by amount and date.  Most recent within ``lookback_days``.
 
+    Entries are *collated*: one SIP entry per scheme and one STP entry per
+    source→destination→person pair.  ``amount`` is the monthly run-rate
+    (instalment x frequency multiplier) and ``tranche`` is the per-instalment
+    amount, so callers can treat ``amount`` as a monthly flow without
+    double-counting individual instalments.
+
     Returns ``(sip_entries, stp_entries)`` where each entry is a dict with
-    keys: ``type``, ``scheme`` (or ``source``/``dest`` for STP), ``amount``,
-    ``count``, ``first_date``, ``last_date``, ``next_est``.
+    keys: ``type``, ``scheme`` (or ``source``/``dest`` for STP),
+    ``scheme_code``/``source_code``/``dest_code``, ``amount`` (monthly
+    run-rate), ``tranche`` (per-instalment amount), ``count``, ``frequency``,
+    ``first_date``, ``last_date``, ``next_est``.
     """
     from datetime import date as _date, timedelta as _td
 
@@ -2705,13 +2726,42 @@ def _active_stp_sip_entries(
         b = bucket_by_code.get(code, "")
         return b not in EQUITY_HYBRID and b != ""
 
-    # ---- SIPs: group SIP transactions by scheme ----
+    def _is_sip_bucket(code: str) -> bool:
+        # Systematic investments are shown for every classified bucket
+        # (equity / hybrid / debt / gold), not just equity destinations.
+        return bucket_by_code.get(code, "") != ""
+
+    def _freq_and_monthly(first_date: str, last_date: str, count: int,
+                          tranche: float) -> tuple[str, float]:
+        """Infer frequency from date gaps and estimate monthly run-rate.
+
+        Assumes 4 weeks per month for weekly/fortnightly cadence.
+        """
+        try:
+            f = _date.fromisoformat(first_date[:10])
+            l = _date.fromisoformat(last_date[:10])
+        except (TypeError, ValueError):
+            return "Monthly", round(tranche, 2)
+        if count <= 1 or l <= f:
+            return "Monthly", round(tranche, 2)
+        avg_gap_days = (l - f).days / (count - 1)
+        if avg_gap_days <= 10:
+            return "Weekly", round(tranche * 4, 2)
+        if avg_gap_days <= 20:
+            return "Fortnightly", round(tranche * 2, 2)
+        if avg_gap_days <= 45:
+            return "Monthly", round(tranche, 2)
+        if avg_gap_days <= 100:
+            return "Quarterly", round(tranche / 3, 2)
+        return "Ad-hoc", round(tranche * 30 / max(avg_gap_days, 1), 2)
+
+    # ---- SIPs: group systematic investments by scheme ----
     by_scheme: dict[str, list[dict]] = {}
     for t in txs:
         if t.get("side") not in sip_sides:
             continue
         code = str(t.get("scheme_code") or "").strip().upper()
-        if not code or not _is_equity_hybrid(code):
+        if not code or not _is_sip_bucket(code):
             continue
         by_scheme.setdefault(code, []).append(t)
 
@@ -2728,13 +2778,20 @@ def _active_stp_sip_entries(
         dates = [_tx_date(e) for e in recent if _tx_date(e)]
         last_date = max(dates) if dates else None
         first_date = min(dates) if dates else None
+        freq, monthly = _freq_and_monthly(
+            first_date.isoformat() if first_date else "",
+            last_date.isoformat() if last_date else "",
+            len(recent), installment,
+        )
         sip_entries.append({
             "type": "SIP",
             "scheme_code": code,
             "scheme": str(entries[0].get("scheme_name") or code),
             "person_name": str(entries[0].get("person_name", "")),
-            "amount": round(installment, 2),
+            "amount": round(monthly, 2),
+            "tranche": round(installment, 2),
             "count": len(recent),
+            "frequency": freq,
             "first_date": first_date.isoformat() if first_date else "",
             "last_date": last_date.isoformat() if last_date else "",
             "next_est": "",
@@ -2742,7 +2799,7 @@ def _active_stp_sip_entries(
 
     # ---- STPs: match outflows (REDEMPTION/SWITCH_OUT/STP_OUT) from a
     # non-equity source to inflows (PURCHASE/SWITCH_IN/STP_IN) into an
-    # equity/hybrid destination by amount (±2%) and date (±3 days). ----
+    # equity/hybrid destination by amount (±2%) and date (±7 days). ----
     stp_outs: list[dict] = []
     stp_ins: list[dict] = []
     for t in txs:
@@ -2756,8 +2813,8 @@ def _active_stp_sip_entries(
         elif side in stp_in_sides and code and _is_equity_hybrid(code):
             stp_ins.append(t)
 
-    # ---- STPs: match outflows to inflows (source→dest pairs) ---
-    stp_entries: list[dict] = []
+    # ---- STPs: match outflows to inflows (source→dest pairs) ----
+    stp_pairs: list[dict] = []
     used_in: set[int] = set()
     for out in stp_outs:
         out_amt = _amt(out)
@@ -2797,19 +2854,55 @@ def _active_stp_sip_entries(
             best_inc_code = str(inc.get("scheme_code") or "").strip().upper()
             inc_date = _tx_date(inc)
             last_date = max(out_date, inc_date) if inc_date else out_date
-            stp_entries.append({
-                "type": "STP",
+            stp_pairs.append({
                 "source_code": out_code,
                 "source": str(out.get("scheme_name") or out_code),
                 "dest_code": best_inc_code,
-                "dest": str(inc.get("scheme_name") or inc.get("scheme_code") or ""),
+                "dest": str(inc.get("scheme_name") or best_inc_code or ""),
                 "person_name": str(out.get("person_name", "")),
                 "amount": round(out_amt, 2),
-                "count": 1,
                 "first_date": out_date.isoformat(),
                 "last_date": last_date.isoformat() if last_date else "",
-                "next_est": "",
             })
+
+    # ---- Collate STP pairs into one entry per source→destination→person ----
+    stp_agg: dict[tuple[str, str, str], dict] = {}
+    for p in stp_pairs:
+        key = (p["source_code"], p["dest_code"], p.get("person_name", ""))
+        if key not in stp_agg:
+            stp_agg[key] = {
+                "source": p["source"], "dest": p["dest"],
+                "person_name": p.get("person_name", ""),
+                "amounts": [], "dates": [],
+            }
+        stp_agg[key]["amounts"].append(p["amount"])
+        stp_agg[key]["dates"].append(p["first_date"])
+
+    stp_entries: list[dict] = []
+    for (src_code, dst_code, person), info in stp_agg.items():
+        amounts = sorted(info["amounts"])
+        dates = sorted(info["dates"])
+        # Use the modal (most common) instalment as the tranche so irregular
+        # partial instalments do not create separate rows.
+        tranche = Counter(amounts).most_common(1)[0][0] if amounts else 0.0
+        freq, monthly = _freq_and_monthly(
+            dates[0] if dates else "", dates[-1] if dates else "", len(amounts), tranche,
+        )
+        stp_entries.append({
+            "type": "STP",
+            "source_code": src_code,
+            "source": info["source"],
+            "dest_code": dst_code,
+            "dest": info["dest"],
+            "person_name": person,
+            "amount": round(monthly, 2),
+            "tranche": round(tranche, 2),
+            "count": len(amounts),
+            "frequency": freq,
+            "first_date": dates[0] if dates else "",
+            "last_date": dates[-1] if dates else "",
+            "next_est": "",
+        })
 
     return sip_entries, stp_entries
 
@@ -2879,139 +2972,43 @@ def _render_active_stp_sip_section(
     """Section D: Active STPs & SIPs inferred from transaction history."""
     sip_entries, stp_entries = _active_stp_sip_entries(mf_txs, bucket_by_code)
 
-    def _frequency_and_monthly(
-        first_date: str, last_date: str, count: int, tranche: float
-    ) -> tuple[str, float]:
-        """Infer frequency from date gaps and estimate monthly amount.
-
-        Assumes 4 weeks per month for weekly/fortnightly cadence.
-        """
-        try:
-            f = datetime.fromisoformat(first_date[:10])
-            l = datetime.fromisoformat(last_date[:10])
-        except (TypeError, ValueError):
-            return "—", round(tranche, 2)
-        if count <= 1 or l <= f:
-            return "—", round(tranche, 2)
-        avg_gap_days = (l - f).days / (count - 1)
-        if avg_gap_days <= 10:
-            return "Weekly", round(tranche * 4, 2)
-        if avg_gap_days <= 20:
-            return "Fortnightly", round(tranche * 2, 2)
-        if avg_gap_days <= 45:
-            return "Monthly", round(tranche, 2)
-        if avg_gap_days <= 100:
-            return "Quarterly", round(tranche / 3, 2)
-        return "Ad-hoc", round(tranche * 30 / max(avg_gap_days, 1), 2)
-
     st.markdown("##### Active STPs & SIPs")
     if not sip_entries and not stp_entries:
         st.info("No active SIPs or STPs detected in the last 180 days of transaction history.")
         return
 
-    # Build rows and accumulate frequency-weighted monthly totals first.
+    # Build rows and accumulate monthly totals.
+    # Entries from _active_stp_sip_entries are already collated (one per
+    # scheme / source->dest->person) with ``amount`` = monthly run-rate and
+    # ``tranche`` = per-instalment amount, so no re-aggregation is needed.
     sip_rows = []
     total_sip_monthly = 0.0
     for e in sorted(sip_entries, key=lambda x: x["scheme"]):
-        freq, monthly = _frequency_and_monthly(
-            e["first_date"], e["last_date"], e["count"], e["amount"]
-        )
+        tranche = float(e.get("tranche") or e.get("amount") or 0)
+        monthly = float(e.get("amount") or 0)
         total_sip_monthly += monthly
         sip_rows.append({
             "Person": e.get("person_name", ""),
             "Scheme": e["scheme"],
             "Code": e["scheme_code"],
-            "Installment (₹)": e["amount"],
-            "Frequency": freq,
-            "Est. Monthly (₹)": monthly,
+            "Installment (₹)": round(tranche, 2),
+            "Frequency": e.get("frequency", "Monthly"),
+            "Est. Monthly (₹)": round(monthly),
         })
 
-    stp_agg: dict[tuple[str, str, str], dict] = {}
-    for e in stp_entries:
-        # Group by source→dest AND person, so flexi STPs with varying
-        # monthly amounts appear as a single row, and different persons'
-        # STPs never get mixed together.
-        key = (e["source_code"], e["dest_code"], e.get("person_name", ""))
-        if key not in stp_agg:
-            stp_agg[key] = {
-                "source": e["source"],
-                "dest": e["dest"],
-                "person_name": e.get("person_name", ""),
-                "dates": [],
-                "count": 0,
-                "amounts": set(),
-                "amount_dates": {},
-            }
-        stp_agg[key]["dates"].append(e["first_date"])
-        stp_agg[key]["count"] += 1
-        amt = round(e["amount"], -2)
-        stp_agg[key]["amounts"].add(amt)
-        stp_agg[key]["amount_dates"].setdefault(amt, []).append(e["first_date"])
     stp_rows = []
     total_stp_monthly = 0.0
-    for info in sorted(stp_agg.values(), key=lambda x: x["source"]):
-        dates = sorted(info["dates"])
-        amounts = sorted(info["amounts"])
-        # For flexi STPs (varying amounts), show min–max range.
-        # For fixed STPs (same amount), show that amount.
-        if len(amounts) > 1:
-            display_amount = f"₹{amounts[0]:,.0f}–₹{amounts[-1]:,.0f}"
-        else:
-            display_amount = f"₹{amounts[0]:,.0f}"
-        # Calculate monthly total per distinct amount, then sum them up.
-        # This handles both flexi STPs (varying amounts, same frequency) and
-        # multi-rate STPs (different amounts with different frequencies):
-        # - ICICI Arbitrage → Nifty 50: amounts [2L, 2.5L, 4L, 5.2L] → avg ₹3.42L/month
-        # - HDFC Arbitrage → HDFC Balanced Advantage: weekly ₹10K → ₹40K/mo,
-        #   monthly ₹100K → ₹100K/mo = ₹140K/mo
-        monthly_total = 0.0
-        all_freqs = set()
-        amount_counts = {amt: len(info["amount_dates"][amt]) for amt in amounts}
-        max_count = max(amount_counts.values())
-        min_count = min(amount_counts.values())
-
-        # Split by amount so each STP pair+amount gets its own row
-        if len(amounts) > 1 and max_count > min_count * 2:
-            # Different amounts with different frequencies — one row per amount.
-            for amt in amounts:
-                amt_dates = sorted(info["amount_dates"][amt])
-                _, amt_monthly = _frequency_and_monthly(
-                    amt_dates[0], amt_dates[-1], len(amt_dates), amt
-                )
-                monthly_total = amt_monthly
-                all_freqs = {_frequency_and_monthly(
-                    amt_dates[0], amt_dates[-1], len(amt_dates), amt
-                )[0]}
-                stp_rows.append({
-                    "Person": info.get("person_name", ""),
-                    "From (Source)": info["source"],
-                    "To (Destination)": info["dest"],
-                    "Tranche (₹)": f"₹{amt:,.0f}",
-                    "Frequency": ", ".join(sorted(all_freqs)) if all_freqs else "—",
-                    "Est. Monthly (₹)": round(monthly_total),
-                })
-                total_stp_monthly += monthly_total
-                continue
-
-            # Skip the single average-amount row when we already emitted one row
-            # per distinct amount above.
-            continue
-
-        # Same frequency for all amounts → use average amount.
-        avg_amount = sum(amounts) / len(amounts)
-        freq, monthly = _frequency_and_monthly(
-            dates[0], dates[-1], len(dates), avg_amount
-        )
-        monthly_total = monthly
-        all_freqs = {freq}
-        total_stp_monthly += monthly_total
+    for e in sorted(stp_entries, key=lambda x: (x["source"], x["dest"])):
+        tranche = float(e.get("tranche") or e.get("amount") or 0)
+        monthly = float(e.get("amount") or 0)
+        total_stp_monthly += monthly
         stp_rows.append({
-            "Person": info.get("person_name", ""),
-            "From (Source)": info["source"],
-            "To (Destination)": info["dest"],
-            "Tranche (₹)": display_amount,
-            "Frequency": ", ".join(sorted(all_freqs)) if all_freqs else "—",
-            "Est. Monthly (₹)": round(monthly_total),
+            "Person": e.get("person_name", ""),
+            "From (Source)": e["source"],
+            "To (Destination)": e["dest"],
+            "Tranche (₹)": f"₹{tranche:,.0f}",
+            "Frequency": e.get("frequency", "Monthly"),
+            "Est. Monthly (₹)": round(monthly),
         })
 
     total_sys = round(total_sip_monthly + total_stp_monthly, 2)
@@ -3031,9 +3028,9 @@ def _render_active_stp_sip_section(
         _person_key = str(getattr(ctx, "person_id", None) or "all").lower()
         if st.button("Save STP Monthly to DB", key=f"save_stp_db_{_person_key}"):
             _name_to_code = {}
-            for _info in stp_agg.values():
-                _name_to_code[str(_info.get("source") or "").strip()] = str(_info.get("source_code") or "").strip().upper()
-                _name_to_code[str(_info.get("dest") or "").strip()] = str(_info.get("dest_code") or "").strip().upper()
+            for _e in (stp_entries or []):
+                _name_to_code[str(_e.get("source") or "").strip()] = str(_e.get("source_code") or "").strip().upper()
+                _name_to_code[str(_e.get("dest") or "").strip()] = str(_e.get("dest_code") or "").strip().upper()
             _code_pairs = {
                 (str(_e.get("source") or "").strip(), str(_e.get("dest") or "").strip()): (
                     str(_e.get("source_code") or "").strip().upper(),
@@ -4082,28 +4079,21 @@ def _stp_flow_by_bucket(
             flow["Large Cap"] += amt * 0.65
             flow["Debt & Arbitrage"] += amt * 0.35
 
-    # Group by (source_code, dest_code, person_name, amount) — matches
-    # Section 1's per-pair+amount granularity and _compute_stp_adjustments.
-    groups: dict[tuple[str, str, str, float], list[dict]] = {}
+    # Each STP entry is already collated per source->destination->person with
+    # ``amount`` = monthly run-rate (see _active_stp_sip_entries), so use it
+    # directly without re-multiplying by frequency.
     for e in (stp_entries or []):
+        amt = float(e.get("amount") or 0.0)  # already a monthly run-rate
         src_code = str(e.get("source_code") or "").strip().upper()
         dst_code = str(e.get("dest_code") or "").strip().upper()
-        person = str(e.get("person_name") or "").strip()
-        amt = round(float(e.get("amount", 0) or 0), -2)
         if not src_code or not dst_code:
-            continue
-        groups.setdefault((src_code, dst_code, person, amt), []).append(e)
-
-    for (src_code, dst_code, person, amt), entries in groups.items():
-        monthly_total = _monthly_from_stp_matches(entries)
-        if monthly_total <= 0:
             continue
         sb = bucket_by_code.get(src_code, "")
         db = bucket_by_code.get(dst_code, "")
         if sb:
-            _add(sb, -monthly_total)   # source bucket depleted
+            _add(sb, -amt)   # source bucket depleted
         if db:
-            _add(db, monthly_total)    # destination bucket topped up
+            _add(db, amt)    # destination bucket topped up
 
     return {b: round(v, 2) for b, v in flow.items()}
 
@@ -8502,33 +8492,6 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
     port = summary["portfolio"]
     total_mv = sum(float(r.get("market_value") or 0) for r in (rows or []))
 
-    # Pooled Total / Portfolio XIRR over ALL transactions (active + closed /
-    # exited schemes). Closed schemes contribute their historical buy/sell /
-    # dividend flows even though they carry zero open units; they stay out of
-    # the per-scheme active-holdings table but count toward the portfolio
-    # money-weighted return.
-    all_tx_codes = {
-        str(_tx_code(t)).strip() for t in (mf_txs or []) if _tx_code(t)
-    }
-    all_series_by = {
-        c: [
-            (d, nav) for d, nav in pp_perf.normalise_nav_series(s)
-            if d <= target_as_of
-        ]
-        for c, s in _load_nav_series_map(
-            sorted(all_tx_codes),
-            isin_by_code,
-            person_id=ctx.filters.person_id,
-            include_closed=True,
-            include_switches=True,
-            as_of_date=target_as_of,
-            db_path=ctx.xirr_db_path,
-        ).items()
-    }
-    all_tx_by = pp_perf.txs_by_scheme(list(mf_txs or []))
-    port_all = pp_perf.portfolio_trailing_xirrs(all_tx_by, all_series_by)
-    closed_codes = sorted(all_tx_codes - tx_code_set)
-
     tx_by = pp_perf.txs_by_scheme(active_txs)
 
 
@@ -8563,7 +8526,7 @@ def _render_personal_performance_section(ctx: AppContext, rows: list[dict] | Non
         data1[0]["Alpha"] = f"{port_alpha:+.2f}%" if port_alpha is not None else "—"
         for k in ("1y", "2y", "3y", "5y", "7y"):
             data1[0][f"{k[:-1]}Y XIRR"] = _fmt_opt_pct(
-                port_all.get(k))
+                (port.get("trailing_xirr") or {}).get(k))
         for r in (rows or []):
             if float(r.get("units") or 0) <= 0.01 or float(r.get("market_value") or 0) <= 100:
                 continue

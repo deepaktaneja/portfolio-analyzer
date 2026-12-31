@@ -328,6 +328,10 @@ def _norm_side(raw):
         return "SWITCH_IN"
     if "sip" in s:
         return "SIP"
+    # "Purchase - Systematic" / "Purchase-Systematic" is a systematic
+    # investment (SIP), not a one-off lump-sum purchase.
+    if "systematic" in s and "purchase" in s:
+        return "SIP"
     if any(k in s for k in ("purchase", "invest", "allotment", "subscription", "bonus",
                             "reinvest", "growth", "accumulation", "creation", "systematicpurchase")):
         return "PURCHASE"
@@ -570,9 +574,9 @@ def parse_kfintech_transactions(df, source_file="") -> tuple[list[dict], list[st
             desc = _kf_str(_cell(r, c_trxn_desc))
             desc_low = desc.lower()
 
-            if acct == "SI" or "switch in" in desc_low or "stp in" in desc_low:
+            if acct == "SI" or "switch in" in desc_low or "stp in" in desc_low or "transfer plan in" in desc_low:
                 side = "SWITCH_IN"
-            elif acct == "SO" or "switch out" in desc_low or "stp out" in desc_low:
+            elif acct == "SO" or "switch out" in desc_low or "stp out" in desc_low or "transfer plan out" in desc_low:
                 side = "SWITCH_OUT"
             elif acct == "DP" or (sign == "N"
                                   and ("idcw" in desc_low or "dividend" in desc_low)):
@@ -899,8 +903,18 @@ def parse_mf_statement(path) -> tuple[list[dict], list[str]]:
                 v = r[cols["amc"]]
                 if v is not None and str(v).strip().lower() not in ("", "nan", "none"):
                     amc = _normalize_cams_amc(str(v).strip())
-            # Enforce unit sign consistency.
-            if side in OUTFLOW_SIDES:
+            # Enforce unit sign consistency.  By default the description-based
+            # side determines the direction.  For ambiguous descriptions such
+            # as "Gifting of units" (which can be an inflow when units are
+            # received), trust the raw amount sign when it contradicts the
+            # description, so a positive amount is treated as an inflow.
+            raw_side_text = str(r[cols["side"]]).strip().lower() if "side" in cols else ""
+            side_is_outflow = side in OUTFLOW_SIDES
+            if (side == "REDEMPTION" and amount is not None and amount > 0
+                    and any(k in raw_side_text for k in ("gift", "gifting", "transfer"))):
+                side = "BUY"
+                side_is_outflow = False
+            if side_is_outflow:
                 units_signed = -units_abs
                 amount_signed = -amount_abs
             else:
